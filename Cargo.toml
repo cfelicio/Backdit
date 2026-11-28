@@ -1,0 +1,132 @@
+[package]
+name = "backdit"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Encrypted, tokenless peer-to-peer offsite backup storage daemon"
+
+[dependencies]
+# Async runtime
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["io", "rt"] }
+
+# P2P networking
+libp2p = { version = "0.57.1", features = [
+    "tokio",
+    "noise",
+    "yamux",
+    "tcp",
+    "dns",
+    "quic",
+    "kad",
+    "identify",
+    "autonat",
+    "relay",
+    "dcutr",
+    "upnp",
+    "macros",
+] }
+libp2p-stream = "=0.5.0-alpha"
+futures = "0.3.32"
+
+# Embedded database
+redb = "5.0"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+postcard = { version = "1.2", features = ["alloc"] }
+serde_json = "1.0"
+
+# Error handling
+anyhow = "1.0"
+
+# Logging / Tracing
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+
+# Configuration & Paths
+dirs = "7.0"
+toml = "1.2"
+
+# Identity / Crypto
+bip39 = { version = "3.0", features = ["rand", "zeroize"] }
+zeroize = { version = "1.9", features = ["derive"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false }
+hpke = { version = "0.15", default-features = false, features = ["x25519", "chacha", "getrandom"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+
+# Unique IDs
+uuid = { version = "1.29", features = ["v4", "serde"] }
+
+# Error handling (typed errors)
+thiserror = "2.0"
+
+# Vault (Encryption, Compression, Erasure Coding)
+reed-solomon-erasure = "6.0"
+zstd = "0.14"
+chacha20poly1305 = "0.11"
+rand = "0.10"
+sha2 = "0.11"
+blake3 = "1.8"
+hmac = "0.13"
+hkdf = "0.13"
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+subtle = "2.6"
+hex = "0.4"
+
+# Progress bars / UX
+indicatif = "0.18"
+
+# CLI
+clap = { version = "4.6", features = ["derive"] }
+
+# Interactive prompts (Wizard)
+inquire = "0.9"
+
+# OS Service management
+service-manager = "0.11"
+
+# HTTP API
+axum = { version = "0.8" }
+tower = { version = "0.5", features = ["limit"] }
+tower-http = { version = "0.7", features = ["cors", "fs"] }
+rust-embed = { version = "8.14", features = ["compression", "deterministic-timestamps", "include-exclude"] }
+mime_guess = "2"
+
+# Disk space queries
+fs2 = "0.4"
+
+# Merkle trees (Phase 12 optimization)
+rs_merkle = "1.5"
+
+# Parallel processing (Phase 5 optimization)
+rayon = "1.12"
+
+
+[dev-dependencies]
+# Temporary directories for tests
+tempfile = "3.27"
+
+[patch.crates-io]
+# Pinned upstream stream behaviour plus bounded reconnect fixes; see provenance.
+libp2p-stream = { path = "vendor/libp2p-stream" }
+
+[build-dependencies]
+serde_json = "1.0"
+sha2 = "0.11"
+hex = "0.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = { version = "0.26", default-features = false }
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.test]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

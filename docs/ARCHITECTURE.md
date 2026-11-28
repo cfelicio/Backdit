@@ -1,0 +1,142 @@
+# Backdit Architecture (`v0.1.0`)
+
+Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.0` architecture directly against `src/`.
+
+---
+
+## 1. System Overview
+
+```text
++-------------------------------------------------------------------+
+| Backdit Binary (`backdit`)                                        |
+|  - Embedded Web UI (`web/dist` via `rust-embed`, HTTP :9011)      |
+|  - REST API (`axum`, Bearer auth, `GET /healthz`, Prometheus)     |
+|  - CLI (`init`, `daemon`, `web`, `put`, `get`, `repair`, ...)     |
++---------------------------------+---------------------------------+
+                                  |
+         +------------------------+------------------------+
+         v                                                 v
++-----------------------------+               +-----------------------------+
+| Client Pipeline (`vault/`)  |               | Host Service (`storage/`)   |
+| - 64 MiB stripes / packing  |               | - Proof-of-Possession       |
+| - Zstd + XChaCha20-Poly1305 |               | - RFC 9180 HPKE in RAM      |
+| - RS 8+6 (14 shards)        |               | - 64 KiB Merkle block tree  |
+| - Local-source repair       |               | - Optional disk wrapping    |
++-------------+---------------+               +--------------+--------------+
+              |                                              ^
+              +----------> `PlacementStreams` <--------------+
+                   (`/backdit/placement-stream/1.0.0`,
+                    QUIC v1 + TCP/Noise/Yamux, `serde_json` control + binary payload)
+```
+
+Backdit separates two independent roles inside every daemon:
+- **Client / Owner:** Encrypts, packs, erasure-codes, and distributes backup stripes; runs Sentinel Merkle Proof-of-Storage audits; repairs degraded stripes; and publishes two-tier Recovery Capsules.
+- **Host / Provider:** Verifies authorization and Proof-of-Possession, seals incoming payloads to the owner's X25519 recipient key via RFC 9180 HPKE inside locked RAM, answers Merkle block challenges, and enforces bilateral `GiB-hour` quotas and garbage collection.
+
+---
+
+## 2. Client Pipeline (`src/vault/`, `src/packs.rs`)
+
+### 2.1 Stripes, Compression, AEAD & Erasure Coding
+1. **Striping:** Files are processed in fixed stripes (`default_stripe_mib = 64`, configurable `16`, `32`, or `64 MiB` via `StripeProfile` in `src/metadata/`).
+2. **Compression (`Zstd`):** Each stripe is compressed with Zstd (level `3`) before encryption.
+3. **Client-side AEAD (`XChaCha20-Poly1305`):** Compressed stripe bytes are encrypted with the owner's symmetric file key (`file_root`) and a per-stripe 24-byte nonce derived by XORing the little-endian `chunk_index` into the file's random 24-byte base nonce (`derive_chunk_nonce` in `src/vault/mod.rs`).
+4. **Reed-Solomon `8+6` (`ERASURE_K = 8`, `ERASURE_M = 6`):** Ciphertext is padded to a multiple of `8` and encoded into `TOTAL_SHARDS = 14` shards (`reed_solomon_erasure::galois_8`). Any `8` of `14` shards reconstruct the stripe (tolerating up to `6` simultaneous host failures). On decode (`reconstruct_chunk_bounded`), AEAD-verified `0..ERASURE_K` trial unpadding removes padding without needing an extra per-chunk length table.
+5. **Integrity:** Each shard is hashed with `SHA-256`, and shard hashes are recorded in `FileManifest` / `PlacementRecord`.
+
+### 2.2 Small-File Packing (`src/packs.rs`)
+To avoid per-file `8+6` placement overhead for thousands of small files, batch uploads and local directory backups pack small files into immutable `64 MiB` (`PACK_TARGET`) containers:
+- Up to `MAX_PACK_MEMBERS = 256` files per pack (`48`-byte header + contiguous member slices + encrypted `PackIndex`).
+- Packs are uploaded as a single physical `FileStorage::PackData` object (`8+6`), while individual files retain logical `FileManifest` entries (`FileStorage::Packed`) referencing their byte range inside the pack.
+
+### 2.3 Explicit Storage Semantics (`v0.1.0`)
+Backdit is an explicit offsite object store:
+- No filesystem watcher or live background folder sync.
+- No built-in snapshot history, soft-delete trash, or cross-file deduplication.
+- Deleting a file (`DELETE /api/v1/files/{id}` or `backdit file delete <id>`) schedules immediate remote shard deletion and, for packed members, marks the member deleted in `TABLE_PACKS` so empty packs are reclaimed.
+
+---
+
+## 3. Host-Side RFC 9180 HPKE Sealing (`src/storage/sealing.rs`, `src/storage/hosted/`)
+
+Even though data is already `XChaCha20-Poly1305` encrypted on the client, Backdit enforces **receiver-side sealing** on storage hosts (`HostSealer`):
+1. **Session & Proof-of-Possession:** During `Hello -> Challenge -> Prove` over `PlacementStreams`, the host issues a one-time HPKE `ProofChallenge` encrypted to the owner's `storage_recipient_public_key` (X25519). The client must decrypt it and sign the response with its authorized device keypair.
+2. **RAM-Only Sealing (`LockedBuffer`):** Inbound `Store` payloads are streamed directly into `UnsealedPayload` (`LockedBuffer` best-effort page-locked RAM in `src/storage/memory.rs`) with a hard ceiling (`MAX_SEALED_BYTES = 64 MiB`).
+3. **HPKE Re-Sealing:** The host seals the payload in RAM using **RFC 9180 HPKE** (`X25519HkdfSha256` / `HkdfSha256` / `ChaCha20Poly1305`, domain `backdit/hosted-object/hpke`, magic `BKDTSEAL`), computes a `SHA-256` root (`sealed_root`) and a `64 KiB`-block Merkle tree (`SealedAuditTree`, `BLOCK_BYTES = 65_536`), and binds them into a signed `StorageReceipt`.
+4. **Disk Persistence:** Only the HPKE-sealed `SealedHostedObject` (`BKDTHOST`) is written to `chunks_dir` (with optional local disk wrapping via `host_store_encryption = true` and `host_store_key_path`). Unsealed incoming bytes are never persisted to disk.
+
+---
+
+## 4. Active Audits & Urgency-Scaled Repair
+
+### 4.1 Sentinel Merkle Proof-of-Storage Audits (`src/sentinel/`)
+`Sentinel` wakes every `10` minutes (`DEFAULT_AUDIT_INTERVAL`) and runs `run_risk_based_audits`:
+- **Risk Prioritization:** Samples committed placements from `TABLE_PLACEMENT_INDEX` (`10` Suspect, `5` Intern, `3` Tenured shards per peer) and prioritizes peers by risk tier (`Suspect` -> `Intern` -> `Tenured`, displayed in the Web UI as `Degraded` -> `New Host` -> `Trusted`, alongside `Peer Client` for incoming uploaders), bounded to `MAX_AUDITS_PER_CYCLE = 256` peers at concurrency `4`.
+- **Challenge & Verification:** Sends `AuditChallenge` with random `BLOCK_BYTES` (`65,536`-byte) block indices and fresh timestamps (`MAX_CHALLENGE_AGE_SECS = 300s` anti-replay window) over `PlacementStreams`. Hosts return the **actual challenged block bytes** plus `rs_merkle` sibling proofs verified against the `StorageReceipt`'s `sealed_audit_root`, with bounded `FullFetch` possession checks (`MAX_FULL_FETCHES_PER_CYCLE = 10`, `MAX_FULL_FETCHES_PER_PEER_PER_CYCLE = 2`).
+- **Bandwidth & Failure Semantics:** Routine audits respect `audit_bandwidth_bytes_per_sec` (`512 KiB/s` default) and pause in `metered_mode`. Transient `PeerUnreachable` timeouts (`backdit_outbound_audits_unreachable_total`) and `RemoteError::Evicted` host reclamation responses do not incur cryptographic penalties or inflate `backdit_outbound_audits_failed_total` (while `Evicted` still enqueues replacement repair cleanly); reachable Merkle/proof failures apply `AUDIT_FAILURE_PENALTY = -10` and enqueue repair.
+
+### 4.2 Urgency-Scaled Repair Hysteresis (`src/metadata/repair_policy.rs`, `src/controller/repair/`)
+Stripe repair state (`StripeRepairState`) requires `required_confirmations = 2` spaced by `confirmation_spacing_secs = 30s` before scheduling a repair, preventing transient flaps from triggering churn:
+
+| Surviving Independent Hosts | Condition | Grace Period | Metered Mode |
+| --- | --- | --- | --- |
+| `12..=13` | `Healthy` | `24h` (`86,400s`) | Paused |
+| `10..=11` | `Watch` | `30m` (`1,800s`) | Paused |
+| `8..=9` | `Urgent` | `5m` (`300s`) | **Bypasses metered pause** |
+| `< 8` | `Critical` | `60s` | **Bypasses metered pause** |
+
+Background repair defaults to `2 MiB/s` (`repair_bandwidth_bytes_per_sec = 2,097,152`, `max_concurrent_jobs = 2`, `1` job per physical file).
+
+### 4.3 Local-Source Zero-WAN-Download Repair (`src/controller/repair/worker.rs`)
+Direct Local-Path and CLI uploads record the local filesystem path in `TABLE_LOCAL_SOURCES` (`local_sources` in `redb`), which is strictly local-only and never included in Recovery Capsules:
+1. Before pulling `8` shards across the WAN, `try_encode_stripe_from_local_source` checks whether the original file still exists on disk with matching byte length.
+2. It reads only the affected stripe, re-runs `vault::process_chunk`, and verifies every resulting shard hash against the recorded `expected_hashes`.
+3. On exact match, missing shards are pushed straight to replacement peers with **zero WAN download** (tracked by `backdit_repairs_from_local_source_total`).
+4. If the file moved, changed, or fails hash verification, repair seamlessly falls back to `8`-of-`14` P2P shard reconstruction (`backdit_repairs_from_p2p_total`).
+
+---
+
+## 5. Bilateral Economy, Placement Diversity & Garbage Collection
+
+### 5.1 Non-Transferable Bilateral `GiB-hour` Accounting (`src/metadata/bilateral/`)
+Backdit uses direct account-to-account ledgers (`BilateralAccountLedger`) integrated in `i128` byte-seconds:
+- `delta = (bytes_hosted_for_peer - bytes_stored_by_peer) * dt` (with `dt` capped at `MAX_ACCRUAL_STEP_SECS = 6 hours` (`21,600s`) per tick, clock-rollback rebased so future ticks never freeze, prepaid bank floor `-(bytes_stored_by_peer.max(1 GiB) * 30 days)` without clawback, and `SPEND_HORIZON_SECS = 30 days` bounding untrusted peers to `<= 2S + 512 MiB`).
+- **Owner-Delete Severance:** Owner-initiated `JournalKind::Delete` on committed shards grants overlap- and age-bounded severance credit (`(min(prev_stored, bytes_hosted_for_peer) - min(next_stored, bytes_hosted_for_peer)) * min(placement_age_secs, 30d)`, respecting the bank floor) so established symmetric partners stay protected when backups are pruned without minting synthetic debt on short-lived or zero-overlap uploads; repair supersessions grant no severance.
+- Credits are non-transferable and bilateral (no global token or consensus ledger).
+- **Bootstrap Debt Pool, Subnet Caps & Trusted Quotas:** Unknown/new accounts receive up to `max_bootstrap_debt_bytes = 512 MiB` of unbacked debt per host (clamped per account when contributing to aggregate pool debt so established partners in deficit never jam newcomers), capped globally at `bootstrap_pool_basis_points = 500` (`5%` of usable capacity, after the `20%` `reserve_basis_points = 2000` headroom reserve). `HostService` (`InboundSubnetGuard`, `4,096`-subnet LRU) additionally caps aggregate unbacked debt across all accounts observed from any single public IPv4 `/24` or IPv6 `/48` (`ConnectedPoint`) at `512 MiB` (and `/p2p-circuit` relayed debt at `(bootstrap_pool_cap / 4).max(512 MiB)`), enforces an unbacked `StoreCapsule` cap (`4` unreciprocated accounts per public `/24`/`/48`, `1%` of usable capacity clamped to `32..=512 MiB` host-wide), enforces tiny-shard dust protection (`MAX_UNBACKED_OBJECTS_PER_ACCOUNT = 256` and `256.max((bytes_hosted_for_peer + incoming_len) / 65_536)` without distorting `bytes_hosted_for_peer`), and rate-limits `Audit` (`30` burst, `5/s`) and `Get` (`64` burst, `30/s`) RPCs via `PeerRpcRateLimiter` (`2,048`-peer LRU). Optional `[[economy.trusted_accounts]]` (keyed by canonical hex `AccountId`, off by default, strictly separate from `network.friends`) provides explicit asymmetric `max_hosted_gb` quotas and bypasses unbacked/dust/RPC caps.
+
+### 5.2 Host Selection, Subnet Diversity & Sticky Partners (`src/controller/distribution/`)
+- **Account & Observed Subnet Diversity:** `open` uploads require `14` distinct `AccountId`s and derive IPv4 `/24`, IPv6 `/48`, or `/p2p-circuit` `Relayed` buckets from observed `ConnectedPoint` remote socket endpoints (never self-reported `listen_addrs`). Public WAN selections enforce a hard cap of `2` shards per public `/24` or `/48` (cleanly bypassed on loopback/private addresses when `allow_local_network = true`), apply soft tenure preference (`successful_audits > 0`), prefer `;pool=open` hosts for cold-start unbacked uploads, and exclude peers in `InsufficientCredit` (`15m` TTL), `QuotaExceeded` (`15m` TTL), `BootstrapOnly` (`6h` TTL), or unreachable-dial (`10m` TTL) backoff caches.
+- **Sticky Bilateral Cohort:** Up to `MAX_STICKY_PARTNERS = 48` established partners (ranking accounts currently holding our backups first, followed by positive-credit debtors) are kept protected in `ConnectionHeadroom` and proactively re-dialed at startup/idle using persisted route hints (`PartnerRouteHint`).
+
+### 5.3 Garbage Collection & Pressure Valve (`src/gc/`)
+`GarbageCollector` starts after `GC_INITIAL_DELAY = 15m` (`900s`) and runs every `24h` (`GC_INTERVAL`):
+1. **Uncommitted / Deleted Placements:** Cleans expired `Prepared` reservations (`> 2h`) and completes `DeletePending` owner deletions.
+2. **Bootstrap-Pool Reclaim:** When aggregate unbacked bootstrap debt exceeds `85%` (`8500` bps) of the pool, oldest placements from zero-reciprocity accounts (`bytes_stored_by_peer == 0`) with `>= 30 days` of accumulated debt (`balance_byte_seconds >= debt_basis * 30d`) and `!is_trusted_gc_exempt` are reclaimed down to `70%` (`7000` bps), unaffected by routine inbound audits.
+3. **Stale-Partner Disk-Pressure Valve:** Fires when committed hosted disk usage exceeds `90%` (`STALE_PARTNER_PRESSURE_THRESHOLD_PCT`) of **usable quota** (reclaiming down to `<= 80%` of usable quota) or when physical free space drops below a conservative floor above `DISK_FLOOR`. Evicts oldest placements belonging to non-creditor (`balance_byte_seconds >= 0`), non-`gc_exempt` partners continuously unreachable/inactive for `>= 60 days` (`STALE_PARTNER_INACTIVE_DAYS`). Recovery Capsules and creditors are never evicted.
+
+---
+
+## 6. Two-Tier Cold Recovery (`src/recovery/`)
+
+Backdit replaces single-blob limits with a two-tier `RecoveryRootCapsule` + segment architecture:
+- **Deterministic Locator:** Derived via HKDF (`LOCATOR_KEY_DOMAIN`) from the 24-word BIP-39 mnemonic so a clean machine needs no stored state to find providers in Kademlia DHT.
+- **Tier 1 (`RecoveryRootCapsule`, `<= 1 MiB`):** Encrypted with `XChaCha20-Poly1305`, prefixed by a fixed `188`-byte Ed25519-signed header (`BKDTCAP1`, `HEADER_SIZE = 188`) containing `sequence`, `created_at`, `ciphertext_len`, and `ciphertext_hash` (`BLAKE3`). Holds `host_directory` and signed `CapsuleSegmentRef` pointers (`BKDTRTB1`).
+- **Tier 2 (`2 MiB` RS `8+6` Segments):** Catalog manifests, packs, placements, and bilateral ledgers are partitioned into compressed `2 MiB`-target `Base` and incremental `Delta` segments (`DEFAULT_CAPSULE_DELTA_COMPACTION_COUNT = 16` triggers base compaction), stored erasure-coded (`8+6`) on peers.
+- **Event-Driven Publishing:** Capsules publish after metadata mutations (uploads, deletes, pack changes, repairs) with debouncing, plus a `24h` (`RECOVERY_CAPSULE_SAFETY_REFRESH_INTERVAL`) idle safety-net refresh.
+- **Two-Step Clean-Machine Restore:** `discover_recovery_capsule` polls up to `32` providers in parallel for `188`-byte headers, verifies Ed25519 signatures, selects the highest `(sequence, created_at)` winner, and exposes `capsule_sequence`, `capsule_published_unix`, and `confirming_hosts` as a rollback sanity check before `restore_clean_machine` downloads segments (`buffer_unordered(4)`) and atomically hydrates `metadata.redb`.
+
+---
+
+## 7. Transport, Wire Framing & HTTP Surface
+
+- **Transports:** `libp2p` `0.57.1` over dual-stack IPv4 + IPv6 (`QUIC v1` UDP + `TCP` with `Noise` + `Yamux`), `AutoNAT`, `UPnP` (default on for `Desktop`, off for `Bootstrap`/`Seed`), `DCUtR`, and `Identify`.
+- **Address Hygiene (`src/network/address_hygiene.rs`):** Rejects non-routable/private/link-local/ULA/IPv4-mapped addresses in public mode and bounds peer route hints to `MAX_PEER_ADDRESS_HINTS = 8` (preventing bloat under RFC 8981 IPv6 privacy rotation).
+- **Signaling-Only Circuit Relay v2:** `Bootstrap` and `Seed` profiles run `libp2p` Circuit Relay v2 strictly for hole-punch coordination (`RELAY_MAX_CIRCUIT_BYTES = 256 KiB`, `RELAY_MAX_CIRCUIT_DURATION_SECS = 120s`, `256` reservations, `64` circuits) so bulk shard traffic never routes through relays.
+- **Inbound Subnet Connection & Kademlia Guards:** `event_loop.rs` (`InboundConnectionSubnetGuard`) enforces at most `4` concurrent inbound connections per public IPv4 `/24` or IPv6 `/48` and `24` combined over `/p2p-circuit` relays (closing excess connections via `swarm.close_connection`), while `KademliaSubnetGuard` enforces `<= 2` distinct peers per public `/24` or `/48` before `kademlia.add_address`. Both exempt `network.friends`, `bootnodes`, and loopback/private addresses when `allow_local_network = true`.
+- **Reliable Peer Cache (`src/metadata/reliable_peers.rs`):** Persists up to `64` non-banned public peers in `redb` (`dial_cached_reliable_peers` dials `16` at startup) so nodes rejoin the swarm even if bootnodes are temporarily offline.
+- **Wire & Persistence Serialization:** Persisted `redb` records, Recovery Capsules, and packs use `postcard` with explicit pre-decode size bounds and trailing-byte checks; `PlacementStreams` control frames use `serde_json` (`#[serde(deny_unknown_fields)]`, `MAX_CONTROL_BYTES = 16,384` / `16 KiB`) paired with bounded binary payloads (`MAX_SEALED_BYTES = 64 MiB`).
+- **HTTP API & Embedded Web UI (`src/api/`):**
+  - Default bind `127.0.0.1:9011`, Bearer token auth (`api_token`, constant-time compare), strict same-origin CORS, CSP (`script-src 'self'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`.
+  - Direct Local-Path streaming backups and restores (`POST /api/v1/files/upload-local`, `POST /api/v1/files/{id}/download-local`) with symlink skips and protected-root `403 Forbidden` guards, plus streaming HTTP `Range` downloads (`206`, `416`).
+  - Unauthenticated `GET /healthz` (`status`, `version`, `profile`) and Bearer-protected `GET /metrics/prometheus` (optional `BACKDIT_PUBLIC_PROMETHEUS=true` opt-in).

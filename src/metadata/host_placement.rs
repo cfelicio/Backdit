@@ -1,0 +1,512 @@
+//! Host-owned placement records. No unsealed payload or global shard digest.
+use redb::{Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    MetadataDb, MetadataError, PlacementId, StorageReceipt, TABLE_DEVICE_REVOCATIONS,
+    TABLE_HOST_PLACEMENTS,
+    envelope::{deserialize, serialize},
+};
+use crate::{account::AccountId, device::DeviceRevocation};
+
+pub const MAX_HOST_REVOCATIONS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostedPlacementState {
+    Prepared,
+    Committed,
+    DeletePending,
+    Deleted,
+    /// Reclaimed by host GC (bootstrap-debt or stale-partner disk-pressure valve).
+    /// Appended last to preserve existing `postcard` discriminants (`METADATA_SCHEMA_VERSION = 1`).
+    Evicted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedPlacementRecord {
+    pub receipt: StorageReceipt,
+    pub state: HostedPlacementState,
+}
+impl HostedPlacementRecord {
+    pub fn validate(&self) -> Result<(), MetadataError> {
+        self.receipt.validate()
+    }
+    pub fn matches_store(&self, receipt: &StorageReceipt) -> bool {
+        self.receipt.placement_id == receipt.placement_id
+            && self.receipt.owner_account_id == receipt.owner_account_id
+            && self.receipt.host_account_id == receipt.host_account_id
+            && self.receipt.storage_recipient_public_key == receipt.storage_recipient_public_key
+            && self.receipt.source_size == receipt.source_size
+            && self.receipt.store_fingerprint == receipt.store_fingerprint
+    }
+}
+
+fn conflict() -> MetadataError {
+    MetadataError::JournalConflict("hosted placement state or binding conflict".into())
+}
+pub(super) fn decode_record(
+    bytes: &[u8],
+    id: PlacementId,
+) -> Result<HostedPlacementRecord, MetadataError> {
+    let record: HostedPlacementRecord = deserialize(bytes)?;
+    record.validate()?;
+    if record.receipt.placement_id != id {
+        return Err(conflict());
+    }
+    Ok(record)
+}
+
+impl MetadataDb {
+    pub fn get_hosted_placement(
+        &self,
+        id: PlacementId,
+    ) -> Result<Option<HostedPlacementRecord>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+        table
+            .get(id.as_bytes().as_slice())?
+            .map(|value| decode_record(value.value(), id))
+            .transpose()
+    }
+
+    /// Record the exact sealed binding before filesystem publication. An existing
+    /// matching preparation/commit is returned unchanged, never resealed here.
+    pub fn prepare_hosted_placement(
+        &self,
+        receipt: StorageReceipt,
+    ) -> Result<HostedPlacementRecord, MetadataError> {
+        receipt.validate()?;
+        let candidate = HostedPlacementRecord {
+            receipt,
+            state: HostedPlacementState::Prepared,
+        };
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let result;
+        {
+            let mut table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+            let existing = table
+                .get(candidate.receipt.placement_id.as_bytes().as_slice())?
+                .map(|value| decode_record(value.value(), candidate.receipt.placement_id))
+                .transpose()?;
+            if let Some(existing) = existing {
+                if !existing.matches_store(&candidate.receipt)
+                    || matches!(
+                        existing.state,
+                        HostedPlacementState::DeletePending
+                            | HostedPlacementState::Deleted
+                            | HostedPlacementState::Evicted
+                    )
+                {
+                    return Err(conflict());
+                }
+                result = existing;
+            } else {
+                table.insert(
+                    candidate.receipt.placement_id.as_bytes().as_slice(),
+                    serialize(&candidate)?.as_slice(),
+                )?;
+                result = candidate;
+            }
+        }
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    /// Caller must hold the lifecycle lock and confirm no object was published.
+    /// Only a never-committed preparation may acquire a new random sealed binding.
+    pub fn replace_hosted_preparation(
+        &self,
+        expected: &HostedPlacementRecord,
+        receipt: StorageReceipt,
+    ) -> Result<HostedPlacementRecord, MetadataError> {
+        expected.validate()?;
+        receipt.validate()?;
+        if expected.state != HostedPlacementState::Prepared || !expected.matches_store(&receipt) {
+            return Err(conflict());
+        }
+        self.change_hosted_record(
+            expected,
+            HostedPlacementRecord {
+                receipt,
+                state: HostedPlacementState::Prepared,
+            },
+        )
+    }
+
+    /// Called only after durable filesystem publication of this exact sealed binding.
+    pub fn commit_hosted_placement(
+        &self,
+        expected: &HostedPlacementRecord,
+    ) -> Result<HostedPlacementRecord, MetadataError> {
+        if !matches!(
+            expected.state,
+            HostedPlacementState::Prepared | HostedPlacementState::Committed
+        ) {
+            return Err(conflict());
+        }
+        self.change_hosted_record(
+            expected,
+            HostedPlacementRecord {
+                receipt: expected.receipt.clone(),
+                state: HostedPlacementState::Committed,
+            },
+        )
+    }
+
+    /// Owner is obtained from a proven request permit, not a caller-supplied field.
+    /// Persist intent before removing bytes; retain the binding after deletion.
+    pub fn begin_hosted_delete(
+        &self,
+        id: PlacementId,
+        owner: AccountId,
+    ) -> Result<Option<HostedPlacementRecord>, MetadataError> {
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let result;
+        let mut ledger_delta = None;
+        let mut transition: Option<([u8; 32], Option<u64>, Option<u64>)> = None;
+        {
+            let mut table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+            let mut bilateral_table =
+                transaction.open_table(super::tables::TABLE_BILATERAL_LEDGER)?;
+            let existing = table
+                .get(id.as_bytes().as_slice())?
+                .map(|value| decode_record(value.value(), id))
+                .transpose()?;
+            if let Some(mut record) = existing {
+                if record.receipt.owner_account_id != owner {
+                    return Err(conflict());
+                }
+                if record.state != HostedPlacementState::Deleted {
+                    if record.state == HostedPlacementState::Committed {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(record.receipt.stored_at);
+                        let (_, delta) =
+                            super::bilateral::update_bilateral_ledger_in_table_with_delta(
+                                &mut bilateral_table,
+                                record.receipt.owner_account_id,
+                                now,
+                                |l| {
+                                    l.bytes_hosted_for_peer = l
+                                        .bytes_hosted_for_peer
+                                        .saturating_sub(record.receipt.sealed_size);
+                                },
+                            )?;
+                        ledger_delta = Some(delta);
+                        transition = Some((
+                            *record.receipt.owner_account_id.as_bytes(),
+                            Some(record.receipt.sealed_size),
+                            None,
+                        ));
+                    }
+                    record.state = HostedPlacementState::DeletePending;
+                    table.insert(id.as_bytes().as_slice(), serialize(&record)?.as_slice())?;
+                }
+                result = Some(record);
+            } else {
+                result = None;
+            }
+        }
+        let commit_token = self.summary_counters.begin_commit();
+        transaction.commit()?;
+        self.summary_counters
+            .finish_commit(commit_token, |counters| {
+                if let Some(delta) = ledger_delta {
+                    counters.apply_ledger_delta(delta);
+                }
+                if let Some((owner_bytes, old_sz, new_sz)) = transition {
+                    counters.apply_hosted_transition(owner_bytes, old_sz, new_sz);
+                }
+            });
+        Ok(result)
+    }
+
+    pub fn finish_hosted_delete(
+        &self,
+        expected: &HostedPlacementRecord,
+    ) -> Result<HostedPlacementRecord, MetadataError> {
+        if !matches!(
+            expected.state,
+            HostedPlacementState::DeletePending | HostedPlacementState::Deleted
+        ) {
+            return Err(conflict());
+        }
+        self.change_hosted_record(
+            expected,
+            HostedPlacementRecord {
+                receipt: expected.receipt.clone(),
+                state: HostedPlacementState::Deleted,
+            },
+        )
+    }
+
+    pub fn finish_hosted_eviction(
+        &self,
+        expected: &HostedPlacementRecord,
+    ) -> Result<HostedPlacementRecord, MetadataError> {
+        if !matches!(
+            expected.state,
+            HostedPlacementState::DeletePending | HostedPlacementState::Evicted
+        ) {
+            return Err(conflict());
+        }
+        self.change_hosted_record(
+            expected,
+            HostedPlacementRecord {
+                receipt: expected.receipt.clone(),
+                state: HostedPlacementState::Evicted,
+            },
+        )
+    }
+
+    /// Prune `Evicted` tombstones older than `retention_secs` so `TABLE_HOST_PLACEMENTS`
+    /// stays bounded while still serving `RemoteError::Evicted` to returning owners.
+    pub fn prune_expired_evicted_placements(
+        &self,
+        now: u64,
+        retention_secs: u64,
+    ) -> Result<usize, MetadataError> {
+        let records = self.list_hosted_placements()?;
+        let expired: Vec<PlacementId> = records
+            .into_iter()
+            .filter(|r| {
+                r.state == HostedPlacementState::Evicted
+                    && now.saturating_sub(r.receipt.stored_at) >= retention_secs
+            })
+            .map(|r| r.receipt.placement_id)
+            .collect();
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let transaction = self.begin_write_critical()?;
+        {
+            let mut table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+            for id in &expired {
+                table.remove(id.as_bytes().as_slice())?;
+            }
+        }
+        transaction.commit()?;
+        Ok(expired.len())
+    }
+
+    fn change_hosted_record(
+        &self,
+        expected: &HostedPlacementRecord,
+        next: HostedPlacementRecord,
+    ) -> Result<HostedPlacementRecord, MetadataError> {
+        expected.validate()?;
+        next.validate()?;
+        let id = expected.receipt.placement_id;
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let mut ledger_delta = None;
+        let mut transition: Option<([u8; 32], Option<u64>, Option<u64>)> = None;
+        {
+            let mut table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+            let mut bilateral_table =
+                transaction.open_table(super::tables::TABLE_BILATERAL_LEDGER)?;
+            let existing = table
+                .get(id.as_bytes().as_slice())?
+                .map(|value| decode_record(value.value(), id))
+                .transpose()?
+                .ok_or_else(conflict)?;
+            if existing != *expected || next.receipt.placement_id != id {
+                return Err(conflict());
+            }
+            if existing.state != HostedPlacementState::Committed
+                && next.state == HostedPlacementState::Committed
+            {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(next.receipt.stored_at);
+                let (_, delta) = super::bilateral::update_bilateral_ledger_in_table_with_delta(
+                    &mut bilateral_table,
+                    next.receipt.owner_account_id,
+                    now,
+                    |l| {
+                        l.bytes_hosted_for_peer = l
+                            .bytes_hosted_for_peer
+                            .saturating_add(next.receipt.sealed_size);
+                        l.total_bytes_received = l
+                            .total_bytes_received
+                            .saturating_add(next.receipt.sealed_size);
+                    },
+                )?;
+                ledger_delta = Some(delta);
+                transition = Some((
+                    *next.receipt.owner_account_id.as_bytes(),
+                    None,
+                    Some(next.receipt.sealed_size),
+                ));
+            } else if existing.state == HostedPlacementState::Committed
+                && next.state != HostedPlacementState::Committed
+            {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(existing.receipt.stored_at);
+                let (_, delta) = super::bilateral::update_bilateral_ledger_in_table_with_delta(
+                    &mut bilateral_table,
+                    existing.receipt.owner_account_id,
+                    now,
+                    |l| {
+                        l.bytes_hosted_for_peer = l
+                            .bytes_hosted_for_peer
+                            .saturating_sub(existing.receipt.sealed_size);
+                    },
+                )?;
+                ledger_delta = Some(delta);
+                transition = Some((
+                    *existing.receipt.owner_account_id.as_bytes(),
+                    Some(existing.receipt.sealed_size),
+                    None,
+                ));
+            }
+            table.insert(id.as_bytes().as_slice(), serialize(&next)?.as_slice())?;
+        }
+        let commit_token = self.summary_counters.begin_commit();
+        transaction.commit()?;
+        self.summary_counters
+            .finish_commit(commit_token, |counters| {
+                if let Some(delta) = ledger_delta {
+                    counters.apply_ledger_delta(delta);
+                }
+                if let Some((owner_bytes, old_sz, new_sz)) = transition {
+                    counters.apply_hosted_transition(owner_bytes, old_sz, new_sz);
+                }
+            });
+        Ok(next)
+    }
+
+    /// Lists all hosted placement records stored by this node.
+    pub fn list_hosted_placements(&self) -> Result<Vec<HostedPlacementRecord>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+        let mut records = Vec::new();
+        for row in table.iter()? {
+            let (key, value) = row?;
+            let id = PlacementId::from_bytes(
+                key.value()
+                    .try_into()
+                    .map_err(|_| MetadataError::InvalidRecord("invalid placement id".into()))?,
+            );
+            records.push(decode_record(value.value(), id)?);
+        }
+        Ok(records)
+    }
+
+    /// Removes a hosted placement record from the database (e.g. after expired reservation cleanup).
+    pub fn delete_hosted_placement_record(&self, id: PlacementId) -> Result<(), MetadataError> {
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let removed_committed = {
+            let mut table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+            table
+                .remove(id.as_bytes().as_slice())?
+                .map(|val| decode_record(val.value(), id))
+                .transpose()?
+                .filter(|r| r.state == HostedPlacementState::Committed)
+                .map(|r| {
+                    (
+                        *r.receipt.owner_account_id.as_bytes(),
+                        r.receipt.sealed_size,
+                    )
+                })
+        };
+        let commit_token = self.summary_counters.begin_commit();
+        transaction.commit()?;
+        self.summary_counters
+            .finish_commit(commit_token, |counters| {
+                if let Some((owner_bytes, sealed_size)) = removed_committed {
+                    counters.apply_hosted_transition(owner_bytes, Some(sealed_size), None);
+                }
+            });
+        Ok(())
+    }
+
+    /// Permanent revocations are keyed by account + device. Keep the earliest
+    /// signed cutoff so a later announcement cannot authorize a revoked device.
+    pub fn persist_device_revocation(
+        &self,
+        revocation: DeviceRevocation,
+    ) -> Result<DeviceRevocation, MetadataError> {
+        let key = revocation_key(&revocation)?;
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let result;
+        {
+            let mut table = transaction.open_table(TABLE_DEVICE_REVOCATIONS)?;
+            let existing = table
+                .get(key.as_slice())?
+                .map(|value| decode_revocation(key.as_slice(), value.value()))
+                .transpose()?;
+            if let Some(existing) = existing {
+                result = if existing.revoked_at <= revocation.revoked_at {
+                    existing
+                } else {
+                    revocation
+                };
+            } else {
+                if table.len()? >= MAX_HOST_REVOCATIONS as u64 {
+                    return Err(MetadataError::RevocationCapacity);
+                }
+                result = revocation;
+            }
+            table.insert(key.as_slice(), serialize(&result)?.as_slice())?;
+        }
+        super::capsule_ops::record_dirty_keys_in_txn(
+            &transaction,
+            &[super::DirtyRecoveryKey::DeviceRevocation(key)],
+        )?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    pub fn device_revocations(&self) -> Result<Vec<DeviceRevocation>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(TABLE_DEVICE_REVOCATIONS)?;
+        if table.len()? > MAX_HOST_REVOCATIONS as u64 {
+            return Err(MetadataError::InvalidRecord(
+                "host revocation capacity exhausted".into(),
+            ));
+        }
+        let mut records = Vec::with_capacity(table.len()? as usize);
+        for row in table.iter()? {
+            let (key, value) = row?;
+            records.push(decode_revocation(key.value(), value.value())?);
+        }
+        Ok(records)
+    }
+}
+
+pub(crate) fn revocation_key(revocation: &DeviceRevocation) -> Result<Vec<u8>, MetadataError> {
+    if revocation.peer_id.len() > 128 || revocation.signature.len() != 64 {
+        return Err(MetadataError::InvalidRecord(
+            "invalid device revocation".into(),
+        ));
+    }
+    revocation
+        .validate(revocation.account_id)
+        .map_err(|_| MetadataError::InvalidRecord("invalid device revocation signature".into()))?;
+    let peer: libp2p::PeerId = revocation
+        .peer_id
+        .parse()
+        .map_err(|_| MetadataError::InvalidRecord("invalid revoked device".into()))?;
+    let mut key = revocation.account_id.as_bytes().to_vec();
+    key.extend_from_slice(&peer.to_bytes());
+    Ok(key)
+}
+fn decode_revocation(key: &[u8], bytes: &[u8]) -> Result<DeviceRevocation, MetadataError> {
+    let revocation: DeviceRevocation = deserialize(bytes)?;
+    if revocation_key(&revocation)? != key {
+        return Err(MetadataError::InvalidRecord(
+            "device revocation key mismatch".into(),
+        ));
+    }
+    Ok(revocation)
+}

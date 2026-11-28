@@ -1,0 +1,1115 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+#[test]
+fn test_compute_expected_hash() {
+    let shard_data = b"test shard data";
+    let nonce = [0u8; 32];
+
+    let mut hasher = Sha256::new();
+    hasher.update(shard_data);
+    hasher.update(nonce);
+    let expected: [u8; 32] = hasher.finalize().into();
+
+    // Verify the hash is deterministic
+    let mut hasher2 = Sha256::new();
+    hasher2.update(shard_data);
+    hasher2.update(nonce);
+    let expected2: [u8; 32] = hasher2.finalize().into();
+
+    assert_eq!(expected, expected2);
+}
+
+#[test]
+fn test_audit_shard_index_is_chunk_local() {
+    let total_shards = crate::config::TOTAL_SHARDS;
+    assert!(total_shards > 0);
+
+    // Build a flat list of hashes representing 10 chunks.
+    let mut shard_hashes: Vec<[u8; 32]> = Vec::new();
+    for i in 0..(total_shards * 10) {
+        shard_hashes.push([(i % 251) as u8; 32]);
+    }
+
+    // Pick a position that is not chunk-aligned.
+    let shard_pos = total_shards * 6 + 5;
+    let shard_hash = shard_hashes[shard_pos];
+
+    let shard_index = (shard_pos % total_shards) as u8;
+    assert_eq!(shard_index as usize, 5);
+
+    let chunk_start = shard_pos - (shard_pos % total_shards);
+    let chunk_end = chunk_start + total_shards;
+    let chunk_hashes = &shard_hashes[chunk_start..chunk_end];
+
+    assert_eq!(chunk_hashes[shard_index as usize], shard_hash);
+}
+
+#[test]
+fn idle_clean_catalog_does_not_republish_hourly() {
+    let safety_secs = RECOVERY_CAPSULE_SAFETY_REFRESH_INTERVAL.as_secs();
+    assert_eq!(safety_secs, 24 * 60 * 60);
+
+    let base_ts = 1_700_000_000u64;
+    // Empty catalog with no prior root does not publish idly.
+    assert!(!should_republish_recovery_capsule(
+        false,
+        0,
+        false,
+        0,
+        base_ts + 3600,
+        safety_secs,
+    ));
+
+    // Clean published catalog stays quiet across every hourly tick (1h..23h).
+    for hour in 1..24 {
+        assert!(
+            !should_republish_recovery_capsule(
+                false,
+                0,
+                true,
+                base_ts,
+                base_ts + hour * 3600,
+                safety_secs,
+            ),
+            "unexpected idle republish at hour {hour}"
+        );
+    }
+
+    // Dirty catalog change triggers immediate event-driven republish even at +10s.
+    assert!(should_republish_recovery_capsule(
+        true,
+        0,
+        true,
+        base_ts,
+        base_ts + 10,
+        safety_secs,
+    ));
+
+    // Segment shard repair triggers republish immediately even when dirty flag is false.
+    assert!(should_republish_recovery_capsule(
+        false,
+        1,
+        true,
+        base_ts,
+        base_ts + 60,
+        safety_secs,
+    ));
+
+    // Conservative 24h safety refresh fires once >= 24h have elapsed.
+    assert!(should_republish_recovery_capsule(
+        false,
+        0,
+        true,
+        base_ts,
+        base_ts + safety_secs,
+        safety_secs,
+    ));
+}
+
+#[test]
+fn reconcile_verified_file_health_promotes_audited_direct_and_packed_files() {
+    use crate::controller::durability::DurabilityMonitor;
+    use crate::identity::{IdentityBundle, generate_mnemonic};
+    use crate::metadata::{
+        BackupIntent, BackupPolicy, FileManifest, FileStorage, JournalEntry, JournalKind,
+        JournalState, PeerStats, PlacementHost, PlacementId, PlacementRecord, PlacementState,
+        ReceiptBinding, StorageReceipt, StripeProfile, TransferDirection, TransferProgress,
+        TransferStatus,
+    };
+    use uuid::Uuid;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db =
+        Arc::new(MetadataDb::open(&temp.path().join("meta.redb"), &Default::default()).unwrap());
+    let now = 1_700_000_000u64;
+
+    let owner_words = generate_mnemonic().unwrap();
+    let owner = IdentityBundle::from_mnemonic(&owner_words, now - 100).unwrap();
+    let owner_acct = owner.account().account_id();
+
+    let mut hosts = Vec::new();
+    for _ in 0..crate::config::TOTAL_SHARDS {
+        let words = generate_mnemonic().unwrap();
+        hosts.push(IdentityBundle::from_mnemonic(&words, now - 100).unwrap());
+    }
+
+    let file_id = Uuid::new_v4();
+    let version_id = Uuid::new_v4();
+    let profile = StripeProfile::new(16).unwrap();
+    let source_size = 1024 * 1024;
+    let shard_size = 4096u64;
+    let intent = BackupIntent {
+        file_id,
+        file_version_id: version_id,
+        owner_account_id: owner_acct,
+        source_size,
+        source_hash: [7u8; 32],
+        nonce: [8u8; 24],
+        profile,
+        policy: BackupPolicy::IndependentHosts,
+        created_at: now - 60,
+    };
+    let mut transfer = TransferProgress {
+        id: Uuid::new_v4(),
+        file_id: Some(file_id),
+        direction: TransferDirection::Upload,
+        status: TransferStatus::InProgress,
+        file_name: "photo.jpg".into(),
+        file_size: source_size,
+        total_chunks: 1,
+        chunks_completed: 0,
+        bytes_transferred: 0,
+        started_at: now - 60,
+        updated_at: now - 60,
+        error: None,
+        source_path: None,
+        nonce: Some(intent.nonce),
+        content_hash: Some(intent.source_hash),
+    };
+    db.begin_backup(&intent, &transfer).unwrap();
+    db.prepare_backup_chunk(file_id, 0, &[[44u8; 32]; 14], 4096)
+        .unwrap();
+
+    let mut pending = Vec::new();
+    let mut committed = Vec::new();
+    for (idx, host) in hosts.iter().enumerate() {
+        let peer_id = host.device_keypair().public().to_peer_id();
+        let pid = PlacementId::random();
+        let binding = ReceiptBinding {
+            placement_id: pid,
+            owner_account_id: owner_acct,
+            storage_recipient_public_key: [3u8; 32],
+            source_size: shard_size,
+            sealed_size: shard_size + 72,
+            sealed_root: [9u8; 32],
+            sealed_audit_root: [10u8; 32],
+            store_fingerprint: crate::metadata::placement_store_fingerprint(
+                pid, owner_acct, [3u8; 32], shard_size, [44u8; 32],
+            ),
+        };
+        let receipt =
+            StorageReceipt::sign(binding, now - 50, host.certificate(), host.device_keypair())
+                .unwrap();
+        let base = PlacementRecord {
+            id: pid,
+            owner_account_id: owner_acct,
+            file_id,
+            file_version_id: version_id,
+            chunk_index: 0,
+            shard_index: idx as u16,
+            source_size: shard_size,
+            source_hash: [44u8; 32],
+            storage_recipient_public_key: [3u8; 32],
+            host: None,
+            state: PlacementState::Pending,
+            receipt: None,
+            created_at: now - 60,
+            updated_at: now - 60,
+        };
+        pending.push(base.clone());
+        let mut done_row = base;
+        done_row.host = Some(PlacementHost {
+            account_id: host.account().account_id(),
+            device_peer_id: peer_id.to_bytes(),
+            addresses: Vec::new(),
+        });
+        done_row.state = PlacementState::Committed;
+        done_row.receipt = Some(receipt);
+        done_row.updated_at = now - 50;
+        committed.push(done_row);
+    }
+    let journal = JournalEntry {
+        id: Uuid::new_v4(),
+        owner_account_id: owner_acct,
+        kind: JournalKind::Upload,
+        state: JournalState::Prepared,
+        revision: 0,
+        placements: pending.iter().map(|r| r.id).collect(),
+        created_at: now - 60,
+        updated_at: now - 60,
+    };
+    db.begin_journal(&journal, &pending).unwrap();
+    db.advance_journal(journal.id, 0, JournalState::Applying, now - 50, &committed)
+        .unwrap();
+    db.advance_journal(journal.id, 1, JournalState::Committed, now - 49, &[])
+        .unwrap();
+
+    transfer.status = TransferStatus::Completed;
+    transfer.chunks_completed = 1;
+    transfer.bytes_transferred = source_size;
+    transfer.updated_at = now - 49;
+    let manifest = FileManifest {
+        storage: FileStorage::Direct,
+        profile,
+        id: file_id,
+        name: "photo.jpg".into(),
+        size: source_size,
+        content_hash: intent.source_hash,
+        nonce: intent.nonce,
+        merkle_root: [9u8; 32],
+        created_at: now - 60,
+        expires_at: None,
+    };
+    db.finish_backup(&manifest, &transfer).unwrap();
+
+    let durability = DurabilityMonitor::default();
+    // 1. Before any peer has been audited: must stay unverified (no false TABLE_FILE_HEALTH entry).
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::from([file_id]),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(db.get_file_health(&file_id).unwrap().is_none());
+    assert!(!durability.has_fresh_verified(&file_id));
+
+    // 2. Once all 14 host peers have fresh audits, even an empty `touched_files` set transitions the file to Healthy/Durable.
+    for host in &hosts {
+        let peer_bytes = host.device_keypair().public().to_peer_id().to_bytes();
+        db.put_peer(
+            &peer_bytes,
+            &PeerStats {
+                last_successful_audit: now - 10,
+                last_seen: now - 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    let cached = db.get_file_health(&file_id).unwrap().unwrap();
+    assert_eq!(cached.status, crate::metadata::HealthStatus::Healthy);
+    assert_eq!(cached.healthy_shards, crate::config::TOTAL_SHARDS);
+    assert!(durability.has_fresh_verified(&file_id));
+
+    // 3. If a host peer is later banned, re-evaluation transitions status to AtRisk (Degraded).
+    let banned_peer = hosts[0].device_keypair().public().to_peer_id().to_bytes();
+    db.put_peer(
+        &banned_peer,
+        &PeerStats {
+            score: crate::metadata::HARD_BAN_THRESHOLD - 5,
+            last_successful_audit: now - 10,
+            last_seen: now - 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::from([file_id]),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    let degraded = db.get_file_health(&file_id).unwrap().unwrap();
+    assert_eq!(degraded.status, crate::metadata::HealthStatus::AtRisk);
+    assert_eq!(
+        degraded.min_chunk_shards as usize,
+        crate::config::TOTAL_SHARDS - 1
+    );
+
+    // 4. Even a SoftBan with a fresh last_successful_audit (< 24h) immediately marks the file AtRisk.
+    let soft_banned_peer = hosts[1].device_keypair().public().to_peer_id().to_bytes();
+    let soft_stats = PeerStats {
+        score: crate::metadata::BAN_THRESHOLD - 1,
+        last_successful_audit: now - 5,
+        last_seen: now - 5,
+        ..Default::default()
+    };
+    assert!(matches!(
+        soft_stats.ban_state(now),
+        crate::metadata::BanReason::SoftBan { .. }
+    ));
+    db.put_peer(&soft_banned_peer, &soft_stats).unwrap();
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::from([file_id]),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    let soft_degraded = db.get_file_health(&file_id).unwrap().unwrap();
+    assert_eq!(soft_degraded.status, crate::metadata::HealthStatus::AtRisk);
+    assert_eq!(
+        soft_degraded.min_chunk_shards as usize,
+        crate::config::TOTAL_SHARDS - 2
+    );
+}
+
+#[test]
+fn reconcile_transitions_unreachable_probed_file_from_unknown_to_degraded_and_unavailable() {
+    use crate::controller::durability::DurabilityMonitor;
+    use crate::identity::{IdentityBundle, generate_mnemonic};
+    use crate::metadata::{
+        BackupIntent, BackupPolicy, FileManifest, FileStorage, JournalEntry, JournalKind,
+        JournalState, PeerStats, PlacementHost, PlacementId, PlacementRecord, PlacementState,
+        ReceiptBinding, StorageReceipt, StripeProfile, TransferDirection, TransferProgress,
+        TransferStatus,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(
+        &dir.path().join("meta.redb"),
+        &crate::config::MetadataConfig::default(),
+    )
+    .unwrap();
+    let now = 1_750_000_000u64;
+    let owner = IdentityBundle::from_mnemonic(&generate_mnemonic().unwrap(), now - 200).unwrap();
+    let owner_acct = owner.account().account_id();
+    let mut hosts = Vec::with_capacity(crate::config::TOTAL_SHARDS);
+    for _ in 0..crate::config::TOTAL_SHARDS {
+        hosts
+            .push(IdentityBundle::from_mnemonic(&generate_mnemonic().unwrap(), now - 200).unwrap());
+    }
+
+    let file_id = uuid::Uuid::new_v4();
+    let version_id = uuid::Uuid::new_v4();
+    let profile = StripeProfile::new(16).unwrap();
+    let source_size = 1024 * 1024u64;
+    let shard_size = 4096u64;
+    let intent = BackupIntent {
+        file_id,
+        file_version_id: version_id,
+        owner_account_id: owner_acct,
+        source_size,
+        source_hash: [21u8; 32],
+        nonce: [22u8; 24],
+        profile,
+        policy: BackupPolicy::IndependentHosts,
+        created_at: now - 100,
+    };
+    let mut transfer = TransferProgress {
+        id: uuid::Uuid::new_v4(),
+        file_id: Some(file_id),
+        direction: TransferDirection::Upload,
+        status: TransferStatus::InProgress,
+        file_name: "unreachable_test.bin".into(),
+        file_size: source_size,
+        total_chunks: 1,
+        chunks_completed: 0,
+        bytes_transferred: 0,
+        started_at: now - 100,
+        updated_at: now - 100,
+        error: None,
+        source_path: None,
+        nonce: Some(intent.nonce),
+        content_hash: Some(intent.source_hash),
+    };
+    db.begin_backup(&intent, &transfer).unwrap();
+    db.prepare_backup_chunk(file_id, 0, &[[31u8; 32]; 14], 4096)
+        .unwrap();
+
+    let mut pending = Vec::with_capacity(crate::config::TOTAL_SHARDS);
+    let mut committed = Vec::with_capacity(crate::config::TOTAL_SHARDS);
+    let mut placement_ids = Vec::with_capacity(crate::config::TOTAL_SHARDS);
+    for (idx, host) in hosts.iter().enumerate() {
+        let pid = PlacementId::random();
+        placement_ids.push(pid);
+        let binding = ReceiptBinding {
+            placement_id: pid,
+            owner_account_id: owner_acct,
+            storage_recipient_public_key: [3u8; 32],
+            source_size: shard_size,
+            sealed_size: shard_size + 72,
+            sealed_root: [41u8; 32],
+            sealed_audit_root: [42u8; 32],
+            store_fingerprint: crate::metadata::placement_store_fingerprint(
+                pid, owner_acct, [3u8; 32], shard_size, [31u8; 32],
+            ),
+        };
+        let receipt =
+            StorageReceipt::sign(binding, now - 85, host.certificate(), host.device_keypair())
+                .unwrap();
+        let p = PlacementRecord {
+            id: pid,
+            owner_account_id: owner_acct,
+            file_id,
+            file_version_id: version_id,
+            chunk_index: 0,
+            shard_index: idx as u16,
+            source_size: shard_size,
+            source_hash: [31u8; 32],
+            storage_recipient_public_key: [3u8; 32],
+            host: None,
+            state: PlacementState::Pending,
+            receipt: None,
+            created_at: now - 90,
+            updated_at: now - 90,
+        };
+        pending.push(p.clone());
+        committed.push(PlacementRecord {
+            host: Some(PlacementHost {
+                account_id: host.account().account_id(),
+                device_peer_id: host.device_keypair().public().to_peer_id().to_bytes(),
+                addresses: vec![],
+            }),
+            state: PlacementState::Committed,
+            receipt: Some(receipt),
+            updated_at: now - 85,
+            ..p
+        });
+    }
+    let journal = JournalEntry {
+        id: uuid::Uuid::new_v4(),
+        owner_account_id: owner_acct,
+        kind: JournalKind::Upload,
+        state: JournalState::Prepared,
+        revision: 0,
+        created_at: now - 90,
+        updated_at: now - 90,
+        placements: pending.iter().map(|r| r.id).collect(),
+    };
+    db.begin_journal(&journal, &pending).unwrap();
+    db.advance_journal(journal.id, 0, JournalState::Applying, now - 85, &committed)
+        .unwrap();
+    db.advance_journal(journal.id, 1, JournalState::Committed, now - 84, &[])
+        .unwrap();
+
+    transfer.status = TransferStatus::Completed;
+    transfer.chunks_completed = 1;
+    transfer.bytes_transferred = source_size;
+    transfer.updated_at = now - 84;
+    let manifest = FileManifest {
+        storage: FileStorage::Direct,
+        profile,
+        id: file_id,
+        name: "unreachable_test.bin".into(),
+        size: source_size,
+        content_hash: intent.source_hash,
+        nonce: intent.nonce,
+        merkle_root: [41u8; 32],
+        created_at: now - 100,
+        expires_at: None,
+    };
+    db.finish_backup(&manifest, &transfer).unwrap();
+
+    // Mark 13 hosts as recently audited, leaving host 13 unaudited (last_successful_audit == 0).
+    for host in &hosts[..13] {
+        db.put_peer(
+            &host.device_keypair().public().to_peer_id().to_bytes(),
+            &PeerStats {
+                last_successful_audit: now - 10,
+                last_seen: now - 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let durability = DurabilityMonitor::default();
+    // Without probing host 13 (never probed / skipped), the file must stay Unknown.
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::from([file_id]),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    assert!(db.get_file_health(&file_id).unwrap().is_none());
+    assert!(!durability.has_fresh_verified(&file_id));
+
+    // Once host 13's placement is explicitly probed Unreachable, transition to AtRisk / Degraded.
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::from([file_id]),
+        &HashSet::new(),
+        &HashSet::from([placement_ids[13]]),
+    );
+    let degraded = db.get_file_health(&file_id).unwrap().unwrap();
+    assert_eq!(degraded.status, crate::metadata::HealthStatus::AtRisk);
+    assert_eq!(degraded.min_chunk_shards, 13);
+    assert!(durability.has_fresh_verified(&file_id));
+
+    // When 7 placements are probed Unreachable (leaving < 8 verified), transition to Critical / Unavailable.
+    let seven_unreachable: HashSet<_> = placement_ids[7..].iter().copied().collect();
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::from([file_id]),
+        &HashSet::new(),
+        &seven_unreachable,
+    );
+    let unavailable = db.get_file_health(&file_id).unwrap().unwrap();
+    assert_eq!(unavailable.status, crate::metadata::HealthStatus::Critical);
+    assert_eq!(unavailable.min_chunk_shards, 7);
+}
+
+#[test]
+fn evicted_audit_error_is_neutral_and_does_not_penalize_score() {
+    use super::audits::{AuditErrorClass, classify_audit_rpc_error};
+    use crate::network::NetworkError;
+    use crate::network::protocol::RemoteError;
+
+    assert_eq!(
+        classify_audit_rpc_error(&NetworkError::PlacementRejected(RemoteError::Evicted)),
+        AuditErrorClass::Evicted
+    );
+    assert_eq!(
+        classify_audit_rpc_error(&NetworkError::PlacementRejected(RemoteError::NotFound)),
+        AuditErrorClass::Failed
+    );
+    assert_eq!(
+        classify_audit_rpc_error(&NetworkError::PlacementRejected(
+            RemoteError::ResourceUnavailable
+        )),
+        AuditErrorClass::Unreachable
+    );
+}
+
+#[tokio::test]
+async fn delete_reaper_handles_not_found_and_60d_ttl_without_double_severance() {
+    use crate::config::BackditConfig;
+    use crate::controller::durability::DurabilityMonitor;
+    use crate::identity::IdentityBundle;
+    use crate::metadata::{
+        FileManifest, FileStorage, JournalEntry, JournalKind, JournalState, MetadataDb,
+        PlacementHost, PlacementId, PlacementRecord, PlacementState, ReceiptBinding,
+        StorageReceipt, StripeProfile, TransferDirection, TransferProgress, TransferStatus,
+        placement_store_fingerprint,
+    };
+    use crate::network::protocol::{RemoteError, Response, ResponseOperation};
+    use crate::network::{NetworkCommand, NetworkError, NetworkHandle};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = BackditConfig::default();
+    let db = Arc::new(MetadataDb::open(&temp.path().join("reaper.redb"), &cfg.metadata).unwrap());
+    let now = crate::common::time::unix_timestamp().unwrap();
+    let owner = Arc::new(
+        IdentityBundle::from_mnemonic(
+            &bip39::Mnemonic::from_entropy(&[17u8; 32]).unwrap(),
+            now - 200,
+        )
+        .unwrap(),
+    );
+    let host_a = IdentityBundle::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[18u8; 32]).unwrap(),
+        now - 200,
+    )
+    .unwrap();
+    let host_b = IdentityBundle::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[19u8; 32]).unwrap(),
+        now - 200,
+    )
+    .unwrap();
+
+    let file_id = uuid::Uuid::new_v4();
+    let version_id = uuid::Uuid::new_v4();
+    let profile = StripeProfile::new(64).unwrap();
+    let init_transfer = TransferProgress {
+        id: file_id,
+        file_id: Some(file_id),
+        file_name: "gone.bin".into(),
+        file_size: 4096,
+        total_chunks: 1,
+        chunks_completed: 0,
+        bytes_transferred: 0,
+        direction: TransferDirection::Upload,
+        status: TransferStatus::InProgress,
+        error: None,
+        source_path: None,
+        nonce: Some([5u8; 24]),
+        content_hash: Some([4u8; 32]),
+        started_at: now - 100,
+        updated_at: now - 100,
+    };
+    let intent = crate::metadata::BackupIntent {
+        file_id,
+        file_version_id: version_id,
+        owner_account_id: owner.account().account_id(),
+        source_size: 4096,
+        source_hash: [4u8; 32],
+        nonce: [5u8; 24],
+        profile,
+        policy: crate::metadata::BackupPolicy::DegradedPrivate,
+        created_at: now - 100,
+    };
+    db.begin_backup(&intent, &init_transfer).unwrap();
+    let make_committed = |shard_idx: u16, host: &IdentityBundle| -> PlacementRecord {
+        let pid = PlacementId::random();
+        let receipt = StorageReceipt::sign(
+            ReceiptBinding {
+                placement_id: pid,
+                owner_account_id: owner.account().account_id(),
+                storage_recipient_public_key: owner.account().storage_recipient_public(),
+                source_size: 512,
+                sealed_size: 584,
+                sealed_root: [8u8; 32],
+                sealed_audit_root: [9u8; 32],
+                store_fingerprint: placement_store_fingerprint(
+                    pid,
+                    owner.account().account_id(),
+                    owner.account().storage_recipient_public(),
+                    512,
+                    [7u8; 32],
+                ),
+            },
+            now - 100,
+            host.certificate(),
+            host.device_keypair(),
+        )
+        .unwrap();
+        PlacementRecord {
+            id: pid,
+            owner_account_id: owner.account().account_id(),
+            file_id,
+            file_version_id: version_id,
+            chunk_index: 0,
+            shard_index: shard_idx,
+            source_size: 512,
+            source_hash: [7u8; 32],
+            storage_recipient_public_key: owner.account().storage_recipient_public(),
+            host: Some(PlacementHost {
+                account_id: host.account().account_id(),
+                device_peer_id: host.device_keypair().public().to_peer_id().to_bytes(),
+                addresses: vec![],
+            }),
+            state: PlacementState::Pending,
+            receipt: None,
+            created_at: now - 100,
+            updated_at: now - 100,
+        }
+        .with_receipt(receipt)
+    };
+    trait WithReceipt {
+        fn with_receipt(self, r: StorageReceipt) -> Self;
+    }
+    impl WithReceipt for PlacementRecord {
+        fn with_receipt(mut self, r: StorageReceipt) -> Self {
+            self.state = PlacementState::Committed;
+            self.receipt = Some(r);
+            self
+        }
+    }
+
+    let p_notfound = make_committed(0, &host_a);
+    let p_expired = make_committed(1, &host_b);
+    let mut all_committed = vec![p_notfound.clone(), p_expired.clone()];
+    for shard_idx in 2..(crate::config::TOTAL_SHARDS as u16) {
+        all_committed.push(make_committed(shard_idx, &host_a));
+    }
+    let up_j = JournalEntry {
+        id: uuid::Uuid::new_v4(),
+        owner_account_id: owner.account().account_id(),
+        kind: JournalKind::Upload,
+        state: JournalState::Prepared,
+        revision: 0,
+        placements: all_committed.iter().map(|p| p.id).collect(),
+        created_at: now - 100,
+        updated_at: now - 100,
+    };
+    let all_init: Vec<PlacementRecord> = all_committed
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            p.state = PlacementState::Pending;
+            p.receipt = None;
+            p
+        })
+        .collect();
+    db.begin_journal(&up_j, &all_init).unwrap();
+    db.advance_journal(
+        up_j.id,
+        0,
+        JournalState::Applying,
+        now - 100,
+        &all_committed,
+    )
+    .unwrap();
+    db.advance_journal(up_j.id, 1, JournalState::Committed, now - 100, &[])
+        .unwrap();
+
+    let mut transfer = init_transfer;
+    transfer.status = TransferStatus::Completed;
+    transfer.chunks_completed = 1;
+    transfer.bytes_transferred = 4096;
+    let manifest = FileManifest {
+        storage: FileStorage::Direct,
+        profile,
+        id: file_id,
+        name: "gone.bin".into(),
+        size: 4096,
+        content_hash: [4u8; 32],
+        nonce: [5u8; 24],
+        merkle_root: [6u8; 32],
+        created_at: now - 100,
+        expires_at: None,
+    };
+    db.finish_backup(&manifest, &transfer).unwrap();
+
+    // Mark backup Deleting -> list_files() hides it immediately!
+    db.mark_backup_deleting(&intent, now).unwrap();
+    assert!(db.is_backup_deleting(file_id).unwrap());
+    assert!(db.list_files().unwrap().is_empty());
+
+    // Begin Delete journals (applying severance once).
+    let mut dp_nf = p_notfound.clone();
+    dp_nf.state = PlacementState::DeletePending;
+    let j_nf = JournalEntry {
+        id: uuid::Uuid::new_v4(),
+        owner_account_id: owner.account().account_id(),
+        kind: JournalKind::Delete,
+        state: JournalState::Prepared,
+        revision: 0,
+        placements: vec![dp_nf.id],
+        created_at: now - 10,
+        updated_at: now - 10,
+    };
+    db.begin_journal(&j_nf, &[dp_nf]).unwrap();
+
+    let mut dp_exp = p_expired.clone();
+    dp_exp.state = PlacementState::DeletePending;
+    let j_exp = JournalEntry {
+        id: uuid::Uuid::new_v4(),
+        owner_account_id: owner.account().account_id(),
+        kind: JournalKind::Delete,
+        state: JournalState::Prepared,
+        revision: 0,
+        placements: vec![dp_exp.id],
+        created_at: now - super::DELETE_JOURNAL_TTL_SECS - 10,
+        updated_at: now - super::DELETE_JOURNAL_TTL_SECS - 10,
+    };
+    db.begin_journal(&j_exp, &[dp_exp]).unwrap();
+
+    let host_a_acct = host_a.account().account_id();
+    let ledger_a_before = db.get_bilateral_ledger(host_a_acct).unwrap().unwrap();
+    let ledger_b_before = db
+        .get_bilateral_ledger(host_b.account().account_id())
+        .unwrap()
+        .unwrap();
+
+    // Mock network: host_a returns RemoteError::NotFound cleanly; host_b is unreachable.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetworkCommand>(32);
+    let network = NetworkHandle { cmd_tx };
+    let host_a_peer = host_a.device_keypair().public().to_peer_id();
+    let owner_peer = owner.device_keypair().public().to_peer_id();
+    let adm_a =
+        crate::network::protocol::Admission::new(host_a.account().account_id(), vec![]).unwrap();
+    let resp_task = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            if let NetworkCommand::ConnectPlacementPeer { response, .. } = cmd {
+                let _ = response.send(Ok(()));
+            } else if let NetworkCommand::Placement {
+                peer,
+                request,
+                response,
+                ..
+            } = cmd
+            {
+                let ts = crate::common::time::unix_timestamp().unwrap_or(now);
+                if peer == host_a_peer {
+                    let reply = match &request.control.body {
+                        crate::network::protocol::RequestOperation::Hello => {
+                            let ch = adm_a.hello(&request.control, owner_peer, ts).unwrap();
+                            Response::signed(
+                                &host_a,
+                                &request.control,
+                                ch.session,
+                                ResponseOperation::Challenge { challenge: ch },
+                                vec![],
+                                ts,
+                            )
+                        }
+                        crate::network::protocol::RequestOperation::Prove { .. } => {
+                            let exp = adm_a.prove(&request.control, owner_peer, ts).unwrap();
+                            Response::signed(
+                                &host_a,
+                                &request.control,
+                                request.control.auth.session,
+                                ResponseOperation::Ready {
+                                    expires_at: exp,
+                                    pool_open: Some(true),
+                                },
+                                vec![],
+                                ts,
+                            )
+                        }
+                        _ => Response::signed(
+                            &host_a,
+                            &request.control,
+                            request.control.auth.session,
+                            ResponseOperation::Error {
+                                code: RemoteError::NotFound,
+                            },
+                            vec![],
+                            ts,
+                        ),
+                    };
+                    let _ = response.send(Ok(reply.unwrap()));
+                } else {
+                    let _ = response.send(Err(NetworkError::PeerUnreachable("offline".into())));
+                }
+            }
+        }
+    });
+
+    let workers = crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new());
+    let clients = Arc::new(crate::network::protocol::PlacementClientPool::new(
+        owner.clone(),
+        network.clone(),
+        workers.clone(),
+    ));
+    let shard_store = Arc::new(
+        crate::storage::OwnedShardStore::open(temp.path().join("owned"), workers.clone())
+            .await
+            .unwrap(),
+    );
+    let sentinel = super::Sentinel::new(
+        db.clone(),
+        shard_store,
+        network.clone(),
+        Arc::new(
+            crate::runtime_config::RuntimeConfig::new(cfg, &temp.path().join("cfg.toml")).unwrap(),
+        ),
+    )
+    .with_identity_bundle(owner.clone())
+    .with_placement_pool(clients)
+    .with_durability_monitor(Arc::new(DurabilityMonitor::default()));
+
+    sentinel.reap_pending_deletes(now).await;
+
+    assert!(db.unfinished_journals().unwrap().is_empty());
+    assert_eq!(
+        db.get_placement(p_notfound.id).unwrap().unwrap().state,
+        PlacementState::Deleted
+    );
+    assert_eq!(
+        db.get_placement(p_expired.id).unwrap().unwrap().state,
+        PlacementState::Deleted
+    );
+    // Reaping must NEVER duplicate severance or double-subtract bytes_stored_by_peer.
+    let ledger_a_after = db.get_bilateral_ledger(host_a_acct).unwrap().unwrap();
+    let ledger_b_after = db
+        .get_bilateral_ledger(host_b.account().account_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ledger_a_after.bytes_stored_by_peer,
+        ledger_a_before.bytes_stored_by_peer
+    );
+    assert_eq!(
+        ledger_a_after.balance_byte_seconds,
+        ledger_a_before.balance_byte_seconds
+    );
+    assert_eq!(
+        ledger_b_after.bytes_stored_by_peer,
+        ledger_b_before.bytes_stored_by_peer
+    );
+    assert_eq!(
+        ledger_b_after.balance_byte_seconds,
+        ledger_b_before.balance_byte_seconds
+    );
+
+    drop(sentinel);
+    drop(network);
+    let _ = workers.shutdown(std::time::Duration::from_secs(2)).await;
+    let _ = resp_task.await;
+}
+
+#[test]
+fn reconcile_flips_repaired_file_to_healthy_immediately_after_replacement_audit() {
+    use crate::controller::durability::DurabilityMonitor;
+    use crate::identity::{IdentityBundle, generate_mnemonic};
+    use crate::metadata::{
+        BackupIntent, BackupPolicy, FileManifest, FileStorage, JournalEntry, JournalKind,
+        JournalState, OutboundAuditOutcome, PeerStats, PlacementHost, PlacementId, PlacementRecord,
+        PlacementState, ReceiptBinding, StorageReceipt, StripeProfile, TransferDirection,
+        TransferProgress, TransferStatus,
+    };
+    use uuid::Uuid;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db =
+        Arc::new(MetadataDb::open(&temp.path().join("meta.redb"), &Default::default()).unwrap());
+    let now = 1_750_000_000u64;
+
+    let owner_words = generate_mnemonic().unwrap();
+    let owner = IdentityBundle::from_mnemonic(&owner_words, now - 100).unwrap();
+    let owner_acct = owner.account().account_id();
+
+    let mut hosts = Vec::new();
+    for _ in 0..crate::config::TOTAL_SHARDS {
+        let words = generate_mnemonic().unwrap();
+        hosts.push(IdentityBundle::from_mnemonic(&words, now - 100).unwrap());
+    }
+
+    let file_id = Uuid::new_v4();
+    let version_id = Uuid::new_v4();
+    let profile = StripeProfile::new(16).unwrap();
+    let source_size = 1024 * 1024;
+    let shard_size = 4096u64;
+    let intent = BackupIntent {
+        file_id,
+        file_version_id: version_id,
+        owner_account_id: owner_acct,
+        source_size,
+        source_hash: [4u8; 32],
+        nonce: [5u8; 24],
+        profile,
+        policy: BackupPolicy::IndependentHosts,
+        created_at: now - 60,
+    };
+    let mut transfer = TransferProgress {
+        id: Uuid::new_v4(),
+        file_id: Some(file_id),
+        direction: TransferDirection::Upload,
+        status: TransferStatus::InProgress,
+        file_name: "healed.bin".into(),
+        file_size: source_size,
+        total_chunks: 1,
+        chunks_completed: 0,
+        bytes_transferred: 0,
+        started_at: now - 60,
+        updated_at: now - 60,
+        error: None,
+        source_path: None,
+        nonce: Some(intent.nonce),
+        content_hash: Some(intent.source_hash),
+    };
+    db.begin_backup(&intent, &transfer).unwrap();
+    db.prepare_backup_chunk(file_id, 0, &[[44u8; 32]; 14], 4096)
+        .unwrap();
+
+    let mut pending = Vec::new();
+    let mut committed = Vec::new();
+    for (idx, host) in hosts.iter().enumerate() {
+        let peer_id = host.device_keypair().public().to_peer_id();
+        let pid = PlacementId::random();
+        let binding = ReceiptBinding {
+            placement_id: pid,
+            owner_account_id: owner_acct,
+            storage_recipient_public_key: [3u8; 32],
+            source_size: shard_size,
+            sealed_size: shard_size + 72,
+            sealed_root: [9u8; 32],
+            sealed_audit_root: [10u8; 32],
+            store_fingerprint: crate::metadata::placement_store_fingerprint(
+                pid, owner_acct, [3u8; 32], shard_size, [44u8; 32],
+            ),
+        };
+        let receipt =
+            StorageReceipt::sign(binding, now - 50, host.certificate(), host.device_keypair())
+                .unwrap();
+        let base = PlacementRecord {
+            id: pid,
+            owner_account_id: owner_acct,
+            file_id,
+            file_version_id: version_id,
+            chunk_index: 0,
+            shard_index: idx as u16,
+            source_size: shard_size,
+            source_hash: [44u8; 32],
+            storage_recipient_public_key: [3u8; 32],
+            host: None,
+            state: PlacementState::Pending,
+            receipt: None,
+            created_at: now - 60,
+            updated_at: now - 60,
+        };
+        pending.push(base.clone());
+        let mut done_row = base;
+        done_row.host = Some(PlacementHost {
+            account_id: host.account().account_id(),
+            device_peer_id: peer_id.to_bytes(),
+            addresses: Vec::new(),
+        });
+        done_row.state = PlacementState::Committed;
+        done_row.receipt = Some(receipt);
+        done_row.updated_at = now - 50;
+        committed.push(done_row);
+    }
+    let journal = JournalEntry {
+        id: Uuid::new_v4(),
+        owner_account_id: owner_acct,
+        kind: JournalKind::Upload,
+        state: JournalState::Prepared,
+        revision: 0,
+        placements: pending.iter().map(|r| r.id).collect(),
+        created_at: now - 60,
+        updated_at: now - 60,
+    };
+    db.begin_journal(&journal, &pending).unwrap();
+    db.advance_journal(journal.id, 0, JournalState::Applying, now - 50, &committed)
+        .unwrap();
+    db.advance_journal(journal.id, 1, JournalState::Committed, now - 49, &[])
+        .unwrap();
+
+    for host in &hosts[1..] {
+        db.put_peer(
+            &host.device_keypair().public().to_peer_id().to_bytes(),
+            &PeerStats {
+                last_successful_audit: now - 30,
+                last_seen: now - 30,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    transfer.status = TransferStatus::Completed;
+    transfer.chunks_completed = 1;
+    transfer.bytes_transferred = source_size;
+    transfer.updated_at = now - 49;
+    let manifest = FileManifest {
+        storage: FileStorage::Direct,
+        profile,
+        id: file_id,
+        name: "healed.bin".into(),
+        size: source_size,
+        content_hash: intent.source_hash,
+        nonce: intent.nonce,
+        merkle_root: [8u8; 32],
+        created_at: now - 60,
+        expires_at: None,
+    };
+    db.finish_backup(&manifest, &transfer).unwrap();
+
+    let durability = DurabilityMonitor::default();
+    // Simulate pre-repair degraded state (shard 0 failed; host 0 never audited yet).
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::from([file_id]),
+        &HashSet::from([committed[0].id]),
+        &HashSet::new(),
+    );
+    assert_eq!(
+        db.get_file_health(&file_id).unwrap().unwrap().status,
+        crate::metadata::HealthStatus::AtRisk
+    );
+
+    // Record the post-repair Merkle audit pass for shard 0's host and reconcile with no failed IDs.
+    let repaired_peer = hosts[0].device_keypair().public().to_peer_id().to_bytes();
+    db.record_outbound_audit(&repaired_peer, OutboundAuditOutcome::MerklePass, now + 5)
+        .unwrap();
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now + 5,
+        &HashSet::from([file_id]),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    let healed = db.get_file_health(&file_id).unwrap().unwrap();
+    assert_eq!(healed.status, crate::metadata::HealthStatus::Healthy);
+    assert_eq!(healed.healthy_shards, crate::config::TOTAL_SHARDS);
+    assert!(durability.has_fresh_verified(&file_id));
+}

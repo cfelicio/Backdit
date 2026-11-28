@@ -1,0 +1,784 @@
+use super::setup::{
+    ListenerSetup, bind_listeners_and_bootnodes, prune_headroom, try_reserve_relay,
+};
+use super::*;
+
+/// Main network event loop.
+pub async fn run_network_loop(
+    swarm: Swarm<BackditBehaviour>,
+    cmd_rx: mpsc::Receiver<NetworkCommand>,
+    runtime_config: Arc<RuntimeConfig>,
+    metadata_db: Option<Arc<MetadataDb>>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), NetworkError> {
+    run_network_loop_with_host(swarm, cmd_rx, runtime_config, metadata_db, cancel, None).await
+}
+
+pub(in crate::network) async fn run_network_loop_with_host(
+    swarm: Swarm<BackditBehaviour>,
+    cmd_rx: mpsc::Receiver<NetworkCommand>,
+    runtime_config: Arc<RuntimeConfig>,
+    metadata_db: Option<Arc<MetadataDb>>,
+    cancel: tokio_util::sync::CancellationToken,
+    host: Option<Arc<HostService>>,
+) -> Result<(), NetworkError> {
+    let watermarks = Watermarks::from_network_config(&runtime_config.active().network);
+    run_network_loop_with_options(
+        swarm,
+        cmd_rx,
+        runtime_config,
+        metadata_db,
+        cancel,
+        host,
+        watermarks,
+    )
+    .await
+}
+
+const KAD_HEALTHY_PEERS_THRESHOLD: usize = 20;
+pub(super) const KAD_INITIAL_DISCOVERY_DELAY: Duration = Duration::from_secs(2);
+pub(super) const KAD_RECOVERY_MIN_BACKOFF: Duration = Duration::from_secs(15);
+const KAD_ISOLATED_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const KAD_RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(1800);
+const KAD_HEALTHY_RECHECK: Duration = Duration::from_secs(300);
+
+/// Compute the next Kademlia discovery backoff and timer delay.
+/// Completely isolated nodes (`connected_peers == 0`) stay capped at 60s so they
+/// reconnect promptly when a bootnode comes back online, while partially connected
+/// nodes back off up to 30m.
+pub(in crate::network) fn advance_kad_recovery_backoff(
+    current: Duration,
+    connected_peers: usize,
+    passive_discovery_allowed: bool,
+) -> (Duration, Duration) {
+    if passive_discovery_allowed && connected_peers < KAD_HEALTHY_PEERS_THRESHOLD {
+        let cap = if connected_peers == 0 {
+            KAD_ISOLATED_MAX_BACKOFF
+        } else {
+            KAD_RECOVERY_MAX_BACKOFF
+        };
+        let next = current
+            .saturating_mul(2)
+            .clamp(KAD_RECOVERY_MIN_BACKOFF, cap);
+        (next, next)
+    } else {
+        (KAD_RECOVERY_MIN_BACKOFF, KAD_HEALTHY_RECHECK)
+    }
+}
+
+pub(in crate::network) async fn run_network_loop_with_options(
+    mut swarm: Swarm<BackditBehaviour>,
+    mut cmd_rx: mpsc::Receiver<NetworkCommand>,
+    runtime_config: Arc<RuntimeConfig>,
+    metadata_db: Option<Arc<MetadataDb>>,
+    cancel: tokio_util::sync::CancellationToken,
+    host: Option<Arc<HostService>>,
+    watermarks: Watermarks,
+) -> Result<(), NetworkError> {
+    let workers = WorkerSet::new(cancel.clone());
+    let cpu = host.as_ref().map_or_else(
+        || crate::workers::PlacementCpu::with_workers(workers.clone()),
+        |host| host.cpu(),
+    );
+    let mut placements =
+        PlacementRuntime::new(host, swarm.behaviour().placement_streams.new_control(), cpu)
+            .map_err(|_| NetworkError::Protocol("Placement stream registration failed".into()))?;
+    let mut placement_incoming = placements.streams.take_incoming();
+    let mut placement_expiry = tokio::time::interval(Duration::from_secs(5));
+    let mut routes = crate::network::placement_routes::PlacementRoutes::default();
+    let mut route_expiry = tokio::time::interval(Duration::from_secs(1));
+    // Network settings are immutable during this runtime; updates require restart.
+    let config = runtime_config.active().network;
+    fn peer_id_from_multiaddr(addr: &libp2p::Multiaddr) -> Option<libp2p::PeerId> {
+        addr.iter().find_map(|p| match p {
+            libp2p::multiaddr::Protocol::P2p(peer_id) => Some(peer_id),
+            _ => None,
+        })
+    }
+
+    // Track pending outbound requests
+    let mut pending = PendingRequests::default();
+
+    // Pre-parse trusted peer IDs (friends) once (supports bare PeerId or multiaddr).
+    let trusted_peers: std::collections::HashSet<libp2p::PeerId> = config
+        .friends
+        .iter()
+        .filter_map(|s| {
+            let parsed = crate::config::NetworkConfig::parse_friend_peer_id(s);
+            if parsed.is_none() {
+                warn!(peer_id = %s, "Invalid friends peer id in config (ignored)");
+            }
+            parsed
+        })
+        .collect();
+
+    // Pre-parse trusted build hashes once (lowercase for matching).
+    let trusted_build_hashes: std::collections::HashSet<String> = config
+        .trusted_build_hashes
+        .iter()
+        .map(|hash| hash.trim().to_ascii_lowercase())
+        .filter(|hash| !hash.is_empty())
+        .collect();
+
+    let mut build_hash_state = BuildHashState::default();
+
+    let effective_bootnodes = config.effective_bootnodes();
+    let bootnode_peers: HashSet<libp2p::PeerId> = effective_bootnodes
+        .iter()
+        .filter_map(|s| {
+            s.parse::<Multiaddr>()
+                .ok()
+                .and_then(|a| peer_id_from_multiaddr(&a))
+        })
+        .collect();
+    let mut headroom = ConnectionHeadroom::default();
+    if let Some(db) = metadata_db.as_ref() {
+        let db = db.clone();
+        let initial_partners = tokio::task::spawn_blocking(move || {
+            let now = crate::common::time::unix_timestamp().unwrap_or(0);
+            db.list_sticky_bilateral_partners(now, crate::metadata::MAX_STICKY_PARTNERS)
+                .map(|list| list.into_iter().map(|c| c.peer_id).collect::<HashSet<_>>())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        headroom.set_active_partners(initial_partners);
+    }
+    let mut headroom_expiry = tokio::time::interval(Duration::from_secs(5));
+    headroom_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Pre-parse banned peer IDs once; this can be updated at runtime via NetworkCommand.
+    let mut banned_peers: std::collections::HashSet<libp2p::PeerId> = config
+        .banned_peers
+        .iter()
+        .filter_map(|s| match libp2p::PeerId::from_str(s) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                warn!(peer_id = %s, "Invalid banned peer id in config (ignored)");
+                None
+            }
+        })
+        .collect();
+
+    let allow_local_addrs = crate::network::address_hygiene::allow_local_network(&config);
+    let has_configured_global_anchor = effective_bootnodes
+        .iter()
+        .chain(config.external_addresses.iter())
+        .filter_map(|s| s.parse::<Multiaddr>().ok())
+        .any(|a| crate::network::address_hygiene::is_routable_external_addr(&a));
+    let mut loopback_conns: std::collections::HashMap<
+        PeerId,
+        HashSet<libp2p::swarm::ConnectionId>,
+    > = std::collections::HashMap::new();
+    let mut loopback_peers: HashSet<PeerId> = HashSet::new();
+    let mut inbound_subnet_guard = InboundConnectionSubnetGuard::default();
+    let mut kad_subnet_guard = KademliaSubnetGuard::default();
+    let mut pow_verified_peers: HashSet<PeerId> = HashSet::new();
+    let mut unverified_connected_at: std::collections::HashMap<PeerId, Instant> =
+        std::collections::HashMap::new();
+    let mut pending_inbound_streams: Vec<(PeerId, libp2p::Stream, Instant)> = Vec::new();
+    let mut peer_conn_addrs: std::collections::HashMap<
+        PeerId,
+        Vec<(libp2p::swarm::ConnectionId, bool, Multiaddr)>,
+    > = std::collections::HashMap::new();
+    let mut upnp_unavailable_logged = false;
+    let mut ipv4_listeners: HashSet<ListenerId> = HashSet::new();
+    let mut ipv6_listeners: HashSet<ListenerId> = HashSet::new();
+    let mut relay_listeners: std::collections::HashMap<ListenerId, PeerId> =
+        std::collections::HashMap::new();
+    let mut failed_relay_peers: std::collections::HashMap<PeerId, Instant> =
+        std::collections::HashMap::new();
+    let mut server_relay_reservations: usize = 0;
+
+    let (kad_recovery_enabled, mut kad_recovery_backoff, kad_recovery_sleep) =
+        bind_listeners_and_bootnodes(
+            &mut swarm,
+            ListenerSetup {
+                config: &config,
+                effective_bootnodes: &effective_bootnodes,
+                allow_local_addrs,
+                banned_peers: &banned_peers,
+                ipv4_listeners: &mut ipv4_listeners,
+                ipv6_listeners: &mut ipv6_listeners,
+            },
+        )?;
+    tokio::pin!(kad_recovery_sleep);
+
+    loop {
+        let stream_jobs = placements.streams.has_jobs();
+        tokio::select! {
+            biased;
+            // Check for shutdown signal
+            _ = cancel.cancelled() => {
+                info!("Network loop shutting down");
+                break;
+            }
+            _ = placement_expiry.tick() => { placements.streams.expire_idle(); }
+            _ = route_expiry.tick() => {
+                routes.tick(&mut swarm);
+                // Allow 5s for slow WAN / relayed Identify handshakes before dropping early inbound streams.
+                const PENDING_INBOUND_GRACE: Duration = Duration::from_secs(5);
+                const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(15);
+                pending_inbound_streams.retain(|(peer, _, arrived)| {
+                    !banned_peers.contains(peer) && arrived.elapsed() < PENDING_INBOUND_GRACE
+                });
+                let timed_out: Vec<PeerId> = unverified_connected_at
+                    .iter()
+                    .filter_map(|(peer, connected_at)| {
+                        if !pow_verified_peers.contains(peer)
+                            && connected_at.elapsed() >= IDENTIFY_TIMEOUT
+                        {
+                            Some(*peer)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for peer in timed_out {
+                    unverified_connected_at.remove(&peer);
+                    pending_inbound_streams.retain(|(p, _, _)| *p != peer);
+                    warn!(peer_id = %peer, "Peer did not complete Identify/PoW within timeout; disconnecting");
+                    let _ = swarm.disconnect_peer_id(peer);
+                }
+            }
+            _ = headroom_expiry.tick() => {
+                prune_headroom(
+                    &mut swarm,
+                    &mut placements,
+                    &routes,
+                    &headroom,
+                    &watermarks,
+                    &trusted_peers,
+                    &bootnode_peers,
+                );
+            }
+            _ = async {
+                if kad_recovery_enabled {
+                    (&mut kad_recovery_sleep).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let connected = swarm.connected_peers().count();
+                let passive_allowed = should_run_passive_discovery(connected, &config);
+                if passive_allowed && connected < KAD_HEALTHY_PEERS_THRESHOLD {
+                    for bootnode in &effective_bootnodes {
+                        if let Ok(addr) = bootnode.parse::<Multiaddr>() {
+                            let peer_id = peer_id_from_multiaddr(&addr);
+                            if let Some(pid) = peer_id
+                                && (banned_peers.contains(&pid) || swarm.is_connected(&pid))
+                            {
+                                continue;
+                            }
+                            let _ = swarm.dial(addr);
+                        }
+                    }
+                    let _ = swarm.behaviour_mut().kademlia.bootstrap();
+                    swarm.behaviour_mut().kademlia.get_closest_peers(libp2p::PeerId::random());
+                }
+                let (next_backoff, base_delay) =
+                    advance_kad_recovery_backoff(kad_recovery_backoff, connected, passive_allowed);
+                kad_recovery_backoff = next_backoff;
+                let jitter_factor = 0.85 + (rand::random::<f64>() * 0.30);
+                let next_delay = Duration::from_secs_f64(base_delay.as_secs_f64() * jitter_factor);
+                kad_recovery_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + next_delay);
+            }
+            Some(completion) = placements.streams.completed(), if stream_jobs => {
+                headroom.touch(completion.peer(), Instant::now());
+                placements.streams.finish(completion, |peer| {
+                    !banned_peers.contains(&peer)
+                        && (config.mode != crate::config::NetworkMode::FriendsOnly || trusted_peers.contains(&peer))
+                });
+            }
+            Some((peer, stream)) = async {
+                match &mut placement_incoming {
+                    Some(incoming) => incoming.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !banned_peers.contains(&peer)
+                    && (config.mode != crate::config::NetworkMode::FriendsOnly || trusted_peers.contains(&peer))
+                    && let Some(host) = &placements.host {
+                    if pow_verified_peers.contains(&peer) {
+                        headroom.touch(peer, Instant::now());
+                        let observed_addr = peer_conn_addrs.get(&peer).and_then(|conns| {
+                            conns
+                                .iter()
+                                .rev()
+                                .find(|(_, is_inbound, _)| *is_inbound)
+                                .or_else(|| conns.last())
+                                .map(|(_, _, addr)| addr.clone())
+                        });
+                        placements.streams.accept(peer, stream, host.clone(), observed_addr);
+                    } else {
+                        const MAX_PENDING_INBOUND_STREAMS: usize = 64;
+                        const MAX_PENDING_INBOUND_PER_PEER: usize = 2;
+                        let peer_pending = pending_inbound_streams
+                            .iter()
+                            .filter(|(p, _, _)| *p == peer)
+                            .count();
+                        if pending_inbound_streams.len() < MAX_PENDING_INBOUND_STREAMS
+                            && peer_pending < MAX_PENDING_INBOUND_PER_PEER
+                        {
+                            pending_inbound_streams.push((peer, stream, Instant::now()));
+                        } else {
+                            tracing::debug!(peer_id = %peer, "Dropping unverified inbound placement stream");
+                        }
+                    }
+                }
+            }
+            // Handle incoming commands
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    NetworkCommand::PlacementTransportStats { response } => {
+                        placements.streams.expire_idle();
+                        let _ = response.send(placements.streams.stats());
+                    }
+                    NetworkCommand::PlacementAddresses { peer, response } => { let _ = response.send(routes.addresses(peer)); }
+                    NetworkCommand::PlacementAddressesBatch { peers, response } => {
+                        let _ = response.send(routes.addresses_batch(&peers));
+                    }
+                    NetworkCommand::ObservedPeerEndpointsBatch { peers, response } => {
+                        let _ = response.send(routes.observed_endpoints_batch(&peers));
+                    }
+                    NetworkCommand::UpdateActivePartners { peers, response } => {
+                        headroom.set_active_partners(peers);
+                        let _ = response.send(());
+                    }
+                    NetworkCommand::PlacementRouteStats { response } => {
+                        let providers = swarm.behaviour_mut().kademlia.store_mut().provided().count();
+                        let _ = response.send(routes.stats(providers));
+                    }
+                    NetworkCommand::GetZeroStoragePeers { response } => {
+                        let _ = response.send(build_hash_state.zero_storage_peers());
+                    }
+                    NetworkCommand::GetPoolClosedPeers { response } => {
+                        let _ = response.send(build_hash_state.pool_closed_peers());
+                    }
+                    NetworkCommand::RecordPeerPoolStatus { peer, pool_open } => {
+                        build_hash_state.record_peer_pool_status(peer, pool_open);
+                    }
+                    NetworkCommand::ConnectPlacementPeer { peer, hints, response } => {
+                        if banned_peers.contains(&peer)
+                            || (config.mode == crate::config::NetworkMode::FriendsOnly && !trusted_peers.contains(&peer)) {
+                            let _ = response.send(Err(NetworkError::PlacementAuthenticationFailed));
+                        } else {
+                            headroom.touch(peer, Instant::now());
+                            routes.connect(&mut swarm, peer, hints, response);
+                        }
+                    }
+                    NetworkCommand::Placement { peer, request, host_revocations, response } => {
+                        if banned_peers.contains(&peer)
+                            || (config.mode == crate::config::NetworkMode::FriendsOnly && !trusted_peers.contains(&peer)) {
+                            let _ = response.send(Err(NetworkError::PlacementRejected(crate::network::protocol::RemoteError::Unauthorized)));
+                        } else {
+                            headroom.touch(peer, Instant::now());
+                            placements.send(&mut swarm, peer, *request, host_revocations, response);
+                        }
+                    }
+                    NetworkCommand::DisconnectPeer { peer } => {
+                        placements.disconnect(peer);
+                        handle_command(&mut swarm, NetworkCommand::DisconnectPeer { peer }, &mut pending);
+                    }
+                    NetworkCommand::Dial { addr, response } => {
+                        if let Some(peer_id) = peer_id_from_multiaddr(&addr)
+                            && banned_peers.contains(&peer_id)
+                        {
+                            let _ = response.send(Err(NetworkError::Dial("Peer is banned".into())));
+                        } else {
+                            handle_command(&mut swarm, NetworkCommand::Dial { addr, response }, &mut pending);
+                        }
+                    }
+
+                    NetworkCommand::SetBannedPeers { peers, response } => {
+                        banned_peers = peers;
+
+                        // Best-effort: disconnect any peers that are now banned.
+                        let connected: Vec<libp2p::PeerId> = swarm.connected_peers().cloned().collect();
+                        for peer in connected {
+                            if banned_peers.contains(&peer) {
+                                placements.disconnect(peer);
+                                let _ = swarm.disconnect_peer_id(peer);
+                            }
+                        }
+
+                        let _ = response.send(());
+                    }
+
+                    NetworkCommand::GetReachability { response } => {
+                        let nat_status = match swarm.behaviour().autonat.nat_status() {
+                            autonat::NatStatus::Public(_) => "public".to_string(),
+                            autonat::NatStatus::Private => "private".to_string(),
+                            autonat::NatStatus::Unknown => "unknown".to_string(),
+                        };
+                        let has_v4 = !ipv4_listeners.is_empty()
+                            || swarm.listeners().any(|a| {
+                                !a.iter().any(|p| p == Protocol::P2pCircuit)
+                                    && a.iter().any(|p| matches!(p, Protocol::Ip4(_)))
+                            });
+                        let has_v6 = !ipv6_listeners.is_empty()
+                            || swarm.listeners().any(|a| {
+                                !a.iter().any(|p| p == Protocol::P2pCircuit)
+                                    && a.iter().any(|p| matches!(p, Protocol::Ip6(_)))
+                            });
+                        let external_addresses =
+                            crate::network::address_hygiene::prioritize_and_bound_multiaddrs(
+                                swarm.external_addresses().cloned().collect(),
+                                crate::network::address_hygiene::MAX_PEER_ADDRESS_HINTS,
+                                false,
+                            )
+                            .into_iter()
+                            .map(|a| a.to_string())
+                            .collect();
+                        let relay_reservations = if config.effective_enable_relay_server() {
+                            server_relay_reservations.saturating_add(headroom.relay_reservation_count())
+                        } else {
+                            headroom.relay_reservation_count()
+                        };
+                        let ht = headroom.telemetry(&watermarks);
+                        let _ = response.send(crate::network::NetworkReachability {
+                            nat_status,
+                            ipv4_listening: has_v4,
+                            ipv6_listening: has_v6,
+                            external_addresses,
+                            relay_reservations,
+                            connections_in: ht.connections_in,
+                            connections_out: ht.connections_out,
+                            connections_total: ht.connections_total,
+                            sticky_partners_connected: ht.sticky_partners_connected,
+                            sticky_partners_total: ht.sticky_partners_total,
+                            soft_watermark_in: ht.soft_watermark_in,
+                            soft_watermark_out: ht.soft_watermark_out,
+                            soft_watermark_total: ht.soft_watermark_total,
+                        });
+                    }
+
+                    other => {
+                        handle_command(&mut swarm, other, &mut pending);
+                    }
+                }
+            }
+            // Handle swarm events
+            event = swarm.select_next_some() => {
+                let allowed_peer = |peer: &libp2p::PeerId| {
+                    !banned_peers.contains(peer)
+                        && (config.mode != crate::config::NetworkMode::FriendsOnly
+                            || trusted_peers.contains(peer))
+                };
+                if let libp2p::swarm::SwarmEvent::NewListenAddr {
+                    listener_id,
+                    address,
+                } = &event
+                    && !address.iter().any(|p| p == Protocol::P2pCircuit)
+                {
+                    if address.iter().any(|p| matches!(p, Protocol::Ip4(_))) {
+                        ipv4_listeners.insert(*listener_id);
+                    }
+                    if address.iter().any(|p| matches!(p, Protocol::Ip6(_))) {
+                        ipv6_listeners.insert(*listener_id);
+                    }
+                }
+                if let libp2p::swarm::SwarmEvent::ListenerError { listener_id, error } = &event {
+                    if ipv6_listeners.remove(listener_id) {
+                        warn!(
+                            listener_id = ?listener_id,
+                            error = %error,
+                            "IPv6 listener failed; continuing on IPv4"
+                        );
+                    } else if ipv4_listeners.remove(listener_id) {
+                        warn!(listener_id = ?listener_id, error = %error, "IPv4 listener failed");
+                    } else if let Some(relay_peer) = relay_listeners.remove(listener_id) {
+                        failed_relay_peers.insert(relay_peer, Instant::now() + Duration::from_secs(60));
+                        if !relay_listeners.values().any(|p| p == &relay_peer) {
+                            headroom.remove_relay_reservation(&relay_peer);
+                        }
+                        tracing::debug!(relay_peer = %relay_peer, error = %error, "Relay listener failed");
+                    }
+                }
+                if let libp2p::swarm::SwarmEvent::ListenerClosed {
+                    listener_id,
+                    reason,
+                    ..
+                } = &event
+                {
+                    ipv4_listeners.remove(listener_id);
+                    ipv6_listeners.remove(listener_id);
+                    if let Some(relay_peer) = relay_listeners.remove(listener_id) {
+                        failed_relay_peers.insert(relay_peer, Instant::now() + Duration::from_secs(60));
+                        if !relay_listeners.values().any(|p| p == &relay_peer) {
+                            headroom.remove_relay_reservation(&relay_peer);
+                        }
+                        tracing::debug!(relay_peer = %relay_peer, reason = ?reason, "Relay circuit listener closed");
+                    }
+                }
+                let allow_auto_loopback = config.allow_local_peers.is_none()
+                    && !allow_local_addrs
+                    && !has_configured_global_anchor
+                    && !swarm
+                        .external_addresses()
+                        .any(crate::network::address_hygiene::is_routable_external_addr);
+                if let libp2p::swarm::SwarmEvent::ConnectionEstablished {
+                    peer_id,
+                    endpoint,
+                    connection_id,
+                    ..
+                } = &event
+                {
+                    placements.streams.note_connection();
+                    if allowed_peer(peer_id) {
+                        if let Err(subnet) = inbound_subnet_guard.admit_or_reject(
+                            *peer_id,
+                            *connection_id,
+                            endpoint.get_remote_address(),
+                            endpoint.is_listener(),
+                            &trusted_peers,
+                            &bootnode_peers,
+                            allow_local_addrs,
+                            allow_auto_loopback,
+                        ) {
+                            tracing::debug!(
+                                peer_id = %peer_id,
+                                connection_id = ?connection_id,
+                                remote_addr = %endpoint.get_remote_address(),
+                                subnet = %subnet,
+                                "Closing inbound connection exceeding per-subnet cap"
+                            );
+                            let _ = swarm.close_connection(*connection_id);
+                            continue;
+                        }
+                        let conns = peer_conn_addrs.entry(*peer_id).or_default();
+                        if conns.len() < 16 {
+                            conns.push((
+                                *connection_id,
+                                endpoint.is_listener(),
+                                endpoint.get_remote_address().clone(),
+                            ));
+                        }
+                        if crate::network::address_hygiene::is_loopback_multiaddr(
+                            endpoint.get_remote_address(),
+                        ) {
+                            loopback_conns
+                                .entry(*peer_id)
+                                .or_default()
+                                .insert(*connection_id);
+                            loopback_peers.insert(*peer_id);
+                        }
+                        headroom.on_established(
+                            *peer_id,
+                            *connection_id,
+                            endpoint.is_listener(),
+                            Instant::now(),
+                        );
+                        if !pow_verified_peers.contains(peer_id) {
+                            unverified_connected_at
+                                .entry(*peer_id)
+                                .or_insert_with(Instant::now);
+                        }
+                        if matches!(
+                            swarm.behaviour().autonat.nat_status(),
+                            autonat::NatStatus::Private
+                        ) {
+                            headroom.set_nat_private(true);
+                            try_reserve_relay(
+                                &mut swarm,
+                                &mut headroom,
+                                &mut relay_listeners,
+                                &mut failed_relay_peers,
+                                &bootnode_peers,
+                                &banned_peers,
+                            );
+                        }
+                        prune_headroom(
+                            &mut swarm,
+                            &mut placements,
+                            &routes,
+                            &headroom,
+                            &watermarks,
+                            &trusted_peers,
+                            &bootnode_peers,
+                        );
+                    }
+                }
+                routes.event(&mut swarm, &event, allowed_peer);
+                if let libp2p::swarm::SwarmEvent::ConnectionClosed {
+                    peer_id,
+                    connection_id,
+                    num_established,
+                    ..
+                } = &event
+                {
+                    headroom.on_closed(*connection_id);
+                    inbound_subnet_guard.on_closed(*connection_id);
+                    if *num_established == 0 {
+                        peer_conn_addrs.remove(peer_id);
+                    } else if let Some(conns) = peer_conn_addrs.get_mut(peer_id) {
+                        conns.retain(|(cid, _, _)| cid != connection_id);
+                        if conns.is_empty() {
+                            peer_conn_addrs.remove(peer_id);
+                        }
+                    }
+                    if let Some(conns) = loopback_conns.get_mut(peer_id) {
+                        conns.remove(connection_id);
+                        if conns.is_empty() || *num_established == 0 {
+                            loopback_conns.remove(peer_id);
+                            loopback_peers.remove(peer_id);
+                        }
+                    }
+                    if *num_established == 0 {
+                        pow_verified_peers.remove(peer_id);
+                        unverified_connected_at.remove(peer_id);
+                        pending_inbound_streams.retain(|(p, _, _)| p != peer_id);
+                        placements.disconnect(*peer_id);
+                        relay_listeners.retain(|_, p| p != peer_id);
+                        headroom.remove_relay_reservation(peer_id);
+                        if matches!(
+                            swarm.behaviour().autonat.nat_status(),
+                            autonat::NatStatus::Private
+                        ) && relay_listeners.is_empty()
+                        {
+                            try_reserve_relay(
+                                &mut swarm,
+                                &mut headroom,
+                                &mut relay_listeners,
+                                &mut failed_relay_peers,
+                                &bootnode_peers,
+                                &banned_peers,
+                            );
+                        }
+                    }
+                }
+                if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::Autonat(
+                    autonat::Event::StatusChanged { new, .. },
+                )) = &event
+                {
+                    match new {
+                        autonat::NatStatus::Private => {
+                            headroom.set_nat_private(true);
+                            let mut ctx = EventHandlerContext {
+                                pow_difficulty: config.pow_difficulty,
+                                pending: &mut pending,
+                                workers: &workers,
+                                metadata_db: metadata_db.as_ref(),
+                                trusted_peers: &trusted_peers,
+                                bootnode_peers: &bootnode_peers,
+                                banned_peers: &banned_peers,
+                                network_mode: config.mode,
+                                build_hash_policy: config.build_hash_policy,
+                                trusted_build_hashes: &trusted_build_hashes,
+                                build_hash_state: &mut build_hash_state,
+                                kad_subnet_guard: &mut kad_subnet_guard,
+                                allow_local_addrs,
+                                allow_auto_loopback,
+                                loopback_peers: &loopback_peers,
+                                pow_verified_peers: &mut pow_verified_peers,
+                                upnp_unavailable_logged: &mut upnp_unavailable_logged,
+                            };
+                            if let libp2p::swarm::SwarmEvent::Behaviour(ev) = event {
+                                handle_swarm_event(
+                                    &mut swarm,
+                                    libp2p::swarm::SwarmEvent::Behaviour(ev),
+                                    &mut ctx,
+                                );
+                            }
+                            try_reserve_relay(
+                                &mut swarm,
+                                &mut headroom,
+                                &mut relay_listeners,
+                                &mut failed_relay_peers,
+                                &bootnode_peers,
+                                &banned_peers,
+                            );
+                            continue;
+                        }
+                        autonat::NatStatus::Public(_) | autonat::NatStatus::Unknown => {
+                            headroom.set_nat_private(false);
+                        }
+                    }
+                }
+                if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
+                    relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
+                )) = &event
+                {
+                    headroom.add_relay_reservation(*relay_peer_id);
+                }
+                if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::RelayServer(
+                    ref server_ev,
+                )) = event
+                {
+                    match server_ev {
+                        relay::Event::ReservationReqAccepted { renewed: false, .. } => {
+                            server_relay_reservations = server_relay_reservations.saturating_add(1);
+                        }
+                        relay::Event::ReservationClosed { .. }
+                        | relay::Event::ReservationTimedOut { .. } => {
+                            server_relay_reservations = server_relay_reservations.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                }
+                let mut ctx = EventHandlerContext {
+                    pow_difficulty: config.pow_difficulty,
+                    pending: &mut pending,
+                    workers: &workers,
+                    metadata_db: metadata_db.as_ref(),
+                    trusted_peers: &trusted_peers,
+                    bootnode_peers: &bootnode_peers,
+                    banned_peers: &banned_peers,
+                    network_mode: config.mode,
+                    build_hash_policy: config.build_hash_policy,
+                    trusted_build_hashes: &trusted_build_hashes,
+                    build_hash_state: &mut build_hash_state,
+                    kad_subnet_guard: &mut kad_subnet_guard,
+                    allow_local_addrs,
+                    allow_auto_loopback,
+                    loopback_peers: &loopback_peers,
+                    pow_verified_peers: &mut pow_verified_peers,
+                    upnp_unavailable_logged: &mut upnp_unavailable_logged,
+                };
+
+                handle_swarm_event(&mut swarm, event, &mut ctx);
+                unverified_connected_at.retain(|peer, _| !pow_verified_peers.contains(peer));
+                if !pending_inbound_streams.is_empty()
+                    && let Some(host) = &placements.host
+                {
+                    let (ready, still_waiting): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut pending_inbound_streams)
+                            .into_iter()
+                            .partition(|(peer, _, _)| pow_verified_peers.contains(peer));
+                    pending_inbound_streams = still_waiting;
+                    for (peer, stream, _) in ready {
+                        if !banned_peers.contains(&peer)
+                            && (config.mode != crate::config::NetworkMode::FriendsOnly
+                                || trusted_peers.contains(&peer))
+                        {
+                            headroom.touch(peer, Instant::now());
+                            let observed_addr = peer_conn_addrs.get(&peer).and_then(|conns| {
+                                conns
+                                    .iter()
+                                    .rev()
+                                    .find(|(_, is_inbound, _)| *is_inbound)
+                                    .or_else(|| conns.last())
+                                    .map(|(_, _, addr)| addr.clone())
+                            });
+                            placements
+                                .streams
+                                .accept(peer, stream, host.clone(), observed_addr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Stop admission and release reply channels before joining disk/metadata work.
+    cmd_rx.close();
+    drop(cmd_rx);
+    drop(pending);
+    drop(placement_incoming);
+    drop(routes);
+    drop(swarm);
+    placements.shutdown().await?;
+    workers.drain(Duration::from_secs(30)).await?;
+    Ok(())
+}

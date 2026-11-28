@@ -1,0 +1,19 @@
+[package]
+name = "libp2p-stream"
+version = "0.5.0-alpha"
+edition = "2024"
+rust-version = "1.88.0"
+license = "MIT"
+description = "Generic stream protocols for libp2p"
+repository = "https://github.com/libp2p/rust-libp2p"
+
+[dependencies]
+futures = "0.3.32"
+libp2p-core = "0.44.0"
+libp2p-identity = { version = "0.3.0", features = ["peerid"] }
+libp2p-swarm = "0.48.0"
+rand = "0.10"
+tracing = "0.1"
+
+[lints.clippy]
+type_complexity = "allow"

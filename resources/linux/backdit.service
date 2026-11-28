@@ -1,0 +1,26 @@
+[Unit]
+Description=Backdit P2P Backup Storage Daemon
+Documentation=https://github.com/cfelicio/backdit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Use %h to expand to user's home directory
+ExecStart=%h/.local/bin/backdit daemon
+
+# Restart on failure with 5 second delay
+Restart=on-failure
+RestartSec=5
+
+# Stop gracefully with SIGTERM
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Environment
+Environment="RUST_LOG=info"
+
+[Install]
+# Enable for user session (not system-wide)
+WantedBy=default.target

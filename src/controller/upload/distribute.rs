@@ -1,0 +1,471 @@
+use super::*;
+use crate::account::AccountId;
+
+fn is_credit_or_pool_rejection(error: &ControllerError) -> bool {
+    matches!(
+        error,
+        ControllerError::Network(crate::network::NetworkError::PlacementRejected(
+            crate::network::protocol::RemoteError::InsufficientCredit
+                | crate::network::protocol::RemoteError::BootstrapOnly
+        ))
+    )
+}
+
+impl Controller {
+    pub(crate) async fn distribute_shards(
+        &self,
+        shards: Vec<Shard>,
+        manifest: &ChunkManifest,
+        backup: &BackupIntent,
+        stripe_lease: Arc<tokio::sync::OwnedSemaphorePermit>,
+        verified_pool: &mut Vec<crate::network::protocol::HostEndpoint>,
+    ) -> Result<usize, ControllerError> {
+        let file = backup.file_id;
+        let version = backup.file_version_id;
+        let chunk = manifest.chunk_index;
+        let existing = self
+            .metadata_work(move |db| db.placements_for_chunk(file, version, chunk as u64))
+            .await?;
+        let mut used = HashSet::new();
+        for (_, row) in &existing {
+            if matches!(
+                row.state,
+                PlacementState::Pending | PlacementState::Committed
+            ) && let Some(host) = &row.host
+            {
+                used.insert(host.account_id);
+            }
+        }
+        let needs_new = shards.iter().any(|shard| {
+            !existing.iter().any(|(_, row)| {
+                row.shard_index == shard.shard_index as u16
+                    && matches!(
+                        row.state,
+                        PlacementState::Pending | PlacementState::Committed
+                    )
+            })
+        });
+        let mut hosts = Vec::<HostEndpoint>::new();
+        if needs_new {
+            // On restart the live peer list is empty. Authenticate saved routes
+            // before choosing hosts for siblings that have not yet been prepared.
+            let mut routes = HashSet::new();
+            let saved: Vec<_> = existing
+                .iter()
+                .filter_map(|(_, row)| {
+                    let host = row.host.as_ref()?;
+                    (matches!(
+                        row.state,
+                        PlacementState::Pending | PlacementState::Committed
+                    ) && routes.insert(host.device_peer_id.clone()))
+                    .then_some(row.clone())
+                })
+                .collect();
+            let transfers = self.owner_transfers.clone();
+            let reconnects: Vec<_> = stream::iter(saved)
+                .map(move |row| {
+                    let transfers = transfers.clone();
+                    async move { transfers.reconnect_host(&row).await }
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+            for result in reconnects {
+                if let Err(ControllerError::Network(
+                    crate::network::NetworkError::ChannelClosed
+                    | crate::network::NetworkError::Shutdown(_),
+                )) = result
+                {
+                    return Err(crate::network::NetworkError::ChannelClosed.into());
+                }
+            }
+            let missing = shards
+                .iter()
+                .filter(|shard| {
+                    !existing.iter().any(|(_, row)| {
+                        row.shard_index == shard.shard_index as u16
+                            && matches!(
+                                row.state,
+                                PlacementState::Pending | PlacementState::Committed
+                            )
+                    })
+                })
+                .count();
+            hosts = self
+                .select_candidate_hosts(
+                    backup.owner_account_id,
+                    &used,
+                    backup.policy == BackupPolicy::IndependentHosts,
+                    missing,
+                    verified_pool,
+                )
+                .await?;
+            let available = hosts
+                .iter()
+                .filter(|host| !used.contains(&host.account))
+                .count();
+            if hosts.is_empty()
+                || (backup.policy == BackupPolicy::IndependentHosts && available < missing)
+            {
+                let clients = self.owner_transfers.clients();
+                let credit_banned = clients.insufficient_credit_peers();
+                let bootstrap_banned = clients.bootstrap_only_peers();
+                let pool_closed = clients.pool_closed_peers();
+                let connected = self.network.get_connected_peers().await.unwrap_or_default();
+                let credit_limited = connected
+                    .iter()
+                    .filter(|p| {
+                        credit_banned.contains(p)
+                            || bootstrap_banned.contains(p)
+                            || pool_closed.contains(p)
+                    })
+                    .count();
+                let needed = if backup.policy == BackupPolicy::IndependentHosts {
+                    TOTAL_SHARDS
+                } else {
+                    1
+                };
+                let eligible = used.len() + available;
+                if credit_limited > 0 && available + credit_limited >= missing {
+                    return Err(ControllerError::InsufficientCredit {
+                        needed,
+                        eligible,
+                        credit_limited,
+                    });
+                }
+                return Err(ControllerError::InsufficientPeers {
+                    needed,
+                    have: eligible,
+                });
+            }
+        }
+        let mut journals = Vec::with_capacity(shards.len());
+        let mut new_intents = Vec::new();
+        let mut new_slots = Vec::new();
+        for shard in &shards {
+            self.check_transfer_running()?;
+            let index = shard.shard_index as usize;
+            let hash = *manifest
+                .shard_hashes
+                .get(index)
+                .ok_or_else(|| ControllerError::Internal("Invalid shard index".into()))?;
+            let previous = existing.iter().find(|(_, row)| {
+                row.shard_index == shard.shard_index as u16
+                    && matches!(
+                        row.state,
+                        PlacementState::Pending | PlacementState::Committed
+                    )
+            });
+            let journal = if let Some((journal, row)) = previous {
+                if row.source_hash != hash
+                    || row.source_size != shard.data.len() as u64
+                    || row.owner_account_id != backup.owner_account_id
+                {
+                    return Err(ControllerError::FileModified);
+                }
+                if !matches!(
+                    journal.state,
+                    JournalState::Prepared | JournalState::Applying | JournalState::Committed
+                ) {
+                    return Err(ControllerError::Internal(
+                        "Placement needs explicit reconciliation".into(),
+                    ));
+                }
+                Some(journal.id)
+            } else {
+                let host = hosts
+                    .iter()
+                    .find(|host| {
+                        backup.policy == BackupPolicy::DegradedPrivate
+                            || !used.contains(&host.account)
+                    })
+                    .ok_or(ControllerError::InsufficientPeers {
+                        needed: TOTAL_SHARDS,
+                        have: used.len(),
+                    })?;
+                used.insert(host.account);
+                new_slots.push(journals.len());
+                new_intents.push(OwnerPlacementIntent {
+                    file_id: file,
+                    file_version_id: version,
+                    chunk_index: chunk as u64,
+                    shard_index: shard.shard_index as u16,
+                    source_size: shard.data.len() as u64,
+                    source_hash: hash,
+                    host: PlacementHost {
+                        account_id: host.account,
+                        device_peer_id: host.peer.to_bytes(),
+                        addresses: self.network.placement_addresses(host.peer).await?,
+                    },
+                    kind: JournalKind::Upload,
+                });
+                None
+            };
+            journals.push(journal);
+        }
+        if !new_intents.is_empty() {
+            let prepared = self.owner_transfers.prepare_stores(new_intents).await?;
+            for (slot, id) in new_slots.into_iter().zip(prepared) {
+                journals[slot] = Some(id);
+            }
+        }
+        // Four admitted operations per wave. Join every admitted sibling before
+        // reporting failure; later waves stay Prepared with their original IDs.
+        // Convert only the active wave's owned Vecs to retryable shared sources
+        // on CPU workers, retaining stripe admission through output handoff.
+        const MAX_CREDIT_FAILOVERS_PER_STRIPE: usize = 16;
+        let mut successful = 0;
+        let mut credit_failovers = 0usize;
+        let cpu = PlacementCpu::with_workers(self.workers.clone());
+        let mut pending_items = Vec::with_capacity(shards.len());
+        for (shard, id) in shards.into_iter().zip(journals) {
+            let idx = shard.shard_index as usize;
+            let hash = *manifest
+                .shard_hashes
+                .get(idx)
+                .ok_or_else(|| ControllerError::Internal("Invalid shard index".into()))?;
+            pending_items.push((shard, hash, id));
+        }
+        let mut pending = pending_items.into_iter();
+        let mut retry_queue: std::collections::VecDeque<(u16, [u8; 32], Arc<[u8]>, Uuid)> =
+            std::collections::VecDeque::new();
+        loop {
+            self.check_transfer_running()?;
+            let mut active_wave: Vec<(u16, [u8; 32], Arc<[u8]>, Uuid)> = Vec::with_capacity(4);
+            while active_wave.len() < 4 {
+                if let Some(item) = retry_queue.pop_front() {
+                    active_wave.push(item);
+                } else {
+                    break;
+                }
+            }
+            let remaining_slots = 4 - active_wave.len();
+            if remaining_slots > 0 {
+                let fresh_raw: Vec<_> = pending.by_ref().take(remaining_slots).collect();
+                if !fresh_raw.is_empty() {
+                    let lease = stripe_lease.clone();
+                    let (converted, _wave_lease) = cpu
+                        .run(move || {
+                            let converted: Result<Vec<_>, ControllerError> = fresh_raw
+                                .into_iter()
+                                .map(|(shard, hash, id)| {
+                                    let jid = id.ok_or_else(|| {
+                                        ControllerError::Internal(
+                                            "Missing prepared Store journal".into(),
+                                        )
+                                    })?;
+                                    Ok((
+                                        shard.shard_index as u16,
+                                        hash,
+                                        Arc::<[u8]>::from(shard.data),
+                                        jid,
+                                    ))
+                                })
+                                .collect();
+                            (converted, lease)
+                        })
+                        .await?;
+                    active_wave.extend(converted?);
+                }
+            }
+            if active_wave.is_empty() {
+                break;
+            }
+            let results =
+                futures::future::join_all(active_wave.iter().map(|(_, _, source, jid)| {
+                    self.owner_transfers
+                        .store_and_verify(*jid, Arc::clone(source))
+                }))
+                .await;
+            let mut wave_verified = Vec::new();
+            let mut failure = None;
+            let mut credit_rejections = Vec::new();
+            for (item, result) in active_wave.into_iter().zip(results) {
+                match result {
+                    Ok(verified) => wave_verified.push(verified),
+                    Err(error) if is_credit_or_pool_rejection(&error) => {
+                        credit_rejections.push((item, error));
+                    }
+                    Err(error) if failure.is_none() => failure = Some(error),
+                    Err(_) => {}
+                }
+            }
+            // Commit all verified placements for this wave in a single atomic redb transaction (Phase 14 Decision 3)
+            if !wave_verified.is_empty() {
+                let committed = self
+                    .owner_transfers
+                    .commit_stores_batch(wave_verified)
+                    .await?;
+                successful += committed.len();
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if !credit_rejections.is_empty() {
+                let clients = self.owner_transfers.clients();
+                let credit_banned = clients.insufficient_credit_peers();
+                let bootstrap_banned = clients.bootstrap_only_peers();
+                verified_pool.retain(|h| {
+                    !credit_banned.contains(&h.peer) && !bootstrap_banned.contains(&h.peer)
+                });
+                let total_rejections = credit_rejections.len();
+                for (offset, ((shard_idx, hash, source, old_jid), rejection_err)) in
+                    credit_rejections.into_iter().enumerate()
+                {
+                    let _ = self.owner_transfers.abort_prepared_store(old_jid).await;
+                    if credit_failovers >= MAX_CREDIT_FAILOVERS_PER_STRIPE {
+                        return Err(rejection_err);
+                    }
+                    credit_failovers += 1;
+                    let host = match self
+                        .next_backup_host_for_stripe(
+                            backup,
+                            &mut hosts,
+                            &mut used,
+                            total_rejections - offset,
+                            verified_pool,
+                        )
+                        .await
+                    {
+                        Ok(h) => h,
+                        Err(ControllerError::InsufficientPeers { .. }) => {
+                            return Err(rejection_err);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let new_jid = self
+                        .owner_transfers
+                        .prepare_store(OwnerPlacementIntent {
+                            file_id: file,
+                            file_version_id: version,
+                            chunk_index: chunk as u64,
+                            shard_index: shard_idx,
+                            source_size: source.len() as u64,
+                            source_hash: hash,
+                            host: PlacementHost {
+                                account_id: host.account,
+                                device_peer_id: host.peer.to_bytes(),
+                                addresses: self.network.placement_addresses(host.peer).await?,
+                            },
+                            kind: JournalKind::Upload,
+                        })
+                        .await?;
+                    retry_queue.push_back((shard_idx, hash, source, new_jid));
+                }
+            }
+        }
+        Ok(successful)
+    }
+
+    async fn next_backup_host_for_stripe(
+        &self,
+        backup: &BackupIntent,
+        hosts: &mut Vec<HostEndpoint>,
+        used: &mut HashSet<AccountId>,
+        needed_more: usize,
+        verified_pool: &mut Vec<HostEndpoint>,
+    ) -> Result<HostEndpoint, ControllerError> {
+        let pick_eligible = |candidates: &[HostEndpoint], used_accounts: &HashSet<AccountId>| {
+            let clients = self.owner_transfers.clients();
+            let credit_banned = clients.insufficient_credit_peers();
+            let bootstrap_banned = clients.bootstrap_only_peers();
+            candidates
+                .iter()
+                .find(|host| {
+                    !credit_banned.contains(&host.peer)
+                        && !bootstrap_banned.contains(&host.peer)
+                        && (backup.policy == BackupPolicy::DegradedPrivate
+                            || !used_accounts.contains(&host.account))
+                })
+                .copied()
+        };
+        if let Some(host) = pick_eligible(hosts, used) {
+            used.insert(host.account);
+            return Ok(host);
+        }
+        *hosts = self
+            .select_candidate_hosts(
+                backup.owner_account_id,
+                used,
+                backup.policy == BackupPolicy::IndependentHosts,
+                needed_more.max(1),
+                verified_pool,
+            )
+            .await?;
+        let host = pick_eligible(hosts, used).ok_or(ControllerError::InsufficientPeers {
+            needed: if backup.policy == BackupPolicy::IndependentHosts {
+                TOTAL_SHARDS
+            } else {
+                1
+            },
+            have: used.len(),
+        })?;
+        used.insert(host.account);
+        Ok(host)
+    }
+
+    pub fn list_resumable_uploads(&self) -> Result<Vec<TransferProgress>, ControllerError> {
+        Ok(self
+            .db
+            .list_all_transfers()?
+            .into_iter()
+            .filter(|t| {
+                t.direction == TransferDirection::Upload
+                    && matches!(
+                        t.status,
+                        TransferStatus::InProgress | TransferStatus::Paused
+                    )
+            })
+            .collect())
+    }
+    pub(crate) async fn metadata_work<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&MetadataDb) -> Result<T, MetadataError> + Send + 'static,
+    ) -> Result<T, ControllerError> {
+        let db = self.db.clone();
+        self.workers
+            .spawn_blocking(move || work(&db))
+            .await
+            .map_err(|_| ControllerError::Internal("File metadata worker failed".into()))?
+            .map_err(ControllerError::from)
+    }
+    pub(super) fn check_transfer_running(&self) -> Result<(), ControllerError> {
+        if self.workers.cancellation_token().is_cancelled() {
+            return Err(crate::network::NetworkError::ChannelClosed.into());
+        }
+        Ok(())
+    }
+    pub(crate) async fn hash_source(
+        &self,
+        path: PathBuf,
+    ) -> Result<(u64, [u8; 32]), ControllerError> {
+        let cancel = self.workers.cancellation_token();
+        self.workers
+            .spawn_blocking(move || {
+                use std::io::Read;
+                let mut file = std::fs::File::open(path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(ControllerError::Internal(
+                        "Backup source must be a regular file".into(),
+                    ));
+                }
+                let mut hash = Sha256::new();
+                let mut size = 0u64;
+                let mut buffer = [0; 65536];
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(crate::network::NetworkError::ChannelClosed.into());
+                    }
+                    let count = file.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    hash.update(&buffer[..count]);
+                    size += count as u64;
+                }
+                Ok((size, hash.finalize().into()))
+            })
+            .await
+            .map_err(|_| ControllerError::Internal("Source verification worker failed".into()))?
+    }
+}

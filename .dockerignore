@@ -1,0 +1,25 @@
+# Rust
+/target
+**/target
+
+# Web UI / Node toolchains
+/web/node_modules
+/node-v24.12.0-win-x64
+
+# Vite build outputs
+/web/dist
+
+# Release artifacts
+/releases
+
+# Temporary files
+**/*.tmp
+**/*.partial.*
+
+# Local data
+/data
+
+# Misc
+.git
+.github
+*.log

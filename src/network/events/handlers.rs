@@ -1,0 +1,501 @@
+use super::*;
+
+pub(super) fn try_add_kad_address(
+    swarm: &mut Swarm<BackditBehaviour>,
+    ctx: &mut EventHandlerContext<'_>,
+    peer_id: PeerId,
+    addr: Multiaddr,
+    allow_peer_loopback: bool,
+) {
+    if !(crate::network::address_hygiene::is_dialable_addr_with_policy(
+        &addr,
+        ctx.allow_local_addrs,
+    ) || (allow_peer_loopback
+        && crate::network::address_hygiene::is_loopback_multiaddr(&addr)))
+    {
+        return;
+    }
+    if !ctx.kad_subnet_guard.allow_insert(
+        peer_id,
+        &addr,
+        ctx.trusted_peers,
+        ctx.bootnode_peers,
+        ctx.allow_local_addrs,
+        ctx.allow_auto_loopback,
+    ) {
+        debug!(
+            peer_id = %peer_id,
+            addr = %addr,
+            "Skipping Kademlia add_address exceeding per-subnet diversity cap"
+        );
+        return;
+    }
+    swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
+}
+
+pub(super) fn handle_kademlia_event(event: kad::Event, pending: &mut PendingRequests) {
+    match event {
+        kad::Event::OutboundQueryProgressed { id, result, .. } => match result {
+            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(peer_record))) => {
+                debug!("Found record for query {}", id);
+                if let Some(sender) = pending.records.remove(&id) {
+                    let _ = sender.send(Ok(Some(peer_record.record.value)));
+                }
+            }
+            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FinishedWithNoAdditionalRecord {
+                ..
+            })) => {
+                debug!("GetRecord query {} finished with no record", id);
+                if let Some(sender) = pending.records.remove(&id) {
+                    let _ = sender.send(Ok(None));
+                }
+            }
+            kad::QueryResult::GetRecord(Err(e)) => {
+                warn!("GetRecord query {} failed: {:?}", id, e);
+                if let Some(sender) = pending.records.remove(&id) {
+                    let _ = sender.send(Err(NetworkError::RequestFailed(format!("{:?}", e))));
+                }
+            }
+            kad::QueryResult::StartProviding(Ok(kad::AddProviderOk { .. })) => {
+                debug!("StartProviding query {} succeeded", id);
+                if let Some(sender) = pending.start_providing.remove(&id) {
+                    let _ = sender.send(Ok(()));
+                }
+            }
+            kad::QueryResult::StartProviding(Err(e)) => {
+                warn!("StartProviding query {} failed: {:?}", id, e);
+                if let Some(sender) = pending.start_providing.remove(&id) {
+                    let _ = sender.send(Err(NetworkError::RequestFailed(format!("{:?}", e))));
+                }
+            }
+            kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders {
+                providers,
+                ..
+            })) => {
+                debug!("Found {} providers for query {}", providers.len(), id);
+                if let Some((accumulated, _)) = pending.providers.get_mut(&id) {
+                    accumulated.extend(providers);
+                }
+            }
+            kad::QueryResult::GetProviders(Ok(
+                kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. },
+            )) => {
+                debug!("GetProviders query {} finished", id);
+                if let Some((accumulated, sender)) = pending.providers.remove(&id) {
+                    let _ = sender.send(Ok(accumulated));
+                }
+            }
+            kad::QueryResult::GetProviders(Err(e)) => {
+                warn!("GetProviders query {} failed: {:?}", id, e);
+                if let Some((accumulated, sender)) = pending.providers.remove(&id) {
+                    if !accumulated.is_empty() {
+                        let _ = sender.send(Ok(accumulated));
+                    } else {
+                        let _ = sender.send(Err(NetworkError::RequestFailed(format!("{:?}", e))));
+                    }
+                }
+            }
+            kad::QueryResult::GetClosestPeers(Ok(kad::GetClosestPeersOk { peers, .. })) => {
+                if let Some(sender) = pending.closest_peers.remove(&id) {
+                    let ids = peers.into_iter().map(|info| info.peer_id).collect();
+                    let _ = sender.send(ids);
+                }
+            }
+            kad::QueryResult::GetClosestPeers(Err(kad::GetClosestPeersError::Timeout {
+                peers,
+                ..
+            })) => {
+                if let Some(sender) = pending.closest_peers.remove(&id) {
+                    let ids = peers.into_iter().map(|info| info.peer_id).collect();
+                    let _ = sender.send(ids);
+                }
+            }
+            _ => {
+                debug!("Kademlia query progress: {:?}", result);
+            }
+        },
+        kad::Event::RoutingUpdated { peer, .. } => {
+            debug!("Kademlia routing updated: {}", peer);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_identify_event(
+    swarm: &mut Swarm<BackditBehaviour>,
+    event: identify::Event,
+    ctx: &mut EventHandlerContext<'_>,
+) {
+    let workers = ctx.workers.clone();
+    if let identify::Event::Received { peer_id, info, .. } = event {
+        // Issue #1: Update last_seen when we receive identify info
+        if let Some(db) = ctx.metadata_db
+            && let Ok(now) = crate::common::time::unix_timestamp()
+        {
+            let db = Arc::clone(db);
+            let peer_bytes = peer_id.to_bytes();
+            drop(workers.spawn_blocking(move || {
+                let _ = db.update_last_seen(&peer_bytes, now);
+            }));
+        }
+        debug!(
+            "Identify received from peer {}: agent={}",
+            peer_id, info.agent_version
+        );
+
+        // Verify POW puzzle from agent_version
+        let puzzle_valid = if let Some(nonce) = parse_pow_nonce(&info.agent_version) {
+            debug!(
+                "Parsed POW nonce {} from peer {}, verifying with difficulty {}",
+                nonce, peer_id, ctx.pow_difficulty
+            );
+            let (valid, leading_zeros) =
+                verify_puzzle_detailed(&peer_id, nonce, ctx.pow_difficulty);
+            if valid {
+                debug!(
+                    peer_id = %peer_id,
+                    nonce = nonce,
+                    leading_zeros = leading_zeros,
+                    required_difficulty = ctx.pow_difficulty,
+                    "✅ POW verified"
+                );
+            } else {
+                warn!(
+                    peer_id = %peer_id,
+                    nonce = nonce,
+                    leading_zeros = leading_zeros,
+                    required_difficulty = ctx.pow_difficulty,
+                    agent_version = %info.agent_version,
+                    "❌ POW verification FAILED"
+                );
+            }
+            valid
+        } else {
+            // No POW nonce in agent_version - could be non-Backdit peer or old version
+            warn!(
+                "No POW nonce in agent_version from peer {}: {}",
+                peer_id, info.agent_version
+            );
+            false
+        };
+
+        if !puzzle_valid {
+            warn!(
+                peer_id = %peer_id,
+                event = "pow_failed",
+                agent_version = %info.agent_version,
+                required_difficulty = ctx.pow_difficulty,
+                "Peer failed POW verification - disconnecting"
+            );
+            // Disconnect the peer
+            let _ = swarm.disconnect_peer_id(peer_id);
+            return;
+        }
+
+        let zero_storage = crate::network::pow::parse_is_zero_storage(&info.agent_version);
+        ctx.build_hash_state
+            .record_peer_storage_role(peer_id, zero_storage);
+        let pool_open = crate::network::pow::parse_is_pool_open(&info.agent_version);
+        ctx.build_hash_state
+            .record_peer_pool_status(peer_id, pool_open);
+
+        let build_hash =
+            parse_build_hash(&info.agent_version).map(|hash| hash.to_ascii_lowercase());
+
+        let provenance_hex = parse_provenance_hex(&info.agent_version);
+        let provenance_sha = parse_provenance_sha256(&info.agent_version);
+        if let Some(prov_hex) = provenance_hex {
+            let log_info = ctx
+                .build_hash_state
+                .should_log_provenance(peer_id, prov_hex.clone());
+            match decode_provenance_hex(&prov_hex) {
+                Some(json) => match serde_json::from_str::<serde_json::Value>(&json) {
+                    Ok(value) => {
+                        let git_commit = value
+                            .get("git_commit")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        let rustc_version = value
+                            .get("rustc_version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        let profile = value
+                            .get("profile")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        let target = value
+                            .get("target")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        let crate_version = value
+                            .get("crate_version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+
+                        if log_info {
+                            info!(
+                                peer_id = %peer_id,
+                                git_commit = git_commit,
+                                rustc_version = rustc_version,
+                                profile = profile,
+                                target = target,
+                                crate_version = crate_version,
+                                "Peer build provenance"
+                            );
+                        } else {
+                            debug!(
+                                peer_id = %peer_id,
+                                git_commit = git_commit,
+                                rustc_version = rustc_version,
+                                profile = profile,
+                                target = target,
+                                crate_version = crate_version,
+                                "Peer build provenance"
+                            );
+                        }
+                        debug!(
+                            peer_id = %peer_id,
+                            provenance_json = %json,
+                            "Peer build provenance (raw)"
+                        );
+                    }
+                    Err(err) => {
+                        debug!(
+                            peer_id = %peer_id,
+                            error = ?err,
+                            "Peer build provenance JSON parse failed"
+                        );
+                    }
+                },
+                None => {
+                    debug!(
+                        peer_id = %peer_id,
+                        "Peer build provenance hex decode failed"
+                    );
+                }
+            }
+        } else if let Some(prov_sha) = provenance_sha {
+            if ctx
+                .build_hash_state
+                .should_log_provenance(peer_id, prov_sha.clone())
+            {
+                info!(
+                    peer_id = %peer_id,
+                    provenance_sha256 = %prov_sha,
+                    "Peer build provenance hash"
+                );
+            } else {
+                debug!(
+                    peer_id = %peer_id,
+                    provenance_sha256 = %prov_sha,
+                    "Peer build provenance hash"
+                );
+            }
+        }
+
+        if ctx.build_hash_policy != BuildHashPolicy::Off {
+            let Some(build_hash) = build_hash else {
+                warn!(
+                    peer_id = %peer_id,
+                    agent_version = %info.agent_version,
+                    "Peer missing build hash - disconnecting"
+                );
+                let _ = swarm.disconnect_peer_id(peer_id);
+                return;
+            };
+
+            match ctx.build_hash_policy {
+                BuildHashPolicy::Off => {}
+                BuildHashPolicy::Allowlist => {
+                    if !ctx.trusted_build_hashes.contains(&build_hash) {
+                        warn!(
+                            peer_id = %peer_id,
+                            build_hash = %build_hash,
+                            "Peer build hash not in allowlist - disconnecting"
+                        );
+                        let _ = swarm.disconnect_peer_id(peer_id);
+                        return;
+                    }
+                }
+                BuildHashPolicy::FriendsMajority => {
+                    if ctx.trusted_peers.contains(&peer_id) {
+                        ctx.build_hash_state
+                            .record_trusted_hash(peer_id, build_hash);
+                    } else {
+                        let majority = ctx.build_hash_state.majority_hash();
+                        match majority {
+                            Some(expected) if expected == build_hash => {}
+                            Some(expected) => {
+                                warn!(
+                                    peer_id = %peer_id,
+                                    build_hash = %build_hash,
+                                    expected = %expected,
+                                    "Peer build hash does not match trusted majority - disconnecting"
+                                );
+                                let _ = swarm.disconnect_peer_id(peer_id);
+                                return;
+                            }
+                            None => {
+                                warn!(
+                                    peer_id = %peer_id,
+                                    build_hash = %build_hash,
+                                    "No trusted build hash majority available - disconnecting"
+                                );
+                                let _ = swarm.disconnect_peer_id(peer_id);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Puzzle & policy valid - mark peer verified for inbound placement streams and
+        // persist verified routable peers in reliable bootstrap cache.
+        const MAX_POW_VERIFIED_PEERS: usize = 4_096;
+        if ctx.pow_verified_peers.len() >= MAX_POW_VERIFIED_PEERS
+            && !ctx.pow_verified_peers.contains(&peer_id)
+        {
+            ctx.pow_verified_peers.clear();
+        }
+        ctx.pow_verified_peers.insert(peer_id);
+
+        let friend_allowed =
+            ctx.network_mode != NetworkMode::FriendsOnly || ctx.trusted_peers.contains(&peer_id);
+        if friend_allowed && !ctx.banned_peers.contains(&peer_id) {
+            let allow_local = ctx.allow_local_addrs;
+            let raw_cache_addrs: Vec<Multiaddr> = info
+                .listen_addrs
+                .iter()
+                .filter(|addr| {
+                    if allow_local {
+                        crate::network::address_hygiene::is_dialable_addr_with_policy(addr, true)
+                    } else {
+                        crate::network::address_hygiene::is_routable_external_addr(addr)
+                    }
+                })
+                .cloned()
+                .collect();
+            let bounded_cache_addrs =
+                crate::network::address_hygiene::prioritize_and_bound_multiaddrs(
+                    raw_cache_addrs,
+                    crate::network::address_hygiene::MAX_PEER_ADDRESS_HINTS,
+                    false,
+                );
+            if let (Some(db), Ok(now)) = (ctx.metadata_db, crate::common::time::unix_timestamp())
+                && ctx.build_hash_state.should_persist_reliable_peer(
+                    peer_id,
+                    now,
+                    &bounded_cache_addrs,
+                )
+            {
+                let db = Arc::clone(db);
+                drop(workers.spawn_blocking(move || {
+                    let _ = db.record_reliable_peer_with_policy(
+                        &peer_id,
+                        &bounded_cache_addrs,
+                        now,
+                        allow_local,
+                    );
+                }));
+            }
+        }
+
+        // Add verified routable peer addresses to Kademlia
+        let allow_peer_loopback = ctx.allow_auto_loopback && ctx.loopback_peers.contains(&peer_id);
+        for addr in info.listen_addrs {
+            try_add_kad_address(swarm, ctx, peer_id, addr, allow_peer_loopback);
+        }
+    }
+}
+
+pub(super) fn handle_autonat_event(swarm: &mut Swarm<BackditBehaviour>, event: autonat::Event) {
+    if let autonat::Event::StatusChanged { new, .. } = event {
+        match new {
+            autonat::NatStatus::Public(addr) => {
+                if !crate::network::address_hygiene::is_routable_external_addr(&addr) {
+                    debug!(external_addr = %addr, "Ignoring non-global AutoNAT public address candidate");
+                    return;
+                }
+                // We're publicly reachable, run as Kademlia server
+                info!("🌐 NAT Status: PUBLIC - Node is directly dialable");
+                info!("   Dialable address: {}", addr);
+
+                // Explicitly add the discovered public address so it's included in Identify messages.
+                swarm.add_external_address(addr.clone());
+
+                // Log all external listen addresses for user reference
+                let external_addrs: Vec<_> = swarm.external_addresses().cloned().collect();
+                if !external_addrs.is_empty() {
+                    info!("   All external addresses:");
+                    for ext_addr in &external_addrs {
+                        info!("     - {}", ext_addr);
+                    }
+                }
+
+                swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .set_mode(Some(KadMode::Server));
+            }
+            autonat::NatStatus::Private => {
+                // We're behind NAT, run as Kademlia client (relay reservation is orchestrated by builder loop)
+                info!("🔒 NAT Status: PRIVATE - Node is behind NAT/firewall");
+                info!(
+                    "   For optimal performance, consider port-forwarding UDP+TCP port to this node."
+                );
+                info!("   Attempting relay fallback for inbound connections...");
+
+                swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .set_mode(Some(KadMode::Client));
+            }
+            autonat::NatStatus::Unknown => {
+                debug!("NAT Status: UNKNOWN - Still probing...");
+            }
+        }
+    }
+}
+
+pub(super) fn handle_upnp_event(
+    swarm: &mut Swarm<BackditBehaviour>,
+    event: upnp::Event,
+    upnp_unavailable_logged: &mut bool,
+) {
+    match event {
+        upnp::Event::NewExternalAddr {
+            external_addr: addr,
+            ..
+        } => {
+            if !crate::network::address_hygiene::is_routable_external_addr(&addr) {
+                debug!(external_addr = %addr, "Ignoring non-global UPnP external address (CGNAT/ULA/link-local)");
+                return;
+            }
+            info!(external_addr = %addr, "🧭 UPnP mapped external address");
+            swarm.add_external_address(addr.clone());
+
+            // If UPnP succeeded, we have a working inbound mapping and can participate
+            // as a full DHT node immediately.
+            swarm
+                .behaviour_mut()
+                .kademlia
+                .set_mode(Some(KadMode::Server));
+        }
+        upnp::Event::ExpiredExternalAddr {
+            external_addr: addr,
+            ..
+        } => {
+            info!(external_addr = %addr, "🧭 UPnP external address expired");
+            swarm.remove_external_address(&addr);
+        }
+        upnp::Event::GatewayNotFound | upnp::Event::NonRoutableGateway => {
+            if !*upnp_unavailable_logged {
+                *upnp_unavailable_logged = true;
+                debug!(
+                    "🧭 UPnP gateway unavailable or non-routable; relying on direct ports or relay/DCUtR"
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,415 @@
+//! File intent and placement indexes: no content-hash network routing.
+use super::{
+    envelope::{deserialize, serialize},
+    *,
+};
+use redb::{Durability, ReadableDatabase, ReadableTable};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+pub(crate) fn placement_index_key(row: &PlacementRecord) -> [u8; 74] {
+    let mut key = [0; 74];
+    key[..16].copy_from_slice(row.file_id.as_bytes());
+    key[16..32].copy_from_slice(row.file_version_id.as_bytes());
+    key[32..40].copy_from_slice(&row.chunk_index.to_be_bytes());
+    key[40..42].copy_from_slice(&row.shard_index.to_be_bytes());
+    key[42..].copy_from_slice(row.id.as_bytes());
+    key
+}
+pub(crate) fn chunk_bounds(file: Uuid, version: Uuid, chunk: u64) -> ([u8; 74], [u8; 74]) {
+    let mut low = [0; 74];
+    let mut high = [255; 74];
+    low[..16].copy_from_slice(file.as_bytes());
+    low[16..32].copy_from_slice(version.as_bytes());
+    low[32..40].copy_from_slice(&chunk.to_be_bytes());
+    high[..40].copy_from_slice(&low[..40]);
+    (low, high)
+}
+fn invalid(message: &str) -> MetadataError {
+    MetadataError::InvalidRecord(message.into())
+}
+
+impl MetadataDb {
+    pub fn delete_journal_for_placement(
+        &self,
+        id: PlacementId,
+    ) -> Result<Option<Uuid>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(TABLE_PLACEMENT_DELETE_INDEX)?;
+        let journal_id = table
+            .get(id.as_bytes().as_slice())?
+            .map(|value| {
+                Uuid::from_slice(value.value()).map_err(|_| invalid("invalid delete index journal"))
+            })
+            .transpose()?;
+        if let Some(journal_id) = journal_id {
+            let entry = self
+                .get_journal(journal_id)?
+                .ok_or_else(|| invalid("delete index journal is missing"))?;
+            if entry.kind != JournalKind::Delete || !entry.placements.contains(&id) {
+                return Err(invalid("delete index binding mismatch"));
+            }
+        }
+        Ok(journal_id)
+    }
+    pub fn begin_backup(
+        &self,
+        intent: &BackupIntent,
+        transfer: &TransferProgress,
+    ) -> Result<(), MetadataError> {
+        self.begin_backup_with_pack(intent, transfer, None)
+    }
+    pub fn begin_backup_with_pack(
+        &self,
+        intent: &BackupIntent,
+        transfer: &TransferProgress,
+        pack: Option<&crate::packs::PackRecord>,
+    ) -> Result<(), MetadataError> {
+        intent.validate()?;
+        if transfer.direction != TransferDirection::Upload
+            || transfer.status != TransferStatus::InProgress
+            || transfer.file_id != Some(intent.file_id)
+            || transfer.file_size != intent.source_size
+            || transfer.total_chunks != intent.profile.stripe_count(intent.source_size)?
+            || transfer.nonce != Some(intent.nonce)
+            || transfer.content_hash != Some(intent.source_hash)
+            || transfer.chunks_completed != 0
+            || transfer.bytes_transferred != 0
+        {
+            return Err(invalid("transfer differs from prepared backup intent"));
+        }
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        if let Some(pack) = pack {
+            super::pack_ops::prepare_pack(&transaction, pack, intent)?;
+        }
+        {
+            let mut intents = transaction.open_table(TABLE_BACKUP_INTENTS)?;
+            let mut transfers = transaction.open_table(TABLE_TRANSFERS)?;
+            let intent_exists = intents.get(intent.file_id.as_bytes().as_slice())?.is_some();
+            if intent_exists {
+                let files = transaction.open_table(TABLE_FILES)?;
+                if files.get(intent.file_id.as_bytes().as_slice())?.is_none() {
+                    return Err(invalid("backup intent already exists"));
+                }
+            }
+            if transfers.get(transfer.id.as_bytes().as_slice())?.is_some() {
+                return Err(invalid("backup intent or transfer already exists"));
+            }
+            intents.insert(
+                intent.file_id.as_bytes().as_slice(),
+                serialize(intent)?.as_slice(),
+            )?;
+            transfers.insert(
+                transfer.id.as_bytes().as_slice(),
+                serialize(transfer)?.as_slice(),
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+    pub fn get_backup_intent(&self, file: Uuid) -> Result<Option<BackupIntent>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(TABLE_BACKUP_INTENTS)?;
+        let intent = table
+            .get(file.as_bytes().as_slice())?
+            .map(|v| deserialize::<BackupIntent>(v.value()))
+            .transpose()?;
+        if let Some(intent) = &intent {
+            intent.validate()?;
+            if intent.file_id != file {
+                return Err(invalid("backup intent key mismatch"));
+            }
+        }
+        Ok(intent)
+    }
+
+    /// Enumerate all committed owner placements indexed in `TABLE_PLACEMENT_INDEX`
+    /// that carry a host binding and signed receipt.
+    pub fn list_committed_placements_for_audit(
+        &self,
+    ) -> Result<Vec<PlacementRecord>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let index = transaction.open_table(TABLE_PLACEMENT_INDEX)?;
+        let rows = transaction.open_table(TABLE_PLACEMENTS)?;
+        let journals = transaction.open_table(TABLE_JOURNAL)?;
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        for entry in index.iter()? {
+            let (key, value) = entry?;
+            if key.value().len() != 74 {
+                continue;
+            }
+            let Ok(id_bytes) = <[u8; 32]>::try_from(&key.value()[42..]) else {
+                continue;
+            };
+            let id = PlacementId::from_bytes(id_bytes);
+            if !seen.insert(id) {
+                continue;
+            }
+            let Ok(journal_id) = Uuid::from_slice(value.value()) else {
+                continue;
+            };
+            let Some(row_val) = rows.get(id.as_bytes().as_slice())? else {
+                continue;
+            };
+            let row: PlacementRecord = deserialize(row_val.value())?;
+            let Some(journal_val) = journals.get(journal_id.as_bytes().as_slice())? else {
+                continue;
+            };
+            let journal: JournalEntry = deserialize(journal_val.value())?;
+            if journal.state == JournalState::Committed
+                && row.state == PlacementState::Committed
+                && row.receipt.is_some()
+                && row.host.is_some()
+            {
+                row.validate()?;
+                result.push(row);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Aggregate committed remote placements per host `device_peer_id` -> `(shards_hosted, bytes_hosted)`.
+    pub fn list_remote_hosts_placement_summary(
+        &self,
+    ) -> Result<HashMap<Vec<u8>, (u64, u64)>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let rows = transaction.open_table(TABLE_PLACEMENTS)?;
+        let mut per_peer: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
+        for entry in rows.iter()? {
+            let (_, val) = entry?;
+            let row: PlacementRecord = deserialize(val.value())?;
+            if row.state != PlacementState::Committed {
+                continue;
+            }
+            let Some(host) = row.host else {
+                continue;
+            };
+            let bytes = row
+                .receipt
+                .as_ref()
+                .map(|r| r.sealed_size)
+                .unwrap_or(row.source_size + 72);
+            let slot = per_peer.entry(host.device_peer_id).or_insert((0, 0));
+            slot.0 = slot.0.saturating_add(1);
+            slot.1 = slot.1.saturating_add(bytes);
+        }
+        Ok(per_peer)
+    }
+
+    pub fn placements_for_chunk(
+        &self,
+        file: Uuid,
+        version: Uuid,
+        chunk: u64,
+    ) -> Result<Vec<(JournalEntry, PlacementRecord)>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let index = transaction.open_table(TABLE_PLACEMENT_INDEX)?;
+        let rows = transaction.open_table(TABLE_PLACEMENTS)?;
+        let journals = transaction.open_table(TABLE_JOURNAL)?;
+        let (low, high) = chunk_bounds(file, version, chunk);
+        let mut result = Vec::new();
+        for entry in index.range(low.as_slice()..=high.as_slice())? {
+            if result.len() >= MAX_JOURNAL_PLACEMENTS {
+                return Err(invalid("chunk placement index exceeds limits"));
+            }
+            let (key, value) = entry?;
+            if key.value().len() != 74 {
+                return Err(invalid("invalid placement index key"));
+            }
+            let id = PlacementId::from_bytes(
+                key.value()[42..]
+                    .try_into()
+                    .map_err(|_| invalid("invalid index placement"))?,
+            );
+            let journal_id =
+                Uuid::from_slice(value.value()).map_err(|_| invalid("invalid index journal"))?;
+            let row: PlacementRecord = deserialize(
+                rows.get(id.as_bytes().as_slice())?
+                    .ok_or_else(|| invalid("index placement is missing"))?
+                    .value(),
+            )?;
+            let journal: JournalEntry = deserialize(
+                journals
+                    .get(journal_id.as_bytes().as_slice())?
+                    .ok_or_else(|| invalid("index journal is missing"))?
+                    .value(),
+            )?;
+            row.validate()?;
+            journal.validate()?;
+            if key.value() != placement_index_key(&row)
+                || journal.id != journal_id
+                || journal.owner_account_id != row.owner_account_id
+                || !journal.placements.contains(&row.id)
+                || !matches!(journal.kind, JournalKind::Upload | JournalKind::Repair)
+            {
+                return Err(invalid("placement index binding mismatch"));
+            }
+            result.push((journal, row));
+        }
+        Ok(result)
+    }
+
+    /// Validate transformed chunk bounds before RPC.
+    pub fn prepare_backup_chunk(
+        &self,
+        file: Uuid,
+        chunk: u32,
+        hashes: &[[u8; 32]],
+        data_len: usize,
+    ) -> Result<(), MetadataError> {
+        let intent = self
+            .get_backup_intent(file)?
+            .ok_or_else(|| invalid("backup intent is missing"))?;
+        if chunk as u64 >= intent.profile.stripe_count(intent.source_size)? as u64
+            || hashes.len() != crate::config::TOTAL_SHARDS
+            || data_len == 0
+            || data_len
+                > crate::vault::encoded_length_bound(
+                    intent.profile.stripe_length(intent.source_size, chunk)?,
+                )
+        {
+            return Err(invalid("invalid backup chunk binding"));
+        }
+        Ok(())
+    }
+
+    /// Placement validation and manifest/progress publication share writer ownership.
+    pub fn finish_backup(
+        &self,
+        manifest: &FileManifest,
+        transfer: &TransferProgress,
+    ) -> Result<(), MetadataError> {
+        self.finish_backup_with_pack(manifest, transfer, None)
+    }
+    pub fn finish_backup_with_pack(
+        &self,
+        manifest: &FileManifest,
+        transfer: &TransferProgress,
+        members: Option<&[FileManifest]>,
+    ) -> Result<(), MetadataError> {
+        let intent = self
+            .get_backup_intent(manifest.id)?
+            .ok_or_else(|| invalid("backup intent is missing"))?;
+        if manifest.profile != intent.profile
+            || (members.is_some() != (manifest.storage == FileStorage::PackData))
+            || matches!(manifest.storage, FileStorage::Packed { .. })
+            || manifest.size != intent.source_size
+            || manifest.content_hash != intent.source_hash
+            || manifest.nonce != intent.nonce
+            || transfer.file_id != Some(manifest.id)
+            || transfer.status != TransferStatus::Completed
+            || transfer.direction != TransferDirection::Upload
+            || transfer.file_size != intent.source_size
+            || transfer.total_chunks != intent.profile.stripe_count(intent.source_size)?
+            || transfer.content_hash != Some(intent.source_hash)
+            || transfer.bytes_transferred != intent.source_size
+            || transfer.chunks_completed as u64
+                != intent.profile.stripe_count(intent.source_size)? as u64
+        {
+            return Err(invalid("completed backup differs from original intent"));
+        }
+        // Reader queries see the last committed snapshot. Holding the writer
+        // prevents other placement transitions before publication commits.
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        for chunk in 0..transfer.chunks_completed {
+            let placements =
+                self.placements_for_chunk(manifest.id, intent.file_version_id, chunk as u64)?;
+            let mut graph = vec![Vec::new(); crate::config::TOTAL_SHARDS];
+            for (journal, row) in placements {
+                if row.state != PlacementState::Committed
+                    || journal.state != JournalState::Committed
+                {
+                    continue;
+                }
+                let shard = row.shard_index as usize;
+                if row.owner_account_id != intent.owner_account_id
+                    || shard >= crate::config::TOTAL_SHARDS
+                    || row.source_hash == [0u8; 32]
+                    || row.receipt.is_none()
+                {
+                    return Err(invalid("committed placement differs from backup"));
+                }
+                if let Some(host) = row.host {
+                    graph[shard].push(host.account_id);
+                }
+            }
+            let complete = graph.iter().all(|hosts| !hosts.is_empty());
+            if !complete
+                || (intent.policy == BackupPolicy::IndependentHosts
+                    && independent_shard_hosts(&graph) != crate::config::TOTAL_SHARDS)
+            {
+                return Err(invalid(
+                    "backup lacks its required verified host placements",
+                ));
+            }
+        }
+        let old_main: Option<FileManifest> = {
+            let mut files_table = transaction.open_table(TABLE_FILES)?;
+            let old = files_table
+                .get(manifest.id.as_bytes().as_slice())?
+                .map(|v| deserialize(v.value()))
+                .transpose()?;
+            files_table.insert(
+                manifest.id.as_bytes().as_slice(),
+                serialize(manifest)?.as_slice(),
+            )?;
+            transaction.open_table(TABLE_TRANSFERS)?.insert(
+                transfer.id.as_bytes().as_slice(),
+                serialize(transfer)?.as_slice(),
+            )?;
+            old
+        };
+        if let Some(members) = members {
+            super::pack_ops::publish_pack(&transaction, manifest, members)?;
+        }
+        super::upload_ops::publish_source_completions(&transaction, manifest, transfer)?;
+        let mut dirty_keys = vec![super::DirtyRecoveryKey::File(manifest.id)];
+        if let Some(members) = members {
+            dirty_keys.push(super::DirtyRecoveryKey::Pack(manifest.id));
+            dirty_keys.extend(members.iter().map(|m| super::DirtyRecoveryKey::File(m.id)));
+        }
+        super::capsule_ops::record_dirty_keys_in_txn(&transaction, &dirty_keys)?;
+        let commit_token = self.summary_counters.begin_commit();
+        transaction.commit()?;
+        self.summary_counters
+            .finish_commit(commit_token, |counters| {
+                counters.apply_file_upsert(old_main.as_ref(), manifest);
+                if let Some(members) = members {
+                    for member in members {
+                        counters.apply_file_upsert(None, member);
+                    }
+                }
+            });
+        Ok(())
+    }
+}
+
+/// Maximum matching: one host account supplies at most one failure domain.
+pub fn independent_shard_hosts(graph: &[Vec<crate::account::AccountId>]) -> usize {
+    fn assign(
+        shard: usize,
+        graph: &[Vec<crate::account::AccountId>],
+        visited: &mut HashSet<crate::account::AccountId>,
+        matches: &mut HashMap<crate::account::AccountId, usize>,
+    ) -> bool {
+        for host in &graph[shard] {
+            if !visited.insert(*host) {
+                continue;
+            }
+            let previous = matches.get(host).copied();
+            if previous.is_none_or(|previous| assign(previous, graph, visited, matches)) {
+                matches.insert(*host, shard);
+                return true;
+            }
+        }
+        false
+    }
+    let mut matches = HashMap::new();
+    for shard in 0..graph.len() {
+        assign(shard, graph, &mut HashSet::new(), &mut matches);
+    }
+    matches.len()
+}

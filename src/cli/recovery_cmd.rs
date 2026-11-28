@@ -1,0 +1,268 @@
+//! CLI commands for Disaster Recovery Capsules.
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use backdit::config::BackditConfig;
+use backdit::identity::IdentityBundle;
+use backdit::metadata::MetadataDb;
+use backdit::network::start_network_runtime;
+use backdit::paths;
+use backdit::recovery::{
+    RecoveryCapsule, discover_recovery_capsule, next_capsule_sequence, restore_clean_machine,
+};
+use backdit::runtime_config::RuntimeConfig;
+
+#[derive(Subcommand)]
+pub enum RecoveryAction {
+    /// Export a sealed disaster recovery capsule from local metadata
+    Export {
+        /// Optional destination path for the exported capsule binary
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+
+        /// Optional metadata data directory override
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+
+    /// Restore clean machine from DHT/network capsule providers using 24-word mnemonic
+    Restore {
+        /// 24-word mnemonic as a single space-delimited string
+        #[arg(long, conflicts_with = "mnemonic_file")]
+        mnemonic: Option<String>,
+
+        /// Path to a file containing the 24-word mnemonic
+        #[arg(long, value_name = "PATH", conflicts_with = "mnemonic")]
+        mnemonic_file: Option<PathBuf>,
+
+        /// Target data directory to restore metadata into
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+
+        /// Optional bootstrap peers to dial (multiaddr format)
+        #[arg(long)]
+        peer: Vec<String>,
+    },
+}
+
+pub fn run_recovery(action: RecoveryAction) -> Result<()> {
+    match action {
+        RecoveryAction::Export { output, data_dir } => run_export(output, data_dir),
+        RecoveryAction::Restore {
+            mnemonic,
+            mnemonic_file,
+            data_dir,
+            peer,
+        } => run_restore(mnemonic, mnemonic_file, data_dir, peer),
+    }
+}
+
+fn run_export(output: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> {
+    let resolved_data_dir = match data_dir {
+        Some(p) => p,
+        None => paths::try_data_dir().context("Failed to determine data directory")?,
+    };
+
+    let identity_path =
+        paths::try_identity_bundle_path().context("Failed to determine identity path")?;
+    if !identity_path.exists() {
+        bail!(
+            "Identity bundle not found at {}. Is this node initialized?",
+            identity_path.display()
+        );
+    }
+    let bundle = IdentityBundle::load(&identity_path).context("Failed to load node identity")?;
+
+    let db_path = resolved_data_dir.join("metadata.redb");
+    if !db_path.exists() {
+        bail!("Metadata database not found at {}", db_path.display());
+    }
+    let config = BackditConfig::load().unwrap_or_default();
+    let db =
+        MetadataDb::open(&db_path, &config.metadata).context("Failed to open metadata database")?;
+
+    let payload = db
+        .export_recovery_payload()
+        .context("Failed to export recovery payload")?;
+    let sequence = next_capsule_sequence(0);
+    let capsule = RecoveryCapsule::seal(&payload, bundle.account(), sequence)
+        .context("Failed to seal recovery capsule")?;
+    let encoded = capsule.encode();
+
+    let out_path = match output {
+        Some(p) => p,
+        None => {
+            let account_id = bundle.account().account_id();
+            let hex_id = hex::encode(account_id.as_bytes());
+            resolved_data_dir.join(format!("recovery-capsule-{}.bin", &hex_id[..8]))
+        }
+    };
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&out_path, &encoded).context("Failed to write recovery capsule file")?;
+
+    tracing::info!(
+        sequence = sequence,
+        bytes = encoded.len(),
+        files = payload.files.len(),
+        packs = payload.packs.len(),
+        placements = payload.placements.len(),
+        path = %out_path.display(),
+        "Recovery capsule successfully exported"
+    );
+    println!("Exported recovery capsule to {}", out_path.display());
+
+    Ok(())
+}
+
+fn run_restore(
+    mnemonic: Option<String>,
+    mnemonic_file: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    peers: Vec<String>,
+) -> Result<()> {
+    let words = Zeroizing::new(if let Some(m) = mnemonic {
+        let m = Zeroizing::new(m);
+        m.split_whitespace()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>()
+    } else if let Some(path) = mnemonic_file {
+        let content = Zeroizing::new(std::fs::read_to_string(&path)?);
+        content
+            .split_whitespace()
+            .map(|w| w.to_string())
+            .collect::<Vec<_>>()
+    } else {
+        bail!("Must specify --mnemonic or --mnemonic-file");
+    });
+
+    if words.len() != 24 {
+        bail!("Mnemonic must be exactly 24 words (got {}).", words.len());
+    }
+
+    let mnemonic_str = words.join(" ");
+    let parsed_mnemonic = bip39::Mnemonic::parse(&mnemonic_str)
+        .map_err(|e| anyhow::anyhow!("Invalid BIP-39 mnemonic: {e}"))?;
+
+    let resolved_data_dir = match data_dir {
+        Some(p) => p,
+        None => paths::try_data_dir().context("Failed to determine data directory")?,
+    };
+    std::fs::create_dir_all(&resolved_data_dir)?;
+
+    let mut config = BackditConfig::load().unwrap_or_else(|_| {
+        let mut cfg = BackditConfig::default();
+        cfg.storage.data_dir = resolved_data_dir.clone();
+        cfg
+    });
+    // Use an ephemeral listen port for one-shot recovery restore so port is not held in TIME_WAIT
+    config.network.port = 0;
+    apply_recovery_peers(&mut config, peers);
+
+    let db_path = resolved_data_dir.join("metadata.redb");
+    let db = Arc::new(
+        MetadataDb::open(&db_path, &config.metadata)
+            .context("Failed to open or create metadata database")?,
+    );
+
+    let config_path = BackditConfig::try_default_config_path()
+        .unwrap_or_else(|_| resolved_data_dir.join("config.toml"));
+    let runtime_config = Arc::new(RuntimeConfig::new(config, &config_path)?);
+
+    let now = backdit::common::time::unix_timestamp().unwrap_or(0);
+    let identity = match paths::try_identity_bundle_path() {
+        Ok(bundle_path) if bundle_path.exists() => match IdentityBundle::load(&bundle_path) {
+            Ok(loaded) => loaded,
+            Err(_) => IdentityBundle::from_mnemonic(&parsed_mnemonic, now)?,
+        },
+        _ => IdentityBundle::from_mnemonic(&parsed_mnemonic, now)?,
+    };
+
+    let node_keypair = identity.device_keypair().clone();
+    let cancel = CancellationToken::new();
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let (header, payload) = rt.block_on(async {
+        let network = start_network_runtime(
+            node_keypair,
+            runtime_config,
+            Some(db.clone()),
+            cancel.clone(),
+        )
+        .await?;
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        if let Ok(summary) = discover_recovery_capsule(&identity, &network.handle, None).await {
+            println!(
+                "Discovered Recovery Capsule #{} · Published {} · Confirmed across {} hosts",
+                summary.capsule_sequence, summary.capsule_published_unix, summary.confirming_hosts
+            );
+        }
+
+        let res = restore_clean_machine(&identity, &db, &network.handle, None).await;
+
+        cancel.cancel();
+        let _ = network.task.await;
+        res
+    })?;
+
+    // Ensure the restored identity bundle is persisted in the config dir
+    if let Ok(bundle_path) = paths::try_identity_bundle_path()
+        && !bundle_path.exists()
+    {
+        if let Some(parent) = bundle_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = identity.save(&bundle_path);
+    }
+
+    tracing::info!(
+        sequence = header.sequence,
+        created_at = header.created_at,
+        files = payload.files.len(),
+        packs = payload.packs.len(),
+        placements = payload.placements.len(),
+        db_path = %db_path.display(),
+        "Disaster recovery successfully restored clean machine from capsule"
+    );
+    println!("Disaster recovery successfully completed!");
+    println!("Capsule sequence: {}", header.sequence);
+    println!("Ciphertext size: {} bytes", header.ciphertext_len);
+    println!("Database atomically hydrated at: {}", db_path.display());
+    println!(
+        "Restored: {} files, {} packs, {} placements",
+        payload.files.len(),
+        payload.packs.len(),
+        payload.placements.len(),
+    );
+
+    Ok(())
+}
+
+fn apply_recovery_peers(config: &mut BackditConfig, peers: Vec<String>) {
+    config.network.bootnodes.extend(peers);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_peers_are_dialed_as_bootnodes_and_never_written_to_friends() {
+        let mut config = BackditConfig::default();
+        let peer_multiaddr =
+            "/ip4/198.51.100.10/tcp/9010/p2p/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRm3U3d3U"
+                .to_string();
+        apply_recovery_peers(&mut config, vec![peer_multiaddr.clone()]);
+        assert_eq!(config.network.bootnodes, vec![peer_multiaddr]);
+        assert!(config.network.friends.is_empty());
+    }
+}

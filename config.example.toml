@@ -1,0 +1,104 @@
+# Backdit configuration example (safe defaults).
+schema_version = 1
+
+# Copy to your node's config path:
+# - Linux/macOS: ~/.backdit/config.toml (or $BACKDIT_CONFIG_DIR/config.toml)
+# - Windows: %APPDATA%\backdit\config.toml
+# - Docker Compose default volume: ./backdit-data/config.toml -> /data/config.toml
+
+# Optional log level/filter for Backdit ("error", "warn", "info", "debug", "trace").
+# If omitted, defaults to "info" unless RUST_LOG is set.
+# log_level = "info"
+
+[network]
+# "open" (default) or "friends_only"
+mode = "open"
+
+# Resource/connection profile: "desktop" (default), "bootstrap", or "seed"
+profile = "desktop"
+
+# Only friends_only may opt into repeated hosts on fewer than 14 accounts.
+# Such backups do not have independent-host 8+6 durability.
+allow_degraded_backups = false
+
+# P2P port (TCP + UDP QUIC)
+port = 9010
+
+# Local Web UI / API HTTP port (or BACKDIT_API_PORT)
+api_port = 9011
+
+# Enable dual-stack IPv6 listeners alongside IPv4 (best-effort on IPv4-only hosts)
+enable_ipv6 = true
+
+# Optional bootstrap nodes (multiaddrs)
+bootnodes = []
+
+# Optional trusted PeerIds (used in friends_only mode)
+friends = []
+
+# Permanently banned PeerIds (operator block list)
+banned_peers = []
+
+# Proof-of-Work handshake difficulty (8..=24)
+pow_difficulty = 16
+
+# Build hash enforcement policy for Identify metadata:
+# "off" (default), "allowlist", or "friends_majority"
+build_hash_policy = "off"
+trusted_build_hashes = []
+
+[storage]
+# Metadata DB + internal state (must be an absolute path when loaded)
+data_dir = "/var/lib/backdit/metadata"
+
+# Hosted shard storage (must be an absolute path when loaded)
+chunks_dir = "/var/lib/backdit/shards"
+
+# Max capacity offered to the network in GiB (0 = pure routing/bootstrap mode)
+max_capacity_gb = 10
+
+# Optional local disk wrapping of already owner-sealed hosted objects
+host_store_encryption = true
+
+# Optional absolute path to the durable local wrapper key
+# host_store_key_path = "/var/lib/backdit/metadata/host_store.key"
+
+# Default owner upload erasure stripe size in MiB (16, 32, or 64)
+default_stripe_mib = 64
+
+[repair]
+enabled = true
+max_concurrent_jobs = 2
+max_jobs_per_file = 1
+bytes_per_second = 2097152 # 2 MiB/s
+burst_bytes = 1048576      # 1 MiB
+lease_secs = 300
+
+[bandwidth]
+# max_upload_mbps = 50
+# max_download_mbps = 100
+# max_daily_transfer_gib = 100
+# max_monthly_transfer_gib = 1000
+repair_bandwidth_bytes_per_sec = 2097152 # 2 MiB/s
+audit_bandwidth_bytes_per_sec = 524288   # 512 KiB/s
+metered_mode = false
+
+# Optional asymmetric hosting quotas for explicitly trusted accounts (off by default).
+# Kept strictly separate from [network].friends peering allowlists.
+# [[economy.trusted_accounts]]
+# account_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# label = "Family NAS"
+# max_hosted_gb = 250
+# gc_exempt = true
+
+[metadata]
+# "immediate" (fsync on commit, crash-safe) or "none"
+critical_durability = "immediate"
+two_phase_commit = false
+quick_repair = false
+
+[metadata.soft_state]
+enabled = true
+flush_interval_ms = 250
+max_pending_entries = 10000
+durability = "none"

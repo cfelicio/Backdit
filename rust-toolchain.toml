@@ -1,0 +1,5 @@
+[toolchain]
+# Current dependencies (e.g. redb >= 3.x) require a newer Rust than 1.85.
+# Track stable so CI, Docker, and local builds use the updated stable toolchain.
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

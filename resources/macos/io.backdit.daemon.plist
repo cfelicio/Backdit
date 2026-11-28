@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.backdit.daemon</string>
+    
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/backdit</string>
+        <string>daemon</string>
+    </array>
+    
+    <!-- Run on login -->
+    <key>RunAtLoad</key>
+    <true/>
+    
+    <!-- Restart if it crashes -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    
+    <!-- Restart delay on crash -->
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    
+    <!-- Working directory -->
+    <key>WorkingDirectory</key>
+    <string>/tmp</string>
+    
+    <!-- Redirect stdout/stderr to log files -->
+    <key>StandardOutPath</key>
+    <string>/tmp/backdit-daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/backdit-daemon-error.log</string>
+</dict>
+</plist>

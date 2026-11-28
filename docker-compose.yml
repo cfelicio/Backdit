@@ -1,0 +1,55 @@
+services:
+  backdit:
+    build: .
+    # Or use the published container image instead of building locally:
+    # image: ghcr.io/cfelicio/backdit:latest
+    container_name: backdit-node
+    restart: unless-stopped
+
+    # Persistent state for metadata, account identity, and hosted shards
+    volumes:
+      - ./backdit-data:/data
+      # Optional: mount backup sources read-only for zero-staging Direct Local-Path uploads
+      # - /mnt/backups:/sources:ro
+
+    # Required P2P ports + loopback Web UI / REST API:
+    # - 9010 TCP: libp2p Noise/Yamux
+    # - 9010 UDP: libp2p Quinn QUIC v1
+    # - 127.0.0.1:9011 TCP: Local REST API & Embedded Web UI (strictly bound to host loopback)
+    ports:
+      - "9010:9010/tcp"
+      - "9010:9010/udp"
+      - "127.0.0.1:9011:9011/tcp"
+
+    environment:
+      # Storage directories inside /data
+      BACKDIT_CONFIG_DIR: /data
+      BACKDIT_DATA_DIR: /data
+      BACKDIT_CHUNKS_DIR: /data/chunks
+
+      # P2P & storage quota (rule of thumb: offer ~2.2-2.5x your target backup size)
+      BACKDIT_P2P_PORT: "9010"
+      BACKDIT_OFFERED_STORAGE_GB: "50"
+
+      # API + Embedded Web UI (published strictly on host 127.0.0.1:9011)
+      # Retrieve login token with: docker exec backdit-node cat /data/api_token
+      BACKDIT_API_BIND: "0.0.0.0"
+      BACKDIT_API_PORT: "9011"
+
+      # Auto-initialize on first run (capture 24-word phrase from logs or /data/recovery_words.txt)
+      BACKDIT_AUTO_INIT: "1"
+
+      # Optional pure zero-storage Bootstrap / Signaling Relay mode (disables Web UI & shard hosting):
+      # BACKDIT_NODE_PROFILE: "bootstrap"
+      # BACKDIT_OFFERED_STORAGE_GB: "0"
+      # BACKDIT_EXTERNAL_ADDR: "/dns/boot1.example.com/tcp/9010,/dns/boot1.example.com/udp/9010/quic-v1"
+      # BACKDIT_MONTHLY_TRANSFER_CAP_GIB: "180"
+
+      RUST_LOG: "info"
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9011/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

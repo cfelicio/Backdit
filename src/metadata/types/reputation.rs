@@ -1,0 +1,411 @@
+use super::peers::*;
+use super::*;
+
+// ============================================================================
+// Retention Credit System (Phased Fast-Start / Soft-Taper)
+// ============================================================================
+
+/// Welcome Phase threshold in hours of credit (336 hours = 14 days).
+pub const WELCOME_PHASE_HOURS: u32 = 336;
+
+/// Maximum retention credit in hours (1440 hours = 60 days).
+pub const MAX_RETENTION_HOURS: u32 = 1440;
+
+// Welcome Phase (0-14 days credit): 1:1 accrual, 0.5x decay
+// → 8 hours online + 16 hours offline = net zero ("8h Wall")
+const WELCOME_DECAY_RATIO: u64 = 2; // 2 hours offline = -1 hour credit
+
+// Tenure Phase (14-60 days credit): 0.2x accrual, 0.1x decay
+// → Still 8h breakeven (0.2 gain vs 0.1 loss = 2:1 ratio)
+const TENURE_ACCRUAL_RATIO: u64 = 5; // 5 hours online = +1 hour credit
+const TENURE_DECAY_RATIO: u64 = 10; // 10 hours offline = -1 hour credit
+
+// ============================================================================
+// Ban State (Unified API)
+// ============================================================================
+
+/// Why a peer is in a banned or restricted state.
+///
+/// Provides a unified view of ban/liveness state for sentinel, gc, and request handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BanReason {
+    /// Peer is in good standing.
+    None,
+    /// Score-based soft ban (score < -20). Can recover with successful audits.
+    SoftBan { score: i32 },
+    /// Score-based hard ban (score < -50). Data will be deleted after cooldown.
+    HardBan { until: u64 },
+    /// Fresh peer offline for >12h (soft) or >24h (hard).
+    OfflineFresh { hours_offline: u64, is_hard: bool },
+    /// Mature peer offline for >24h (soft) or >7d (hard).
+    OfflineMature { hours_offline: u64, is_hard: bool },
+}
+
+impl BanReason {
+    /// Returns true if this represents a hard ban state.
+    ///
+    /// **IMPORTANT**: This is for ELIGIBILITY decisions (uploads, serving), NOT for deletion.
+    /// Per GC_RETENTION_AND_ECONOMICS_RISKS.md §11, offline hard-bans should restrict service
+    /// but NOT trigger shard deletion. Deletion only happens via:
+    /// - Retention window expiry (dynamic credit system)
+    /// - Verified Cloud Header state (VerifiedAbsent, VerifiedStale)
+    /// - Score-based hard ban (BanReason::HardBan from score < -50)
+    pub fn is_hard_ban(&self) -> bool {
+        matches!(
+            self,
+            BanReason::HardBan { .. }
+                | BanReason::OfflineFresh { is_hard: true, .. }
+                | BanReason::OfflineMature { is_hard: true, .. }
+        )
+    }
+
+    /// Returns true if this represents any banned state (soft or hard).
+    pub fn is_banned(&self) -> bool {
+        !matches!(self, BanReason::None)
+    }
+}
+
+// ============================================================================
+// Risk Level (Internship Program)
+// ============================================================================
+
+/// Risk level classification for risk-based audit frequency.
+///
+/// Peers are classified based on their audit history and score.
+/// Higher-risk peers are audited more frequently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RiskLevel {
+    /// New peer with < 20 audits. Audit every 4 hours.
+    Intern,
+    /// Proven peer with 20+ audits and positive score. Audit every 12 hours.
+    Tenured,
+    /// Peer with negative score. Audit every 30 minutes.
+    Suspect,
+}
+
+// ============================================================================
+// Risk-Based Audit Scheduling
+// ============================================================================
+
+/// Audit interval for Intern peers (in seconds).
+pub const AUDIT_INTERVAL_INTERN_SECS: u64 = 4 * 3600;
+
+/// Audit interval for Tenured peers (in seconds).
+///
+/// Issue #77: Reduced from 48h to 12h to improve drift detection and liveness
+/// confidence without hammering the network.
+pub const AUDIT_INTERVAL_TENURED_SECS: u64 = 12 * 3600;
+
+/// Audit interval for Suspect peers (in seconds).
+pub const AUDIT_INTERVAL_SUSPECT_SECS: u64 = 30 * 60;
+
+/// Single source of truth for audit interval seconds per risk level.
+pub fn audit_interval_secs_for_risk_level(risk: RiskLevel) -> u64 {
+    match risk {
+        RiskLevel::Intern => AUDIT_INTERVAL_INTERN_SECS,
+        RiskLevel::Tenured => AUDIT_INTERVAL_TENURED_SECS,
+        RiskLevel::Suspect => AUDIT_INTERVAL_SUSPECT_SECS,
+    }
+}
+
+impl PeerStats {
+    // ========================================================================
+    // Unified Ban State API
+    // ========================================================================
+
+    /// Returns true if this peer has completed maturity (20+ successful audits).
+    pub fn is_mature(&self) -> bool {
+        self.successful_audits >= MATURITY_THRESHOLD
+    }
+
+    // ========================================================================
+    // Retention Credit (Phased Fast-Start / Soft-Taper)
+    // ========================================================================
+
+    /// Record peer as online for current hour (idempotent within same hour).
+    /// Called on connection events, successful requests, audit passes, etc.
+    pub fn record_online_hour(&mut self, now: u64) {
+        let current_hour = now / 3600;
+        if current_hour > self.last_online_hour {
+            self.online_hours_today = self.online_hours_today.saturating_add(1).min(24);
+            self.last_online_hour = current_hour;
+        }
+    }
+
+    /// Update retention credit using proportional online hours tracking.
+    ///
+    /// Uses `online_hours_today` counter for accurate uptime measurement.
+    /// - **Welcome Phase (≤336h credit)**: 1:1 accrual, 0.5x decay
+    /// - **Tenure Phase (>336h credit)**: 0.2x accrual, 0.1x decay
+    /// - **8h Breakeven**: In both phases, 8h online + 16h offline = net zero
+    ///
+    /// Call this in GC cycle (daily). Resets `online_hours_today` after processing.
+    pub fn update_retention_credit(&mut self, now: u64) {
+        let current_day = now / 86400;
+        if current_day <= self.last_retention_update_day {
+            return; // Already updated today
+        }
+
+        let online = self.online_hours_today as u64;
+        let offline = 24u64.saturating_sub(online);
+
+        // Determine phase based on current credit
+        let in_welcome = self.retention_credit < WELCOME_PHASE_HOURS;
+
+        // Calculate gain and loss based on phase
+        let gain = if in_welcome {
+            online
+        } else {
+            online / TENURE_ACCRUAL_RATIO
+        };
+        let loss = if in_welcome {
+            offline / WELCOME_DECAY_RATIO
+        } else {
+            offline / TENURE_DECAY_RATIO
+        };
+
+        // Apply gain then loss, clamping to valid range
+        self.retention_credit = (self.retention_credit as u64 + gain)
+            .saturating_sub(loss)
+            .min(MAX_RETENTION_HOURS as u64) as u32;
+
+        // Reset for next day
+        self.online_hours_today = 0;
+        self.last_retention_update_day = current_day;
+    }
+
+    /// Compute retention window in days.
+    ///
+    /// Converts hours to days (24h = 1 day).
+    /// Proven malicious actors (score < HARD_BAN_THRESHOLD) get 0 days.
+    pub fn compute_retention_days(&self) -> u64 {
+        // Tier 0: proven malicious → immediate deletion
+        if self.score < HARD_BAN_THRESHOLD {
+            return 0;
+        }
+        (self.retention_credit as u64) / 24 // Convert hours → days
+    }
+
+    /// Calculate peer's weight for shared growth pool allocation.
+    ///
+    /// - Peers with negative score are excluded (weight = 0).
+    /// - Base weight: `1.0 + (retention_credit / 240.0)`
+    ///   - 0h credit => 1.0
+    ///   - 1440h credit => 7.0
+    /// - Maturity tiers:
+    ///   - 20+ successful audits => 2x
+    ///   - 50+ successful audits => 4x
+    pub fn growth_pool_weight(&self) -> f64 {
+        // Issue #78: Suspects (score < 0) do not participate in the pool.
+        if self.score < 0 {
+            return 0.0;
+        }
+
+        let base = 1.0 + (self.retention_credit as f64 / 240.0);
+        let multiplier = if self.successful_audits >= 50 {
+            GROWTH_POOL_MATURE_MULTIPLIER_50
+        } else if self.successful_audits >= MATURITY_THRESHOLD {
+            GROWTH_POOL_MATURE_MULTIPLIER_20
+        } else {
+            1.0
+        };
+
+        base * multiplier
+    }
+
+    /// Returns the current ban/liveness state for this peer.
+    /// This is the single source of truth for sentinel, gc, and request handlers.
+    pub fn ban_state(&self, now: u64) -> BanReason {
+        // Priority 1: Hard ban from score (< -50)
+        if self.score < HARD_BAN_THRESHOLD
+            && let Some(until) = self.hard_banned_until
+        {
+            return BanReason::HardBan { until };
+        }
+
+        // Priority 2: Soft ban from score (< -20)
+        if self.score < BAN_THRESHOLD {
+            return BanReason::SoftBan { score: self.score };
+        }
+
+        // Priority 3: Offline detection based on liveness signals
+        // Use last_successful_audit as canonical liveness
+        let liveness = self.last_successful_audit;
+
+        // Grace period: Don't offline-ban peers that have never been successfully contacted.
+        // This prevents false positives for peers added via DHT discovery but never reached.
+        // They can still be score-banned if audits explicitly fail.
+        if liveness == 0 {
+            return BanReason::None;
+        }
+
+        let hours_offline = now.saturating_sub(liveness) / 3600;
+
+        if self.is_mature() {
+            // Mature peer thresholds
+            if hours_offline >= MATURE_HARD_BAN_DAYS * 24 {
+                return BanReason::OfflineMature {
+                    hours_offline,
+                    is_hard: true,
+                };
+            } else if hours_offline >= MATURE_SOFT_BAN_HOURS {
+                return BanReason::OfflineMature {
+                    hours_offline,
+                    is_hard: false,
+                };
+            }
+        } else {
+            // Fresh peer thresholds
+            if hours_offline >= FRESH_HARD_BAN_HOURS {
+                return BanReason::OfflineFresh {
+                    hours_offline,
+                    is_hard: true,
+                };
+            } else if hours_offline >= FRESH_SOFT_BAN_HOURS {
+                return BanReason::OfflineFresh {
+                    hours_offline,
+                    is_hard: false,
+                };
+            }
+        }
+
+        BanReason::None
+    }
+
+    /// Returns true if peer is offline based on liveness signals.
+    /// Uses last_successful_audit timestamp.
+    pub fn is_offline(&self, now: u64) -> bool {
+        matches!(
+            self.ban_state(now),
+            BanReason::OfflineFresh { .. } | BanReason::OfflineMature { .. }
+        )
+    }
+
+    /// Update score with capping at MAX_SCORE.
+    pub fn update_score(&mut self, delta: i32) {
+        self.score = (self.score.saturating_add(delta)).min(MAX_SCORE);
+    }
+
+    /// Record a successful audit pass.
+    /// P1-5: Uses monotonic clamping to handle clock rollback.
+    pub fn record_audit_pass(&mut self, now: u64) {
+        // Monotonic clamp: never regress liveness timestamps (handles clock rollback)
+        self.last_successful_audit = self.last_successful_audit.max(now);
+        self.last_audit_timestamp = self.last_audit_timestamp.max(now);
+        self.consecutive_audit_passes = self.consecutive_audit_passes.saturating_add(1);
+        self.consecutive_timeouts = 0; // Reset timeout counter
+        self.offline_repairs_queued = false; // Reset dedup flag - peer is back online
+    }
+
+    /// Record an audit failure.
+    /// P1-5: Uses monotonic clamping to handle clock rollback.
+    pub fn record_audit_failure(&mut self, now: u64) {
+        // Monotonic clamp: never regress timestamps (handles clock rollback)
+        self.last_audit_timestamp = self.last_audit_timestamp.max(now);
+        self.consecutive_audit_passes = 0; // Reset pass counter
+    }
+
+    /// Check if peer can be unbanned (has 3+ consecutive passes).
+    pub fn can_unban(&self) -> bool {
+        self.consecutive_audit_passes >= CONSECUTIVE_PASSES_TO_UNBAN
+    }
+
+    // ========================================================================
+    // Risk-Based Audit Frequency (Internship Program)
+    // ========================================================================
+
+    /// Classify peer into risk level for audit scheduling.
+    pub fn risk_level(&self) -> RiskLevel {
+        if self.score < 0 {
+            RiskLevel::Suspect
+        } else if self.successful_audits < MATURITY_THRESHOLD {
+            RiskLevel::Intern
+        } else {
+            RiskLevel::Tenured
+        }
+    }
+
+    /// Check if this peer should be audited based on time since last audit.
+    ///
+    /// - **Intern**: Audit every 4 hours (fast-track to maturity)
+    /// - **Tenured**: Audit every 12 hours (save bandwidth while keeping liveness fresh)
+    /// - **Suspect**: Audit every 30 minutes (catch problems fast)
+    pub fn should_audit(&self, now: u64) -> bool {
+        let elapsed = now.saturating_sub(self.last_audit_timestamp);
+        elapsed >= self.audit_interval_secs()
+    }
+
+    /// Audit interval in seconds for this peer (derived from current risk level).
+    pub fn audit_interval_secs(&self) -> u64 {
+        audit_interval_secs_for_risk_level(self.risk_level())
+    }
+
+    /// Number of shards to audit based on risk level.
+    ///
+    /// - **Intern**: 5 shards (thorough check)
+    /// - **Tenured**: 3 shards (balanced liveness & bandwidth check)
+    /// - **Suspect**: 10 shards (aggressive verification)
+    pub fn audit_intensity(&self) -> usize {
+        match self.risk_level() {
+            RiskLevel::Intern => 5,
+            RiskLevel::Tenured => 3,
+            RiskLevel::Suspect => 10,
+        }
+    }
+
+    // ========================================================================
+    // Graduated Ban System Methods
+    // ========================================================================
+
+    /// Check if peer is currently in hard ban period.
+    /// Hard bans last 10 days and result in shard deletion by GC.
+    pub fn is_hard_banned(&self, now: u64) -> bool {
+        self.hard_banned_until.is_some_and(|until| now < until)
+    }
+
+    /// Apply a 10-day hard ban starting from now.
+    /// Called when score drops below hard ban threshold (-50).
+    pub fn apply_hard_ban(&mut self, now: u64) {
+        const HARD_BAN_DAYS: u64 = 10;
+        self.hard_banned_until = Some(now + HARD_BAN_DAYS * 86400);
+    }
+
+    /// Decay score toward zero by +1 for each day elapsed.
+    /// Call this daily or when checking peer status.
+    /// Returns true if score was modified.
+    pub fn decay_score_toward_zero(&mut self, now: u64) -> bool {
+        let current_day = now / 86400;
+        let days_since_decay = current_day.saturating_sub(self.last_score_decay_day);
+
+        if days_since_decay == 0 || self.score >= 0 {
+            return false; // No decay needed
+        }
+
+        // Increase score by 1 per day, capped at 0
+        let decay_amount = days_since_decay.min(self.score.unsigned_abs() as u64) as i32;
+        self.score += decay_amount;
+        self.last_score_decay_day = current_day;
+
+        true
+    }
+
+    /// Decay positive score toward MATURITY_BASELINE by -1 for each day elapsed.
+    /// Prevents infinite reputation accumulation that delays banning.
+    /// Returns true if score was modified.
+    pub fn decay_score_toward_baseline(&mut self, now: u64) -> bool {
+        let current_day = now / 86400;
+        let days_since_decay = current_day.saturating_sub(self.last_score_decay_day);
+
+        if days_since_decay == 0 || self.score <= MATURITY_BASELINE {
+            return false; // Already at or below baseline
+        }
+
+        // Decrease score by 1 per day toward MATURITY_BASELINE
+        let excess = (self.score - MATURITY_BASELINE) as u64;
+        let decay_amount = days_since_decay.min(excess);
+        self.score -= decay_amount as i32;
+        self.last_score_decay_day = current_day;
+
+        true
+    }
+}

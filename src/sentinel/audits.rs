@@ -1,0 +1,663 @@
+use super::*;
+use crate::network::NetworkError;
+use crate::network::protocol::RemoteError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuditErrorClass {
+    Unreachable,
+    Evicted,
+    Failed,
+}
+
+pub(super) fn classify_audit_rpc_error(err: &NetworkError) -> AuditErrorClass {
+    match err {
+        NetworkError::PeerUnreachable(_)
+        | NetworkError::ChannelClosed
+        | NetworkError::ResourceUnavailable
+        | NetworkError::PlacementRejected(
+            RemoteError::ResourceUnavailable | RemoteError::Internal,
+        ) => AuditErrorClass::Unreachable,
+        NetworkError::PlacementRejected(RemoteError::Evicted) => AuditErrorClass::Evicted,
+        _ => AuditErrorClass::Failed,
+    }
+}
+
+impl Sentinel {
+    /// Run risk-based audits for all peers holding committed owner placements.
+    ///
+    /// Samples owned placements directly from `TABLE_PLACEMENT_INDEX` (`PlacementRecord`),
+    /// executes real remote sealed-block Merkle Proof-of-Storage audits (and bounded full-fetch
+    /// possession checks) over `HostService` / `PlacementStreams`, updates `PeerStats`
+    /// (`last_successful_audit`, pass/fail counters, risk score, `has_stats = true`),
+    /// keeps `check_offline_bans` active, enqueues repairs on reachable failures, and
+    /// transitions audited files from `"unknown"` to `"healthy"` / `"at_risk"` / `"critical"`.
+    pub async fn run_risk_based_audits(&self, now: u64) {
+        use crate::metadata::{
+            BanReason, PlacementId, PlacementRecord, RiskLevel, repair_policy::RepairKey,
+        };
+        use crate::network::NetworkError;
+        use crate::network::protocol::{HostEndpoint, PlacementClientPool, RemoteError};
+        use futures::stream::{self, StreamExt};
+        use libp2p::PeerId;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool: Arc<PlacementClientPool> = if let Some(ref p) = self.placement_pool {
+            Arc::clone(p)
+        } else if let Some(ref id) = self.identity {
+            Arc::new(PlacementClientPool::new(
+                Arc::clone(id),
+                self.network.clone(),
+                crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new()),
+            ))
+        } else {
+            debug!("Sentinel skipping risk-based audits: no identity bound");
+            return;
+        };
+
+        let committed_placements = match self.db.list_committed_placements_for_audit() {
+            Ok(rows) => rows,
+            Err(e) => {
+                debug!("Failed to list committed placements for audit: {}", e);
+                return;
+            }
+        };
+
+        if committed_placements.is_empty() {
+            return;
+        }
+
+        let mut placements_by_peer: HashMap<Vec<u8>, Vec<PlacementRecord>> = HashMap::new();
+        for row in committed_placements {
+            let Some(ref host) = row.host else {
+                continue;
+            };
+            if !self.peer_allowed_bytes(&host.device_peer_id) {
+                continue;
+            }
+            placements_by_peer
+                .entry(host.device_peer_id.clone())
+                .or_default()
+                .push(row);
+        }
+
+        let host_peers: Vec<Vec<u8>> = placements_by_peer.keys().cloned().collect();
+        if let Err(e) = self.db.ensure_peers_registered_for_audit(&host_peers, now) {
+            debug!("Failed to register placement host peers for audit: {}", e);
+        }
+
+        // Bound each cycle to MAX_AUDITS_PER_CYCLE so large peer tables rotate smoothly.
+        let due_peer_ids: Vec<Vec<u8>> =
+            match self.db.take_due_audit_peers(now, MAX_AUDITS_PER_CYCLE) {
+                Ok(p) => p,
+                Err(e) => {
+                    debug!("Failed to fetch due audit peers: {}", e);
+                    return;
+                }
+            };
+
+        let mut peers: Vec<(Vec<u8>, crate::metadata::PeerStats, Vec<PlacementRecord>)> =
+            Vec::new();
+        for peer_id in due_peer_ids {
+            let Some(stats) = self.db.get_peer(&peer_id).ok().flatten() else {
+                let _ = self.db.set_peer_next_audit_due(&peer_id, u64::MAX);
+                continue;
+            };
+            if !self.peer_allowed_bytes(&peer_id) {
+                continue;
+            }
+            let Some(peer_placements) = placements_by_peer.remove(&peer_id) else {
+                let _ = self.db.update_peer_audit_timestamp(&peer_id, now);
+                continue;
+            };
+            peers.push((peer_id, stats, peer_placements));
+        }
+
+        // Sort peers by risk level (Suspect first, then Intern, then Tenured).
+        peers.sort_by_key(|(_, stats, _)| match stats.risk_level() {
+            RiskLevel::Suspect => 0,
+            RiskLevel::Intern => 1,
+            RiskLevel::Tenured => 2,
+        });
+
+        let revocations = self.db.device_revocations().unwrap_or_default();
+        let audits_performed = Arc::new(AtomicUsize::new(0));
+        let full_fetches_this_cycle = Arc::new(AtomicUsize::new(0));
+        let bw_cfg = self.config.active().bandwidth;
+
+        struct PeerAuditOutcome {
+            touched_files: HashSet<uuid::Uuid>,
+            failed_stripes: HashSet<(uuid::Uuid, uuid::Uuid, u32)>,
+            failed_placements: HashSet<PlacementId>,
+            unreachable_placements: HashSet<PlacementId>,
+        }
+
+        let outcomes: Vec<PeerAuditOutcome> = stream::iter(peers)
+            .map(|(peer_id, stats, peer_placements)| {
+                let db = self.db.clone();
+                let pool = pool.clone();
+                let revocations = revocations.clone();
+                let bandwidth_manager = self.bandwidth_manager.clone();
+                let audits_performed = audits_performed.clone();
+                let full_fetches_this_cycle = full_fetches_this_cycle.clone();
+                let bw_cfg = bw_cfg.clone();
+
+                async move {
+                    let mut out = PeerAuditOutcome {
+                        touched_files: HashSet::new(),
+                        failed_stripes: HashSet::new(),
+                        failed_placements: HashSet::new(),
+                        unreachable_placements: HashSet::new(),
+                    };
+
+                    if !stats.should_audit(now) {
+                        let next = if stats.last_audit_timestamp == 0 {
+                            0
+                        } else {
+                            stats
+                                .last_audit_timestamp
+                                .saturating_add(stats.audit_interval_secs())
+                        };
+                        let _ = db.set_peer_next_audit_due(&peer_id, next);
+                        return out;
+                    }
+
+                    // Skip offline peers - offline != malicious proof failure.
+                    let ban_state = stats.ban_state(now);
+                    if matches!(
+                        ban_state,
+                        BanReason::OfflineFresh { .. } | BanReason::OfflineMature { .. }
+                    ) {
+                        debug!(
+                            "Skipping audit for offline peer {:?}",
+                            hex::encode(&peer_id)
+                        );
+                        let _ = db.update_peer_audit_timestamp(&peer_id, now);
+                        return out;
+                    }
+
+                    let intensity = stats.audit_intensity();
+                    let mut rng: rand::rngs::StdRng = rand::make_rng();
+
+                    // Reservoir-sample up to `intensity` placements owned on this peer.
+                    let mut sampled: Vec<PlacementRecord> =
+                        Vec::with_capacity(intensity.min(peer_placements.len()));
+                    for (idx, row) in peer_placements.into_iter().enumerate() {
+                        if sampled.len() < intensity {
+                            sampled.push(row);
+                        } else {
+                            let j = rng.random_range(0..=(idx as u64));
+                            if (j as usize) < intensity {
+                                sampled[j as usize] = row;
+                            }
+                        }
+                    }
+
+                    if sampled.is_empty() {
+                        let _ = db.update_peer_audit_timestamp(&peer_id, now);
+                        return out;
+                    }
+
+                    let risk = stats.risk_level();
+                    debug!(
+                        "Risk-based audit: peer {:?} risk={:?} checking {} placement(s)",
+                        hex::encode(&peer_id),
+                        risk,
+                        sampled.len()
+                    );
+
+                    let Ok(peer) = PeerId::from_bytes(&peer_id) else {
+                        debug!("Invalid PeerId bytes during audit (len={})", peer_id.len());
+                        let _ = db.update_peer_audit_timestamp(&peer_id, now);
+                        return out;
+                    };
+
+                    let mut merkle_pass: u64 = 0;
+                    let mut merkle_fail: u64 = 0;
+                    let mut full_fetch_pass: u64 = 0;
+                    let mut full_fetch_fail: u64 = 0;
+                    let mut unreachable: u64 = 0;
+                    let mut peer_full_fetches = 0usize;
+
+                    for placement in &sampled {
+                        let Some(ref host) = placement.host else {
+                            continue;
+                        };
+                        let Some(ref receipt) = placement.receipt else {
+                            continue;
+                        };
+
+                        let want_full_fetch =
+                            if peer_full_fetches >= MAX_FULL_FETCHES_PER_PEER_PER_CYCLE {
+                                false
+                            } else {
+                                let roll: f64 = rng.random();
+                                match risk {
+                                    RiskLevel::Suspect => true,
+                                    RiskLevel::Intern => roll < 0.20,
+                                    RiskLevel::Tenured => roll < 0.05,
+                                }
+                            };
+
+                        let verification_type = if want_full_fetch
+                            && full_fetches_this_cycle
+                                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                                    (c < MAX_FULL_FETCHES_PER_CYCLE).then_some(c + 1)
+                                })
+                                .is_ok()
+                        {
+                            AuditVerification::FullFetch
+                        } else {
+                            AuditVerification::MerkleOnly
+                        };
+
+                        if let Some(bw) = &bandwidth_manager
+                            && !bw.acquire_audit(64 * 1024, &bw_cfg, now).await
+                        {
+                            continue;
+                        }
+
+                        let endpoint = HostEndpoint {
+                            account: host.account_id,
+                            peer,
+                        };
+                        let host_revocations: Vec<_> = revocations
+                            .iter()
+                            .filter(|r| r.account_id == host.account_id)
+                            .cloned()
+                            .collect();
+
+                        if let Err(
+                            NetworkError::PeerUnreachable(_)
+                            | NetworkError::ResourceUnavailable
+                            | NetworkError::ChannelClosed,
+                        ) = pool.connect_hint(endpoint, &host.addresses).await
+                        {
+                            debug!(
+                                "Risk audit: peer {:?} unreachable on dial (no penalty)",
+                                hex::encode(&peer_id)
+                            );
+                            out.touched_files.insert(placement.file_id);
+                            out.unreachable_placements.insert(placement.id);
+                            unreachable += 1;
+                            continue;
+                        }
+
+                        let client = match pool.pinned(endpoint, host_revocations).await {
+                            Ok(c) => c,
+                            Err(
+                                NetworkError::PeerUnreachable(_)
+                                | NetworkError::ResourceUnavailable
+                                | NetworkError::ChannelClosed
+                                | NetworkError::PlacementRejected(
+                                    RemoteError::ResourceUnavailable | RemoteError::Internal,
+                                ),
+                            ) => {
+                                debug!(
+                                    "Risk audit: peer {:?} unreachable on session setup (no penalty)",
+                                    hex::encode(&peer_id)
+                                );
+                                out.touched_files.insert(placement.file_id);
+                                out.unreachable_placements.insert(placement.id);
+                                unreachable += 1;
+                                continue;
+                            }
+                            Err(e) => {
+                                debug!(
+                                    "Risk audit: pinned client failed for {:?}: {}",
+                                    hex::encode(&peer_id),
+                                    e
+                                );
+                                match verification_type {
+                                    AuditVerification::FullFetch => full_fetch_fail += 1,
+                                    AuditVerification::MerkleOnly => merkle_fail += 1,
+                                }
+                                out.touched_files.insert(placement.file_id);
+                                out.failed_placements.insert(placement.id);
+                                out.failed_stripes.insert((
+                                    placement.file_id,
+                                    placement.file_version_id,
+                                    placement.chunk_index as u32,
+                                ));
+                                audits_performed.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        };
+
+                        let rpc_result = match verification_type {
+                            AuditVerification::FullFetch => {
+                                peer_full_fetches += 1;
+                                client
+                                    .get_verified(receipt, placement.source_hash)
+                                    .await
+                                    .map(|_| ())
+                            }
+                            AuditVerification::MerkleOnly => client.audit(receipt).await,
+                        };
+
+                        out.touched_files.insert(placement.file_id);
+                        match rpc_result {
+                            Ok(()) => {
+                                let audited_bytes = match verification_type {
+                                    AuditVerification::FullFetch => {
+                                        full_fetch_pass += 1;
+                                        receipt.sealed_size
+                                    }
+                                    AuditVerification::MerkleOnly => {
+                                        merkle_pass += 1;
+                                        (crate::storage::audit::BLOCK_BYTES as u64)
+                                            .min(receipt.sealed_size)
+                                    }
+                                };
+                                db.record_bilateral_traffic(host.account_id, 128, audited_bytes);
+                                audits_performed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(ref err)
+                                if classify_audit_rpc_error(err) == AuditErrorClass::Unreachable =>
+                            {
+                                debug!(
+                                    "Risk audit: peer {:?} unreachable during RPC (no penalty)",
+                                    hex::encode(&peer_id)
+                                );
+                                out.unreachable_placements.insert(placement.id);
+                                unreachable += 1;
+                            }
+                            Err(ref err)
+                                if classify_audit_rpc_error(err) == AuditErrorClass::Evicted =>
+                            {
+                                info!(
+                                    placement = %placement.id,
+                                    peer = ?hex::encode(&peer_id),
+                                    "Risk audit: host returned RemoteError::Evicted; neutral score, queuing replacement repair"
+                                );
+                                out.failed_placements.insert(placement.id);
+                                out.failed_stripes.insert((
+                                    placement.file_id,
+                                    placement.file_version_id,
+                                    placement.chunk_index as u32,
+                                ));
+                                audits_performed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    placement = %placement.id,
+                                    peer = ?hex::encode(&peer_id),
+                                    error = %e,
+                                    "Risk audit FAILED: penalizing peer and queuing repair"
+                                );
+                                let peer_label = libp2p::PeerId::from_bytes(&peer_id)
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|_| format!("hex:{}", hex::encode(&peer_id)));
+                                metrics::record_incident(
+                                    metrics::IncidentKind::AuditFailed,
+                                    metrics::IncidentSeverity::Warning,
+                                    format!(
+                                        "Shard {} audit failed on stripe {}; queued repair",
+                                        placement.shard_index, placement.chunk_index
+                                    ),
+                                    Some(placement.file_id.to_string()),
+                                    Some(peer_label),
+                                );
+                                match verification_type {
+                                    AuditVerification::FullFetch => full_fetch_fail += 1,
+                                    AuditVerification::MerkleOnly => merkle_fail += 1,
+                                }
+                                out.failed_placements.insert(placement.id);
+                                out.failed_stripes.insert((
+                                    placement.file_id,
+                                    placement.file_version_id,
+                                    placement.chunk_index as u32,
+                                ));
+                                audits_performed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+
+                    let _ = db.record_outbound_audit_batch(
+                        &peer_id,
+                        merkle_pass,
+                        merkle_fail,
+                        full_fetch_pass,
+                        full_fetch_fail,
+                        unreachable,
+                        now,
+                    );
+
+                    out
+                }
+            })
+            .buffer_unordered(RISK_AUDIT_CONCURRENCY)
+            .collect()
+            .await;
+
+        let mut all_touched_files = HashSet::new();
+        let mut all_failed_stripes = HashSet::new();
+        let mut all_failed_placements = HashSet::new();
+        let mut all_unreachable_placements = HashSet::new();
+        for item in outcomes {
+            all_touched_files.extend(item.touched_files);
+            all_failed_stripes.extend(item.failed_stripes);
+            all_failed_placements.extend(item.failed_placements);
+            all_unreachable_placements.extend(item.unreachable_placements);
+        }
+
+        let policy = self.config.active().repair.policy;
+        for (file, version, stripe) in all_failed_stripes {
+            let key = RepairKey {
+                file,
+                version,
+                stripe,
+            };
+            if self.db.request_manual_repair(key, now, &policy).is_ok() {
+                metrics::inc_repair_queue_enqueued();
+            }
+        }
+
+        self.reconcile_verified_file_health(
+            now,
+            &all_touched_files,
+            &all_failed_placements,
+            &all_unreachable_placements,
+        );
+
+        let performed = audits_performed.load(Ordering::Relaxed);
+        if performed > 0 {
+            info!(
+                "Risk-based audits complete: {} placement checks executed",
+                performed
+            );
+        }
+    }
+
+    pub(crate) fn reconcile_verified_file_health(
+        &self,
+        now: u64,
+        touched_files: &HashSet<uuid::Uuid>,
+        failed_placements: &HashSet<crate::metadata::PlacementId>,
+        unreachable_placements: &HashSet<crate::metadata::PlacementId>,
+    ) {
+        reconcile_verified_file_health_with_db(
+            &self.db,
+            self.durability.as_deref(),
+            now,
+            touched_files,
+            failed_placements,
+            unreachable_placements,
+        );
+    }
+}
+
+pub(crate) fn reconcile_verified_file_health_with_db(
+    db: &MetadataDb,
+    durability: Option<&crate::controller::durability::DurabilityMonitor>,
+    now: u64,
+    touched_files: &HashSet<uuid::Uuid>,
+    failed_placements: &HashSet<crate::metadata::PlacementId>,
+    unreachable_placements: &HashSet<crate::metadata::PlacementId>,
+) {
+    use crate::metadata::{FileStorage, JournalState, PlacementState, independent_shard_hosts};
+
+    let mut candidate_phys_ids = touched_files.clone();
+    if let Ok(files) = db.list_files() {
+        for file in files {
+            let already_fresh = durability.is_some_and(|d| d.has_fresh_verified(&file.id));
+            if already_fresh {
+                continue;
+            }
+            match file.storage {
+                FileStorage::Direct => {
+                    candidate_phys_ids.insert(file.id);
+                }
+                FileStorage::Packed { pack_id, .. } => {
+                    candidate_phys_ids.insert(pack_id);
+                }
+                FileStorage::PackData => {}
+            }
+        }
+    }
+
+    for phys_id in &candidate_phys_ids {
+        let Ok(manifest) = db.get_file(phys_id) else {
+            continue;
+        };
+        let Ok(Some(backup)) = db.get_backup_intent(*phys_id) else {
+            continue;
+        };
+        let Ok(chunks) = manifest.profile.stripe_count(manifest.size) else {
+            continue;
+        };
+
+        let mut total_verified_shards = 0usize;
+        let mut minimum = crate::config::TOTAL_SHARDS;
+        let mut independent = crate::config::TOTAL_SHARDS;
+        let mut all_hosts_audited = true;
+        let mut any_failed = false;
+
+        for chunk in 0..chunks {
+            let Ok(rows) = db.placements_for_chunk(*phys_id, backup.file_version_id, chunk as u64)
+            else {
+                all_hosts_audited = false;
+                continue;
+            };
+            let mut graph = vec![Vec::new(); crate::config::TOTAL_SHARDS];
+            for (journal, row) in rows {
+                if journal.state != JournalState::Committed
+                    || row.state != PlacementState::Committed
+                {
+                    continue;
+                }
+                if failed_placements.contains(&row.id) {
+                    any_failed = true;
+                    continue;
+                }
+                if unreachable_placements.contains(&row.id) {
+                    // Probed during this cycle and confirmed unreachable: resolved as unhealthy
+                    // without falsely leaving `all_hosts_audited = false`.
+                    continue;
+                }
+                let Some(host) = row.host else {
+                    continue;
+                };
+                let peer_stats = db.get_peer(&host.device_peer_id).ok().flatten();
+                if peer_stats
+                    .as_ref()
+                    .is_some_and(|s| s.ban_state(now).is_banned())
+                {
+                    any_failed = true;
+                    continue;
+                }
+                let recently_audited = peer_stats.as_ref().is_some_and(|s| {
+                    s.last_successful_audit > 0
+                        && now.saturating_sub(s.last_successful_audit) <= HEALTH_CHECK_INTERVAL_SECS
+                });
+                if !recently_audited {
+                    all_hosts_audited = false;
+                    continue;
+                }
+                if let Some(slot) = graph.get_mut(row.shard_index as usize) {
+                    slot.push(host.account_id);
+                }
+            }
+            let key = crate::metadata::repair_policy::RepairKey {
+                file: *phys_id,
+                version: backup.file_version_id,
+                stripe: chunk,
+            };
+            let mut present = graph.iter().filter(|hosts| !hosts.is_empty()).count();
+            let mut chunk_independent = independent_shard_hosts(&graph);
+            if db.repair_job(key).ok().flatten().is_some() {
+                any_failed = true;
+                let max_degraded = db
+                    .repair_state(key)
+                    .ok()
+                    .flatten()
+                    .and_then(|state| state.evidence.map(|e| usize::from(e.count())))
+                    .filter(|&count| count < crate::config::TOTAL_SHARDS)
+                    .unwrap_or(crate::config::TOTAL_SHARDS.saturating_sub(1));
+                present = present.min(max_degraded);
+                chunk_independent = chunk_independent.min(max_degraded);
+            }
+            total_verified_shards += present;
+            minimum = minimum.min(present);
+            independent = independent.min(chunk_independent);
+        }
+
+        if all_hosts_audited || any_failed {
+            let min_shards = if chunks == 0 { 0 } else { minimum };
+            let min_hosts = if chunks == 0 { 0 } else { independent };
+            let status = if chunks == 0 || min_hosts == crate::config::TOTAL_SHARDS {
+                crate::metadata::HealthStatus::Healthy
+            } else if min_hosts >= crate::config::REPAIR_THRESHOLD {
+                crate::metadata::HealthStatus::AtRisk
+            } else {
+                crate::metadata::HealthStatus::Critical
+            };
+            let verified_health = crate::metadata::FileHealthCache {
+                chunks: chunks as usize,
+                total_shards: (chunks as usize) * crate::config::TOTAL_SHARDS,
+                healthy_shards: total_verified_shards,
+                min_chunk_shards: min_shards as u8,
+                status,
+                updated_at: now,
+                ..Default::default()
+            };
+
+            if manifest.storage == FileStorage::PackData {
+                if let Ok(Some(pack)) = db.get_pack(*phys_id) {
+                    for member_id in pack.live_members {
+                        let _ = db.put_file_health(&member_id, &verified_health);
+                        if let Some(durability) = durability
+                            && let Ok(member) = db.get_file(&member_id)
+                        {
+                            let member_facts =
+                                crate::controller::durability::DurabilityFacts::observed(
+                                    member.storage.source_size(member.size),
+                                    member.profile,
+                                    backup.policy,
+                                    total_verified_shards,
+                                    min_shards,
+                                    min_hosts,
+                                    now,
+                                );
+                            durability.record_verified(db, member_id, member_facts);
+                        }
+                    }
+                }
+            } else {
+                let _ = db.put_file_health(phys_id, &verified_health);
+                if let Some(durability) = durability {
+                    let facts = crate::controller::durability::DurabilityFacts::observed(
+                        manifest.storage.source_size(manifest.size),
+                        manifest.profile,
+                        backup.policy,
+                        total_verified_shards,
+                        min_shards,
+                        min_hosts,
+                        now,
+                    );
+                    durability.record_verified(db, *phys_id, facts);
+                }
+            }
+        }
+    }
+}
