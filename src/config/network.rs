@@ -243,9 +243,14 @@ impl NetworkConfig {
     }
 
     /// Effective bootstrap peer list: configured `bootnodes` when non-empty, or compiled-in
-    /// `DEFAULT_BOOTNODES` in `NetworkMode::Open` (always empty fallback in `FriendsOnly`).
+    /// `DEFAULT_BOOTNODES` in `NetworkMode::Open` (skipped in `FriendsOnly`, standalone
+    /// `NetworkProfile::Bootstrap` servers, or explicit `allow_local_peers = true` configs).
     pub fn effective_bootnodes(&self) -> Vec<String> {
-        if !self.bootnodes.is_empty() || self.mode == NetworkMode::FriendsOnly {
+        if !self.bootnodes.is_empty()
+            || self.mode == NetworkMode::FriendsOnly
+            || self.profile == NetworkProfile::Bootstrap
+            || self.allow_local_peers == Some(true)
+        {
             self.bootnodes.clone()
         } else {
             DEFAULT_BOOTNODES.iter().map(|s| (*s).to_string()).collect()

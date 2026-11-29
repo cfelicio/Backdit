@@ -71,6 +71,7 @@ impl Disk {
             }
         };
         config.network.pow_difficulty = 8;
+        config.network.allow_local_peers = Some(true);
         config.network.bootnodes.clear();
         config.storage.data_dir = temp.path().join("data");
         config.storage.chunks_dir = temp.path().join("chunks");
