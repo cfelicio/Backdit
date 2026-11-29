@@ -133,4 +133,23 @@ fn main() {
 
     println!("cargo:rustc-env=BACKDIT_PROVENANCE_HEX={}", json_hex);
     println!("cargo:rustc-env=BACKDIT_PROVENANCE_SHA256={}", json_sha);
+
+    #[cfg(windows)]
+    {
+        println!("cargo:rerun-if-changed=assets/backdit.ico");
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+            && Path::new("assets/backdit.ico").exists()
+        {
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon("assets/backdit.ico");
+            res.set("ProductName", "Backdit");
+            res.set(
+                "FileDescription",
+                "Backdit Encrypted P2P Offsite Backup Daemon",
+            );
+            if let Err(err) = res.compile() {
+                println!("cargo:warning=failed to embed Windows icon resource: {err}");
+            }
+        }
+    }
 }

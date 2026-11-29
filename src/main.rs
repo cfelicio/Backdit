@@ -31,11 +31,33 @@ Set BACKDIT_DATA_DIR to an absolute path to override."
         }
     };
 
-    // Create log directory if it doesn't exist
-    let _ = std::fs::create_dir_all(&log_dir);
+    // Create log directory if it doesn't exist, failing cleanly with an actionable message
+    // instead of panicking inside tracing-appender if permissions deny writes (e.g. Docker bind mount).
+    if let Err(e) = std::fs::create_dir_all(&log_dir) {
+        eprintln!(
+            "Fatal: failed to create Backdit log directory '{}': {e}.\n\
+Ensure the directory is writable by the current user (in Docker with a host bind mount, run: sudo chown -R 10001:10001 <host_dir>).",
+            log_dir.display()
+        );
+        return std::process::ExitCode::FAILURE;
+    }
 
-    // Create rolling file appender (daily rotation)
-    let file_appender = tracing_appender::rolling::daily(&log_dir, "backdit.log");
+    // Create rolling file appender (daily rotation) without panicking on I/O errors.
+    let file_appender = match tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("backdit.log")
+        .build(&log_dir)
+    {
+        Ok(appender) => appender,
+        Err(e) => {
+            eprintln!(
+                "Fatal: failed to initialize Backdit log file in '{}': {e}.\n\
+Ensure the directory is writable by the current user (in Docker with a host bind mount, run: sudo chown -R 10001:10001 <host_dir>).",
+                log_dir.display()
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
 
     // Set up subscriber that writes to both stdout and file.

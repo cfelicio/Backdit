@@ -29,3 +29,8 @@ export const summarizeIntegrityBanner: (input: IntegrityBannerInput) => Integrit
 export const countActivePeerAuditFailures: (
   problemPeers: ProblemPeerLike[] | null | undefined
 ) => number = integrityAlertsCjs.countActivePeerAuditFailures;
+
+export const isNewerVersion: (
+  candidate: string | null | undefined,
+  current: string | null | undefined
+) => boolean = integrityAlertsCjs.isNewerVersion;

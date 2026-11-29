@@ -59,6 +59,7 @@ fn test_status_response_serialization() {
         monthly_transfer_bytes: None,
         is_metered_mode: None,
         is_in_maintenance_window: None,
+        latest_bootnode_version: None,
         audit_challenges_passed: None,
         runtime_metrics: None,
         self_integrity_hash: None,

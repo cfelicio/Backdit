@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Backdit">
+  <defs>
+    <clipPath id="backdit-shield">
+      <path d="M32 4 L56 12 V30 C56 46 46 56 32 60 C18 56 8 46 8 30 V12 Z" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#backdit-shield)">
+    
+    <rect x="8" y="4" width="10.5" height="12.5" fill="#4F8FF7" />
+    <rect x="20.5" y="4" width="10.5" height="12.5" fill="#67A1F9" />
+    <rect x="33" y="4" width="10.5" height="12.5" fill="#4F8FF7" />
+    <rect x="45.5" y="4" width="10.5" height="12.5" fill="#3D75D6" />
+    
+    <rect x="8" y="18.5" width="10.5" height="12.5" fill="#67A1F9" />
+    <rect x="33" y="18.5" width="10.5" height="12.5" fill="#67A1F9" />
+    <rect x="45.5" y="18.5" width="10.5" height="12.5" fill="#4F8FF7" />
+    
+    <rect x="8" y="33" width="10.5" height="12.5" fill="#3D75D6" />
+    <rect x="20.5" y="33" width="10.5" height="12.5" fill="#4F8FF7" />
+    <rect x="45.5" y="33" width="10.5" height="12.5" fill="#67A1F9" />
+    
+    <rect x="8" y="47.5" width="10.5" height="12.5" fill="#4F8FF7" />
+    <rect x="20.5" y="47.5" width="10.5" height="12.5" fill="#3D75D6" />
+    <rect x="33" y="47.5" width="10.5" height="12.5" fill="#4F8FF7" />
+    <rect x="45.5" y="47.5" width="10.5" height="12.5" fill="#3D75D6" />
+  </g>
+</svg>

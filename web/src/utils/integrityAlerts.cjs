@@ -76,7 +76,33 @@ function countActivePeerAuditFailures(problemPeers) {
   }, 0);
 }
 
+function parseSemverTriplet(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^v/i, '');
+  const core = trimmed.split(/[-+]/)[0];
+  const parts = core.split('.');
+  if (parts.length !== 3) return null;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  return nums;
+}
+
+/**
+ * Returns true strictly when `candidate` is a valid SemVer triplet newer than `current`.
+ */
+function isNewerVersion(candidate, current) {
+  const c = parseSemverTriplet(candidate);
+  const cur = parseSemverTriplet(current);
+  if (!c || !cur) return false;
+  for (let i = 0; i < 3; i++) {
+    if (c[i] > cur[i]) return true;
+    if (c[i] < cur[i]) return false;
+  }
+  return false;
+}
+
 module.exports = {
   summarizeIntegrityBanner,
   countActivePeerAuditFailures,
+  isNewerVersion,
 };

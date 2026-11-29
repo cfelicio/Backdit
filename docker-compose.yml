@@ -1,19 +1,22 @@
 services:
   backdit:
-    build: .
-    # Or use the published container image instead of building locally:
-    # image: ghcr.io/cfelicio/backdit:latest
+    image: ghcr.io/cfelicio/backdit:latest
+    # To build from source instead of pulling the published image, comment out `image:` and uncomment:
+    # build: .
     container_name: backdit-node
     restart: unless-stopped
 
-    # Persistent state for metadata, account identity, and hosted shards
+    # Persistent state for metadata, account identity, and hosted shards.
+    # Backdit runs as non-root uid 10001:10001 for container isolation.
+    # Before starting with a host bind mount, create and chown the directory on the host:
+    #   sudo mkdir -p ./backdit-data && sudo chown -R 10001:10001 ./backdit-data
     volumes:
       - ./backdit-data:/data
       # Optional: mount backup sources read-only for zero-staging Direct Local-Path uploads
       # - /mnt/backups:/sources:ro
 
     # Required P2P ports + loopback Web UI / REST API:
-    # - 9010 TCP: libp2p Noise/Yamux
+    # - 9010 TCP: libp2p Noise/Yamux (forward TCP+UDP 9010 on your router/firewall for best P2P connectivity)
     # - 9010 UDP: libp2p Quinn QUIC v1
     # - 127.0.0.1:9011 TCP: Local REST API & Embedded Web UI (strictly bound to host loopback)
     ports:

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
   summarizeIntegrityBanner,
   countActivePeerAuditFailures,
+  isNewerVersion,
 } = require('../src/utils/integrityAlerts.cjs');
 
 test('summarizeIntegrityBanner stays hidden when system is healthy', () => {
@@ -66,4 +67,15 @@ test('countActivePeerAuditFailures ignores recovered peers with historical lifet
     { score: 4, ban_reason: 'Soft ban', merkle_audits_fail: 1, full_fetch_audits_fail: 0 },
   ]);
   assert.equal(count, 4);
+});
+
+test('isNewerVersion compares SemVer triplets strictly and ignores malformed inputs', () => {
+  assert.equal(isNewerVersion('0.1.2', '0.1.1'), true);
+  assert.equal(isNewerVersion('0.2.0', '0.1.9'), true);
+  assert.equal(isNewerVersion('1.0.0', '0.9.9'), true);
+  assert.equal(isNewerVersion('v0.1.2', '0.1.1'), true);
+  assert.equal(isNewerVersion('0.1.2', '0.1.2'), false);
+  assert.equal(isNewerVersion('0.1.1', '0.1.2'), false);
+  assert.equal(isNewerVersion('unknown', '0.1.1'), false);
+  assert.equal(isNewerVersion(null, '0.1.1'), false);
 });

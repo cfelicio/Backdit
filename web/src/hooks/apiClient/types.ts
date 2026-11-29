@@ -105,6 +105,8 @@ export interface StatusResponse {
     is_metered_mode?: boolean;
     /** Whether node is currently operating inside scheduled maintenance hours (UTC) */
     is_in_maintenance_window?: boolean;
+    /** Highest SemVer version advertised by connected configured bootnodes */
+    latest_bootnode_version?: string | null;
 
     /** Issue #4: In-memory runtime metrics snapshot (resets on restart) */
     runtime_metrics?: RuntimeMetricsResponse;

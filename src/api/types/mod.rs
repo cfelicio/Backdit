@@ -145,6 +145,9 @@ pub struct StatusResponse {
     /// Whether node is currently operating inside scheduled maintenance window (quiet hours).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_in_maintenance_window: Option<bool>,
+    /// Highest SemVer version observed on connected configured bootnodes (for update banner).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_bootnode_version: Option<String>,
 
     /// Issue #4: In-memory runtime metrics snapshot (resets on restart).
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -6,6 +6,7 @@ import { useTransfers } from '../context/TransferContext';
 import { useTheme } from '../context/ThemeContext';
 import { useAdvancedMode } from '../context/AdvancedModeContext';
 import { BrandMark } from './BrandMark';
+import { isNewerVersion } from '../utils/integrityAlerts';
 // @ts-ignore - package.json version import
 import { version as APP_VERSION } from '../../package.json';
 import { TransferProgress } from './TransferProgress';
@@ -26,6 +27,13 @@ export function Layout() {
   const { advancedMode, toggleAdvancedMode } = useAdvancedMode();
   const location = useLocation();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem('backdit_dismissed_update_version');
+    } catch {
+      return null;
+    }
+  });
   const mainRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
@@ -41,6 +49,22 @@ export function Layout() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [drawerOpen]);
+
+  const latestBootnodeVersion = status?.latest_bootnode_version ?? null;
+  const showUpdateBanner =
+    Boolean(latestBootnodeVersion) &&
+    isNewerVersion(latestBootnodeVersion, APP_VERSION) &&
+    dismissedUpdateVersion !== latestBootnodeVersion;
+
+  const dismissUpdateBanner = () => {
+    if (!latestBootnodeVersion) return;
+    setDismissedUpdateVersion(latestBootnodeVersion);
+    try {
+      window.localStorage.setItem('backdit_dismissed_update_version', latestBootnodeVersion);
+    } catch {
+      // Ignore storage failures in restricted browser contexts.
+    }
+  };
 
   const failedTransferCount = transfers.filter((t) => t.status === 'failed').length;
   const degradedFilesCount =
@@ -273,6 +297,38 @@ export function Layout() {
           id="main-content"
         >
           <div className="max-w-[1440px] mx-auto fade-in min-w-0">
+            {showUpdateBanner && latestBootnodeVersion && (
+              <div
+                role="status"
+                className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-primary)]/10 px-4 py-2.5 text-sm"
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="badge badge-info">Update Available</span>
+                  <span className="text-[var(--text-primary)]">
+                    Backdit <span className="mono font-medium">v{latestBootnodeVersion}</span> is
+                    available (you are running <span className="mono">v{APP_VERSION}</span>).
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <a
+                    href="https://github.com/cfelicio/Backdit/releases/latest"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-xs font-medium text-[var(--accent-primary)] hover:underline"
+                  >
+                    Download latest release →
+                  </a>
+                  <button
+                    type="button"
+                    onClick={dismissUpdateBanner}
+                    className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] px-1.5 py-0.5 rounded"
+                    aria-label={`Dismiss Backdit v${latestBootnodeVersion} update notice`}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
             <Outlet />
           </div>
         </main>

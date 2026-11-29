@@ -22,6 +22,7 @@ pub struct NetworkReachability {
     pub soft_watermark_in: usize,
     pub soft_watermark_out: usize,
     pub soft_watermark_total: usize,
+    pub latest_bootnode_version: Option<String>,
 }
 
 /// Commands that can be sent to the network task.

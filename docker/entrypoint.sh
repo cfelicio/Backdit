@@ -21,6 +21,16 @@ export BACKDIT_API_PORT
 export BACKDIT_P2P_PORT
 export BACKDIT_AUTO_INIT
 
+# Fail fast with an actionable hint if a host bind mount is not writable by uid 10001.
+for dir in "$BACKDIT_CONFIG_DIR" "$BACKDIT_DATA_DIR"; do
+  if [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
+    echo "Backdit: ERROR - '$dir' is not writable by uid $(id -u):$(id -g)." >&2
+    echo "If using a host bind mount (e.g. ./backdit-data:/data), run on the host first:" >&2
+    echo "  sudo mkdir -p /path/to/backdit-data && sudo chown -R 10001:10001 /path/to/backdit-data" >&2
+    exit 1
+  fi
+done
+
 CONFIG_PATH="$BACKDIT_CONFIG_DIR/config.toml"
 IDENTITY_PATH="$BACKDIT_CONFIG_DIR/identity.bundle"
 

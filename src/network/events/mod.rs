@@ -162,6 +162,20 @@ pub struct BuildHashState {
     reliable_peer_saved: HashMap<PeerId, (u64, Vec<Multiaddr>)>,
     zero_storage_peers: HashSet<PeerId>,
     pool_closed_peers: HashSet<PeerId>,
+    latest_bootnode_version: Option<(u64, u64, u64)>,
+}
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let core = clean.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
 }
 
 impl BuildHashState {
@@ -219,6 +233,26 @@ impl BuildHashState {
 
     pub fn pool_closed_peers(&self) -> HashSet<PeerId> {
         self.pool_closed_peers.clone()
+    }
+
+    /// Record a SemVer `crate_version` advertised by a configured bootnode.
+    /// Keeps the highest observed version so the UI can show a dismissible update banner
+    /// without phoning home to external APIs.
+    pub fn record_bootnode_version(&mut self, version: &str) {
+        let Some(parsed) = parse_semver_triplet(version) else {
+            return;
+        };
+        if self
+            .latest_bootnode_version
+            .is_none_or(|current| parsed > current)
+        {
+            self.latest_bootnode_version = Some(parsed);
+        }
+    }
+
+    pub fn latest_bootnode_version(&self) -> Option<String> {
+        self.latest_bootnode_version
+            .map(|(maj, min, pat)| format!("{maj}.{min}.{pat}"))
     }
 
     /// Returns `true` the first time a provenance digest is observed on this peer's

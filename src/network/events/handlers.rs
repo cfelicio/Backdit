@@ -232,6 +232,10 @@ pub(super) fn handle_identify_event(
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown");
 
+                        if ctx.bootnode_peers.contains(&peer_id) {
+                            ctx.build_hash_state.record_bootnode_version(crate_version);
+                        }
+
                         if log_info {
                             info!(
                                 peer_id = %peer_id,

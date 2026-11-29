@@ -4,6 +4,20 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-11-29
+
+### Added
+- **Default public DNS bootnodes (`DEFAULT_BOOTNODES`):** Compiled `boot1.backdit.org` and `boot2.backdit.org` (dual-stack TCP + QUIC v1) into `DEFAULT_BOOTNODES` so open-network nodes connect out of the box without manual bootnode configuration.
+- **Bootnode-driven Web UI update banner:** Displays a subtle, dismissible banner in the Web UI when a connected configured bootnode advertises a newer Backdit release version via Identify provenance (zero external phone-home requests), linking directly to the latest GitHub Releases page.
+- **Embedded Windows executable icon & metadata:** Embedded a multi-resolution Backdit icon (`assets/backdit.ico`) and Windows file metadata into `backdit.exe` via `build.rs` (`winresource`), and included `assets/backdit.svg` for Linux desktop packaging.
+
+### Changed
+- **Docker Compose defaults (`docker-compose.yml`):** Switched the default service configuration to `image: ghcr.io/cfelicio/backdit:latest`, added explicit `mkdir`/`chown 10001:10001` host bind-mount instructions, and noted `9010/tcp` + `9010/udp` port forwarding for best P2P connectivity.
+
+### Fixed
+- **Graceful log-directory error handling & Docker preflight (`src/main.rs`, `docker/entrypoint.sh`):** Replaced panicking `tracing_appender::rolling::daily` initialization with `Builder::build`, exiting cleanly with an actionable permission error (including the `chown -R 10001:10001` command for Docker bind mounts) instead of panicking.
+- **CI transport test hardening (`placement_routing_tests.rs`, `transport_sentinel_repair.rs`):** Eliminated two CI timing races in placement-routing and bitrot-audit tests.
+
 ## [0.1.1] - 2026-11-28
 
 ### Fixed

@@ -452,6 +452,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             soft_watermark_in: ht.soft_watermark_in,
                             soft_watermark_out: ht.soft_watermark_out,
                             soft_watermark_total: ht.soft_watermark_total,
+                            latest_bootnode_version: build_hash_state.latest_bootnode_version(),
                         });
                     }
 

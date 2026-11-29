@@ -514,6 +514,7 @@ pub async fn get_status(
         monthly_transfer_bytes,
         is_metered_mode,
         is_in_maintenance_window,
+        latest_bootnode_version: reachability.latest_bootnode_version,
         runtime_metrics,
         self_integrity_hash: self_integrity.hash,
         self_integrity_checked_at: self_integrity.checked_at,

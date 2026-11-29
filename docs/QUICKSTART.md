@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.1`)
+# Backdit Quickstart & Backup Workflows (`v0.1.2`)
 
 Backdit is a single self-contained binary (`backdit`) with an embedded Web UI (`http://127.0.0.1:9011`).
 
@@ -41,7 +41,10 @@ cargo build --release --locked
 
 ### Option C: Docker Compose (Recommended for NAS / Linux Servers)
 
+Backdit runs inside Docker as non-root **`uid 10001:gid 10001`** for defense-in-depth container isolation. Before starting with a host bind mount, create and `chown` the host directory:
+
 ```bash
+sudo mkdir -p ./backdit-data && sudo chown -R 10001:10001 ./backdit-data
 docker compose up -d
 # Retrieve the Web UI / API Bearer token:
 docker exec backdit-node cat /data/api_token
@@ -197,7 +200,7 @@ If your machine or drive fails completely, you can recover your backed-up files 
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.1"}
+  # {"profile":"desktop","status":"ok","version":"0.1.2"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash

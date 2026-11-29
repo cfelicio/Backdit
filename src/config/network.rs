@@ -79,11 +79,12 @@ pub const RELAY_MAX_CIRCUITS_PER_PEER: usize = 2;
 
 /// Compiled-in dual-stack DNS bootnodes used when `NetworkConfig::bootnodes` is empty in
 /// `NetworkMode::Open` (automatically skipped in `NetworkMode::FriendsOnly`).
-///
-/// Format once public bootnodes are provisioned:
-/// - `"/dns/boot1.<yourdomain>/tcp/9010/p2p/<PeerId>"`
-/// - `"/dns/boot1.<yourdomain>/udp/9010/quic-v1/p2p/<PeerId>"`
-pub const DEFAULT_BOOTNODES: &[&str] = &[];
+pub const DEFAULT_BOOTNODES: &[&str] = &[
+    "/dns/boot1.backdit.org/tcp/9010/p2p/12D3KooWBbeiX8C7E2wNUvdEWSHHYHCUqZaZ87iBCQBMJKziz45d",
+    "/dns/boot1.backdit.org/udp/9010/quic-v1/p2p/12D3KooWBbeiX8C7E2wNUvdEWSHHYHCUqZaZ87iBCQBMJKziz45d",
+    "/dns/boot2.backdit.org/tcp/9010/p2p/12D3KooWJvZsA7CR7DMZVH57os5PbLi1VRc4REpHBeHev4fc49Qm",
+    "/dns/boot2.backdit.org/udp/9010/quic-v1/p2p/12D3KooWJvZsA7CR7DMZVH57os5PbLi1VRc4REpHBeHev4fc49Qm",
+];
 
 /// Network-related configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
