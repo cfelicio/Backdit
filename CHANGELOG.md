@@ -4,6 +4,14 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-11-28
+
+### Fixed
+- **Dashboard peer-audit banner no longer sticks on recovered peers:** `Dashboard.tsx` now counts peer audit failures only for peers that are actively degraded (`score < 0`) or banned (`ban_reason` set), so historical lifetime audit failures on recovered peers no longer leave a permanent warning banner once all backups are healthy.
+
+### Documentation
+- **Post-wipe disaster recovery guidance (`docs/QUICKSTART.md`):** Documented clean-machine 24-word recovery and what happens to bilateral credit/hosted chunks after a full disk wipe (continuing with the existing account vs. starting a fresh account after verifying restored files).
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

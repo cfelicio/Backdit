@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { summarizeIntegrityBanner } = require('../src/utils/integrityAlerts.cjs');
+const {
+  summarizeIntegrityBanner,
+  countActivePeerAuditFailures,
+} = require('../src/utils/integrityAlerts.cjs');
 
 test('summarizeIntegrityBanner stays hidden when system is healthy', () => {
   const banner = summarizeIntegrityBanner({
@@ -50,4 +53,17 @@ test('summarizeIntegrityBanner escalates to danger for unavailable files or fail
   assert.equal(failedTransfer.show, true);
   assert.equal(failedTransfer.severity, 'danger');
   assert.match(failedTransfer.detail, /1 failed transfer/);
+});
+
+test('countActivePeerAuditFailures ignores recovered peers with historical lifetime failures', () => {
+  const count = countActivePeerAuditFailures([
+    // Recovered peers (score >= 0, unbanned): historical failures should not trigger Dashboard warning.
+    { score: 0, ban_reason: null, merkle_audits_fail: 2, full_fetch_audits_fail: 0 },
+    { score: 12, ban_reason: null, merkle_audits_fail: 3, full_fetch_audits_fail: 1 },
+    // Actively degraded peer (score < 0): counted.
+    { score: -5, ban_reason: null, merkle_audits_fail: 2, full_fetch_audits_fail: 1 },
+    // Actively banned peer: counted.
+    { score: 4, ban_reason: 'Soft ban', merkle_audits_fail: 1, full_fetch_audits_fail: 0 },
+  ]);
+  assert.equal(count, 4);
 });

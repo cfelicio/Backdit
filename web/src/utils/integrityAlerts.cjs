@@ -60,6 +60,23 @@ function summarizeIntegrityBanner(input) {
   };
 }
 
+/**
+ * Count audit failures only for peers that are currently degraded (`score < 0`)
+ * or actively banned (`ban_reason` set), so recovered peers with historical
+ * lifetime audit failures do not keep the Dashboard warning banner stuck on.
+ */
+function countActivePeerAuditFailures(problemPeers) {
+  if (!Array.isArray(problemPeers)) return 0;
+  return problemPeers.reduce((sum, peer) => {
+    const isActivelyUnhealthy = Boolean(peer?.ban_reason) || Number(peer?.score ?? 0) < 0;
+    if (!isActivelyUnhealthy) return sum;
+    const merkleFails = Math.max(0, Number(peer?.merkle_audits_fail || 0));
+    const fullFetchFails = Math.max(0, Number(peer?.full_fetch_audits_fail || 0));
+    return sum + merkleFails + fullFetchFails;
+  }, 0);
+}
+
 module.exports = {
   summarizeIntegrityBanner,
+  countActivePeerAuditFailures,
 };

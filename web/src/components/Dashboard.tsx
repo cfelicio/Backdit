@@ -16,7 +16,10 @@ import {
 } from './dashboard/DashboardWidgets';
 import { formatBytes } from '../utils/transferMath';
 import { formatTransferRate } from '../utils/transferSpeed';
-import { summarizeIntegrityBanner } from '../utils/integrityAlerts';
+import {
+  countActivePeerAuditFailures,
+  summarizeIntegrityBanner,
+} from '../utils/integrityAlerts';
 
 export function Dashboard() {
   const { status, loading, error, refetch } = useStatus(5000);
@@ -99,10 +102,7 @@ export function Dashboard() {
 
   const recentFiles = files.slice(0, 5);
   const failedTransferCount = transfers.filter((t) => t.status === 'failed').length;
-  const auditFailureCount = (integrity?.problem_peers ?? []).reduce(
-    (sum, peer) => sum + peer.merkle_audits_fail + peer.full_fetch_audits_fail,
-    0
-  );
+  const auditFailureCount = countActivePeerAuditFailures(integrity?.problem_peers);
   const integrityBanner = summarizeIntegrityBanner({
     unavailableFiles: protection?.unavailable_files ?? 0,
     degradedFiles: Math.max(protection?.degraded_files ?? 0, integrity?.degraded_files.length ?? 0),

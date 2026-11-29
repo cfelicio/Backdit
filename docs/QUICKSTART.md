@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.0`)
+# Backdit Quickstart & Backup Workflows (`v0.1.1`)
 
 Backdit is a single self-contained binary (`backdit`) with an embedded Web UI (`http://127.0.0.1:9011`).
 
@@ -177,12 +177,27 @@ Since `DEFAULT_BOOTNODES` is empty in `v0.1.0` while public bootnodes are coming
 
 ---
 
-## 5. Health Checks & Monitoring
+## 5. Disaster Recovery & After a Full Disk Wipe
+
+If your machine or drive fails completely, you can recover your backed-up files on a clean machine using only your **24-word BIP-39 recovery phrase**:
+
+1. Launch Backdit on the replacement machine (`backdit daemon --open` or `backdit init`), choose **Recover Existing Account**, and enter your 24-word phrase (plus your bootnodes if not using defaults).
+2. Backdit queries the DHT for your signed `RecoveryRootCapsule`, verifies its Ed25519 signature across confirming hosts, and atomically hydrates your file catalog and placement metadata (`metadata.redb`).
+3. Restore your files via the Web UI (**Files -> Restore**) or CLI (`backdit get <file_id> <output>`).
+
+**What happens to your account after losing all hosted peer chunks?**
+- Your replacement machine generates a **new device `PeerId`** under the same `AccountId`. Peers whose shards were lost on your old drive will detect the missing shards on audit, repair them onto other hosts, and reduce your `AccountId`'s bilateral `GiB-hour` balance accordingly.
+- **Option 1 (Keep your existing account):** You do **not** have to create a new account. Leave your recovered node online with your offered storage quota and peers will store new shards on your replacement drive, gradually rebuilding your reciprocal `GiB-hour` balance.
+- **Option 2 (Start a fresh account after restoring):** If you lost a large host drive and your old `AccountId` now sits in a deep bilateral deficit with its old cohort, you can verify all restored files locally, optionally delete the old backups from the network (`backdit file delete <file_id>`) to free peer space, and then initialize a fresh 24-word account. Never discard your old 24-word recovery phrase until every restored file is verified.
+
+---
+
+## 6. Health Checks & Monitoring
 
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.0"}
+  # {"profile":"desktop","status":"ok","version":"0.1.1"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash
