@@ -724,20 +724,8 @@ async fn sentinel_detects_on_disk_bitrot_no_flicker_hedged_download_and_heals() 
         .with_durability_monitor(controller.durability_monitor());
 
         let before_failed = crate::metrics::snapshot().outbound_audits_failed_total;
-        let mut audit_now = crate::common::time::unix_timestamp().unwrap();
-        // Under heavy multi-node CI CPU load, an in-process audit RPC can occasionally hit a
-        // transient Unreachable timeout (classified neutral). Retry up to 3 audit cycles so the
-        // corrupted .hosted file is deterministically reached and classified as InvalidObject.
-        for attempt in 0..3u64 {
-            sentinel.run_risk_based_audits(audit_now).await;
-            if crate::metrics::snapshot().outbound_audits_failed_total > before_failed {
-                break;
-            }
-            if attempt < 2 {
-                audit_now = audit_now.saturating_add(5 * 3600);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
+        let now = crate::common::time::unix_timestamp().unwrap();
+        sentinel.run_risk_based_audits(now).await;
 
         // 1. Audit classified InvalidObject as Failed: outbound_audits_failed++, -10 penalty, Suspect, repair queued.
         assert!(

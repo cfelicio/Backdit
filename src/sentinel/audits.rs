@@ -309,7 +309,10 @@ impl Sentinel {
                                     e
                                 );
                                 match verification_type {
-                                    AuditVerification::FullFetch => full_fetch_fail += 1,
+                                    AuditVerification::FullFetch => {
+                                        metrics::inc_outbound_audit_failed();
+                                        full_fetch_fail += 1;
+                                    }
                                     AuditVerification::MerkleOnly => merkle_fail += 1,
                                 }
                                 out.touched_files.insert(placement.file_id);
@@ -340,6 +343,7 @@ impl Sentinel {
                             Ok(()) => {
                                 let audited_bytes = match verification_type {
                                     AuditVerification::FullFetch => {
+                                        metrics::inc_outbound_audit_passed();
                                         full_fetch_pass += 1;
                                         receipt.sealed_size
                                     }
@@ -359,6 +363,9 @@ impl Sentinel {
                                     "Risk audit: peer {:?} unreachable during RPC (no penalty)",
                                     hex::encode(&peer_id)
                                 );
+                                if verification_type == AuditVerification::FullFetch {
+                                    metrics::inc_outbound_audit_unreachable();
+                                }
                                 out.unreachable_placements.insert(placement.id);
                                 unreachable += 1;
                             }
@@ -399,7 +406,10 @@ impl Sentinel {
                                     Some(peer_label),
                                 );
                                 match verification_type {
-                                    AuditVerification::FullFetch => full_fetch_fail += 1,
+                                    AuditVerification::FullFetch => {
+                                        metrics::inc_outbound_audit_failed();
+                                        full_fetch_fail += 1;
+                                    }
                                     AuditVerification::MerkleOnly => merkle_fail += 1,
                                 }
                                 out.failed_placements.insert(placement.id);
