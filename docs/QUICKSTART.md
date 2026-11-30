@@ -1,6 +1,6 @@
 # Backdit Quickstart & Backup Workflows (`v0.1.2`)
 
-Backdit is a single self-contained binary (`backdit`) with an embedded Web UI (`http://127.0.0.1:9011`).
+Backdit is a single self-contained binary with an embedded Web UI.
 
 ---
 
@@ -137,16 +137,15 @@ Compress-Archive -Path "C:\ImportantDocs\*" -DestinationPath $archive -Force
 ### Workflow 2: Web UI Direct Local-Path Upload & Restore (Best for Desktop/NAS Multi-GB/TB)
 In the Web UI (`http://127.0.0.1:9011`):
 - **Backup:** Use **Direct Local-Path Backup** (`POST /api/v1/files/upload-local`) to pick a file or directory on the host running `backdit`.
-  - **0 B staging disk:** Streams directly from source disk into `64 MiB` stripes (or `64 MiB` packs for directory small files).
   - **Background execution:** Safe to close the browser tab once queued; monitor progress on the Transfers/Dashboard view.
   - **Enables zero-WAN repair:** Records the local path in local-only `TABLE_LOCAL_SOURCES` so future stripe repairs re-encode from disk if the file is untouched.
 - **Restore:** Choose **Restore** in the Files view (`POST /api/v1/files/{id}/download-local`) to stream decrypted bytes straight to a chosen local directory without buffering through your browser. Backdit blocks restoring into its own `data_dir`, `chunks_dir`, or config directory (`403 Forbidden`). From **Details**, you can also use **Browser Download** (`GET /api/v1/files/{id}/download` with HTTP `Accept-Ranges: bytes` / `206 Partial Content` support).
 
 ---
 
-## 4. Setting Up a `Friends-Only` Private NAS Circle
+## 4. Setting Up a `Friends-Only` Mesh
 
-Since `DEFAULT_BOOTNODES` is empty in `v0.1.0` while public bootnodes are coming online, and public `open` mode requires `14` independent host accounts, a `friends_only` circle is the fastest way to run reliable backups among machines you and your friends control. You can supply bootnode multiaddresses at any time via `--bootnodes`, `BACKDIT_BOOTNODES`, `config.toml` (`[network].bootnodes`), or the Web UI Setup Wizard.
+Since public `open` mode requires `14` independent host accounts, a `friends_only` circle is the fastest way to run reliable backups among machines you and your friends control.
 
 1. On each node, run `backdit status` (or check the Web UI Dashboard) to get its `Peer ID` (`12D3KooW...`) and listening multiaddr (`/ip4/<IP>/tcp/9010/p2p/<PeerId>` or `/dns/<host>/udp/9010/quic-v1/p2p/<PeerId>`).
 2. Edit `config.toml` on every node in the circle (or configure in **Settings -> Network**):
@@ -167,7 +166,7 @@ Since `DEFAULT_BOOTNODES` is empty in `v0.1.0` while public bootnodes are coming
    ```
 3. Restart `backdit daemon` so all nodes pick up the updated `friends_only` allowlist.
    - If you have `14+` distinct machines/accounts, keep `allow_degraded_backups = false` for full independent-host `8+6` durability.
-   - With fewer than `14` machines, `allow_degraded_backups = true` permits repeated hosts within the private circle and reports the resulting lower fault tolerance honestly in the UI.
+   - With fewer than `14` machines, `allow_degraded_backups = true` permits repeated hosts within the mesh and reports the resulting lower fault tolerance in the UI as Degraded.
 4. *(Optional)* Grant asymmetric hosting quotas to explicitly trusted family or backup accounts with `[[economy.trusted_accounts]]` (kept strictly separate from `[network].friends` peering allowlists):
    ```toml
    [[economy.trusted_accounts]]
@@ -182,7 +181,7 @@ Since `DEFAULT_BOOTNODES` is empty in `v0.1.0` while public bootnodes are coming
 
 ## 5. Disaster Recovery & After a Full Disk Wipe
 
-If your machine or drive fails completely, you can recover your backed-up files on a clean machine using only your **24-word BIP-39 recovery phrase**:
+If your machine or drive fails completely, you can recover your backed-up files on a clean machine using your **24-word BIP-39 recovery phrase**:
 
 1. Launch Backdit on the replacement machine (`backdit daemon --open` or `backdit init`), choose **Recover Existing Account**, and enter your 24-word phrase (plus your bootnodes if not using defaults).
 2. Backdit queries the DHT for your signed `RecoveryRootCapsule`, verifies its Ed25519 signature across confirming hosts, and atomically hydrates your file catalog and placement metadata (`metadata.redb`).
