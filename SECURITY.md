@@ -2,15 +2,15 @@
 
 ## Alpha & Unaudited Software Notice
 
-Backdit `v0.1.0` is **early alpha software** and has **not** undergone an independent third-party security or cryptographic audit.
+Backdit `v0.1.2` is **early alpha software** and has **not** undergone an independent third-party security or cryptographic audit. Use at your own risk.
 
-- Do not rely on Backdit as your sole backup for irreplaceable or sensitive data.
-- For high-sensitivity payloads, encrypt archives externally (for example with Restic, Borg, or Kopia) before uploading them to Backdit.
+- Do not rely on Backdit as your sole backup for irreplaceable or sensitive data. Use it for test data.
+- Encrypt archives externally (for example with Restic, Borg, or Kopia) before uploading them to Backdit.
 - Keep the local HTTP API and embedded Web UI bound to `127.0.0.1:9011` (the default) and never expose port `9011` directly to the public internet.
 
 ## Supported Scope
 
-Security fixes target the current `v0.1.0` codebase on `main`, including:
+Security fixes target the current `v0.1.2` codebase on `main`, including:
 - Cryptographic key derivation, AEAD framing, RFC 9180 HPKE sealing, and BIP-39 recovery capsules (`src/account.rs`, `src/vault/`, `src/storage/sealing.rs`, `src/recovery/`).
 - P2P wire codecs, `PlacementStreams` admission, PoW/Sybil guards, and address hygiene (`src/network/`).
 - Local HTTP API authentication, CORS/CSP headers, path-traversal checks, and `download-local` protected-root guards (`src/api/`).
