@@ -1,4 +1,4 @@
-# Backdit Testing & Verification (`v0.1.0`)
+# Backdit Testing & Verification (`v0.1.2`)
 
 This document inventories the automated test coverage currently verified in this repository and clearly separates local/simulated coverage from real-world WAN milestones that remain unproven.
 
