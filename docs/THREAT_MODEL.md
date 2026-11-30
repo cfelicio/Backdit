@@ -1,7 +1,7 @@
-# Backdit Threat Model (`v0.1.0`)
+# Backdit Threat Model (`v0.1.2`)
 
 > [!WARNING]
-> Backdit `v0.1.0` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
+> Backdit `v0.1.2` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
 
 ---
 
@@ -33,7 +33,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 - Client-side `XChaCha20-Poly1305` protects confidentiality against curious or malicious hosts.
 - Host-side **RFC 9180 HPKE** (`HostSealer`) enforces that a host never writes unsealed data from an untrusted or modified uploader onto its disk:
   1. The uploader must prove possession of `storage_recipient_secret` via an interactive HPKE `ProofChallenge` bound to `(AccountId, PeerId, session)`.
-  2. Incoming bytes land inside best-effort page-locked RAM (`UnsealedPayload` / `LockedBuffer`) and are immediately sealed to the owner's `storage_recipient_public` in RAM before hitting disk (`BKDTHOST` / `BKDTSEAL`).
+  2. Incoming bytes land inside fail-closed page-locked RAM (`UnsealedPayload` / `LockedBuffer`) and are immediately sealed to the owner's `storage_recipient_public` in RAM before hitting disk (`BKDTHOST` / `BKDTSEAL`).
   3. Optional `host_store_encryption = true` wraps the already HPKE-sealed object with a host-local disk key (`host_store_key_path`).
 
 ### 2.3 Local-Path Privacy & Protected-Directory Guards (`src/api/file_handlers/local_io.rs`)
@@ -61,7 +61,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ---
 
-## 4. Known Limits & Residual Risks (`v0.1.0`)
+## 4. Known Limits & Residual Risks (`v0.1.2`)
 
 1. **Unaudited Cryptography & Codebase:** No external security audit has been performed yet.
 2. **Cold-Recovery Rollback & Eclipse Limits:**
@@ -72,7 +72,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
    - Bilateral `GiB-hour` ledgers (`balance_byte_seconds`) are computed locally from `StorageReceipt` timestamps and system wall-clock time (`unix_timestamp()`). There is no global consensus or multi-party clock oracle.
    - Significant system clock skew or local DB loss resets/skews a node's bilateral ledger view (though `RecoveryCapsule` preserves ledger state across clean-machine restores).
 4. **No Native Account-Level Sybil Proof Beyond PoW & Subnet Diversity:**
-   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.0` and are deferred to `v0.2.0`.
+   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.2` and are deferred to `v0.2.0`.
    - Use `friends_only` mode for high-trust private backup circles.
 5. **External Network Exposure:**
    - If you change `BACKDIT_API_BIND` to `0.0.0.0` (e.g. inside Docker), publish port `9011` strictly to `127.0.0.1:9011` or put it behind an authenticated TLS reverse proxy. Never expose raw port `9011` to the internet.
@@ -81,7 +81,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ## 5. Threat vs. Protection Summary
 
-| Threat | Protection in `v0.1.0` | Residual Limit |
+| Threat | Protection in `v0.1.2` | Residual Limit |
 | --- | --- | --- |
 | **Curious or malicious storage host reading user files** | Client-side `Zstd` + `XChaCha20-Poly1305` (`file_root`) with unique per-stripe nonces; encrypted `PackIndex`. | Host still sees approximate shard byte size and timing; use Restic/Borg/Kopia for uniform/extra wrapping. |
 | **Malicious uploader pushing unencrypted/abusive bytes to host disk** | Host-side Proof-of-Possession + RFC 9180 HPKE sealing in `LockedBuffer` RAM before disk write (`BKDTSEAL`); per-subnet `512 MiB` starter cap, `4`-account / `1%` (`32-512 MiB`) unbacked capsule cap, `256`-object / `64 KiB` dust cap, and `PeerRpcRateLimiter`. | Multi-subnet rented botnets and ASN diversity remain open for `v0.2.0`; use `friends_only` to restrict uploaders completely. |
