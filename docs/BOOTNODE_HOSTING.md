@@ -1,4 +1,4 @@
-# Bootnode Hosting Guide (`v0.1.0`)
+# Bootnode Hosting Guide (`v0.1.2`)
 
 A Backdit **Bootstrap node** (`BACKDIT_NODE_PROFILE=bootstrap`, `BACKDIT_OFFERED_STORAGE_GB=0`) provides Kademlia DHT routing, `Identify`, `AutoNAT` reachability probing, and signaling-only `libp2p` Circuit Relay v2 (`256 KiB` / `120s` per circuit) while **refusing all incoming shard and capsule placements**. Zero user backup data ever touches a pure bootstrap node's disk, and the embedded Web UI is disabled automatically.
 
@@ -140,22 +140,5 @@ Clients pin bootnodes by `<PeerId>` (for example `/dns/boot1.example.com/tcp/901
 
 ## 3. Monitoring
 
-- **Health probe:** `GET http://127.0.0.1:9011/healthz` -> `{"profile":"bootstrap","status":"ok","version":"0.1.0"}`
+- **Health probe:** `GET http://127.0.0.1:9011/healthz` -> `{"profile":"bootstrap","status":"ok","version":"0.1.2"}`
 - **Prometheus:** Scrape `http://127.0.0.1:9011/metrics/prometheus` using the Bearer token in `<config_dir>/api_token` (or opt in to `BACKDIT_PUBLIC_PROMETHEUS=true` on trusted loopback/private networks). Key bootnode metrics include `backdit_up`, `backdit_connected_peers`, `backdit_connections_in`, `backdit_connections_out`, `backdit_peer_upload_bytes_total`, and `backdit_peer_download_bytes_total`.
-
----
-
-## 4. Provider Notes & Cost Caveats
-
-- **Prepaid dual-stack budget VPS hosts (recommended for simplicity):** Low-cost European/North American VPS providers with native IPv4 + `/64` IPv6 and unmetered or predictable hard-capped bandwidth avoid cloud billing surprises.
-- **Oracle Cloud Always Free (`VM.Standard.A1.Flex`):**
-  - Up to `4` ARM64 OCPUs, `24 GB` RAM, `200 GB` disk, and `10 TB/mo` free egress with native `/56` IPv6.
-  - **Idle reclamation tip:** Oracle reclaims low-CPU Standard Always Free instances. Upgrading your tenancy to **Pay-As-You-Go (PAYG)** while staying strictly inside the Always Free limits (`<= 4` OCPUs / `24 GB` RAM / `200 GB` disk / `10 TB` egress) eliminates idle reclamation at `$0/mo`; set a `$1` OCI billing budget alert.
-  - Default Oracle Ubuntu images carry restrictive `iptables` rules; inspect `INPUT --line-numbers` and open `9010` TCP/UDP in both VCN Security Lists and host `iptables`/`ip6tables`.
-- **Google Cloud (`e2-micro` Always Free):**
-  - Eligible in `us-west1`, `us-central1`, and `us-east1` (`Ubuntu 24.04 LTS x86_64`).
-  - **Disk:** Must use `30 GB pd-standard` (Standard Persistent Disk); SSD/Balanced PD incurs charges.
-  - **Network Tier & IPv4:** Select **`Standard` Network Tier** (`200 GiB/mo` free egress; `Premium` bills from byte `0`). Reserving a static external IPv4 costs roughly `$3.65/mo`; ephemeral IPv4 + Dynamic DNS (`A`) plus dual-stack IPv6 (`AAAA` in a Custom Mode VPC) is `$0`.
-  - **No hard cutoff:** GCP does **not** auto-shutoff at `200 GiB` egress. Set both GCP Billing Budget Alerts (`$1`, `$5`, `$10`) and `BACKDIT_MONTHLY_TRANSFER_CAP_GIB=180` on the bootnode.
-- **Bunny.net Magic Containers (lightweight tertiary IPv4 Anycast fallback):**
-  - Deploy **1 region, 1 replica** with a persistent volume attached to `/data` (to keep `identity.bundle` / `<PeerId>` stable), `BACKDIT_NODE_PROFILE=bootstrap`, `BACKDIT_OFFERED_STORAGE_GB=0`, Anycast IPv4 enabled, and a prepaid credit cap + `BACKDIT_MONTHLY_TRANSFER_CAP_GIB` so egress cannot exceed budget.
