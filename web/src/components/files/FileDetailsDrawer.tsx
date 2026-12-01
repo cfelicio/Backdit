@@ -158,11 +158,17 @@ export function FileDetailsDrawer({
 
                         {/* Actions */}
                         {(() => {
+                            const intentionalSmallSwarm =
+                                inspectedFile.durability?.state === 'degraded' &&
+                                (inspectedFile.durability?.min_reachable_shards ?? 0) >= 14 &&
+                                (inspectedFile.durability?.policy === 'degraded_private' ||
+                                    inspectedFile.durability?.policy === 'degraded_alpha');
                             const needsRepair =
-                                inspectedFile.durability?.state === 'degraded' ||
-                                inspectedFile.durability?.state === 'unavailable' ||
-                                inspectedFile.health_status === 'at_risk' ||
-                                inspectedFile.health_status === 'critical';
+                                !intentionalSmallSwarm &&
+                                (inspectedFile.durability?.state === 'degraded' ||
+                                    inspectedFile.durability?.state === 'unavailable' ||
+                                    inspectedFile.health_status === 'at_risk' ||
+                                    inspectedFile.health_status === 'critical');
                             return (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-3 border-t border-[var(--border-subtle)]">
                                     <button

@@ -13,6 +13,21 @@ async fn production_large_stripes_restore_across_restart_and_reject_profile_chan
         };
         let host = Disk::new(132).launch(true).await;
         let owner = private_owner_disk(133, &host).launch(true).await;
+        // Allow large unbacked 2-stripe (~112 MiB) upload to this single test host via trusted quota.
+        host.disk
+            .config
+            .update(|cfg| {
+                cfg.economy
+                    .trusted_accounts
+                    .push(crate::config::TrustedAccountQuota {
+                        account_id: owner.endpoint().account.to_string(),
+                        label: "large-stripe-test".to_string(),
+                        max_hosted_gb: 2,
+                        gc_exempt: true,
+                    });
+                Ok(())
+            })
+            .unwrap();
         owner_pool(&owner, &host)
             .await
             .discover(host.peer())
@@ -138,6 +153,15 @@ async fn production_file_same_account_devices_cannot_satisfy_public_host_diversi
                 })
                 .is_err()
         );
+        // Disable alpha degraded open-mesh mode to verify strict 14-host fault isolation.
+        owner
+            .disk
+            .config
+            .update(|config| {
+                config.network.allow_degraded_open_mesh = false;
+                Ok(())
+            })
+            .unwrap();
         let controller = file_controller(&owner).await;
         let input = owner.disk.temp.path().join("insufficient.bin");
         tokio::fs::write(

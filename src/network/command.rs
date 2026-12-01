@@ -140,4 +140,8 @@ pub enum NetworkCommand {
         peers: HashSet<PeerId>,
         response: oneshot::Sender<()>,
     },
+    /// Query peers' advertised coarse capacity tiers (`S`/`M`/`L`/`XL`).
+    GetPeerCapacityTiers {
+        response: oneshot::Sender<HashMap<PeerId, crate::network::pow::CapacityTier>>,
+    },
 }

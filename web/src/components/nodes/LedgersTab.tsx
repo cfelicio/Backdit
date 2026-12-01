@@ -106,7 +106,13 @@ export function LedgersTab({
                                 <th className="min-w-[108px]">
                                     <span className="inline-flex items-center gap-1">
                                         Bootstrap Debt
-                                        <InfoTooltip label="Bootstrap Debt" text="Unbacked shard space currently used from your 5% starter pool (capped at 512 MiB per peer)." />
+                                        <InfoTooltip label="Bootstrap Debt" text="Unbacked shard space currently used from your 5% starter pool (capped at 64 MiB per peer and /24 subnet)." />
+                                    </span>
+                                </th>
+                                <th className="min-w-[120px]">
+                                    <span className="inline-flex items-center gap-1">
+                                        Uptime / Elastic
+                                        <InfoTooltip label="Uptime & Elastic Multiplier" text="Rolling 30-audit availability and active uptime-gated elastic surplus multiplier (1.0x–3.5x, tapering from 40% to 75% host disk)." />
                                     </span>
                                 </th>
                                 <th className="min-w-[130px]">
@@ -119,10 +125,26 @@ export function LedgersTab({
                             </tr>
                         </thead>
                         <tbody>
-                            {filtered.map(({ ledger, hex, gibHours }) => (
+                            {filtered.map(({ ledger, hex, gibHours }) => {
+                                const availPct = Math.round((ledger.availability ?? 1) * 100);
+                                const mult = ledger.elastic_multiplier ?? 1;
+                                const draining = ledger.draining_shards ?? 0;
+                                return (
                                 <tr key={hex}>
                                     <td>
                                         <CopyableId value={hex} head={10} tail={8} />
+                                        <div className="flex flex-wrap gap-1 mt-1">
+                                            {draining > 0 && (
+                                                <span className="badge badge-warning text-[10px]">
+                                                    Draining ({draining})
+                                                </span>
+                                            )}
+                                            {ledger.evicted_for_non_recip && (
+                                                <span className="badge badge-danger text-[10px]">
+                                                    Evicted Cooldown
+                                                </span>
+                                            )}
+                                        </div>
                                     </td>
                                     <td className="mono text-xs whitespace-nowrap">
                                         {formatBytes(ledger.bytes_hosted_for_peer)}
@@ -148,6 +170,14 @@ export function LedgersTab({
                                         )}
                                     </td>
                                     <td className="mono text-xs whitespace-nowrap">
+                                        <div className={availPct < 70 ? 'text-[var(--accent-danger)] font-semibold' : availPct < 80 ? 'text-[var(--accent-warning)]' : 'text-[var(--accent-primary)]'}>
+                                            {availPct}%{ledger.availability_samples ? ` (${ledger.availability_samples}/30)` : ''}
+                                        </div>
+                                        <div className="text-muted text-[10px]">
+                                            {mult.toFixed(2)}x elastic
+                                        </div>
+                                    </td>
+                                    <td className="mono text-xs whitespace-nowrap">
                                         <div>↑ {formatBytes(ledger.total_bytes_served)} served</div>
                                         <div className="text-muted">↓ {formatBytes(ledger.total_bytes_received)} recv</div>
                                     </td>
@@ -155,7 +185,8 @@ export function LedgersTab({
                                         {formatAgeSeconds(nowSeconds, ledger.last_accrual_timestamp)}
                                     </td>
                                 </tr>
-                            ))}
+                                );
+                            })}
                         </tbody>
                     </table>
                 </div>

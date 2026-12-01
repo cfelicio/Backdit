@@ -101,14 +101,21 @@ fn apply_outbound_audit_to_stats(
     }
 
     if total_fail > 0 {
+        // Intern (< 20 successful audits) cryptographic failure applies -25 (immediate SoftBan).
+        // Tenured (20+ successful audits) keeps -10 per failure.
+        let per_fail_penalty: i32 = if stats.successful_audits < MATURITY_BASELINE as u32 {
+            -25
+        } else {
+            -10
+        };
         let penalty = i32::try_from(total_fail)
             .unwrap_or(i32::MAX)
-            .saturating_mul(-10);
+            .saturating_mul(per_fail_penalty);
         stats.score = stats
             .score
             .saturating_add(penalty)
             .clamp(HARD_BAN_THRESHOLD, MAX_SCORE);
-        if stats.score < HARD_BAN_THRESHOLD {
+        if stats.score <= HARD_BAN_THRESHOLD {
             stats.apply_hard_ban(now);
         }
         stats.merkle_audits_fail = stats.merkle_audits_fail.saturating_add(merkle_fail);
@@ -116,13 +123,19 @@ fn apply_outbound_audit_to_stats(
         stats.record_audit_failure(now);
     }
 
-    if unreachable > 0 && total_pass == 0 && total_fail == 0 {
+    // Update rolling 30-attempt audit availability window.
+    // Any cryptographic pass/fail means the host was reachable; unreachable timeouts lower
+    // rolling availability and flag `is_currently_unreachable` without applying -10/-25 score penalties.
+    if total_pass > 0 || total_fail > 0 {
+        stats.record_availability_sample(true);
+    } else if unreachable > 0 {
         // Transient PeerUnreachable timeout: advance audit schedule timestamp without
-        // applying cryptographic proof penalties (-10) or updating last_successful_audit.
+        // applying cryptographic proof penalties (-10/-25) or updating last_successful_audit.
         stats.last_audit_timestamp = stats.last_audit_timestamp.max(now);
         stats.consecutive_timeouts = stats
             .consecutive_timeouts
             .saturating_add(u8::try_from(unreachable).unwrap_or(u8::MAX));
+        stats.record_availability_sample(false);
     }
 }
 

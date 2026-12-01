@@ -375,6 +375,7 @@ impl OwnerTransfers {
             .as_ref()
             .ok_or_else(|| invalid("Stored receipt is missing"))?;
         self.verify_binding(&placement, receipt)?;
+        let audited_bytes = (crate::storage::audit::BLOCK_BYTES as u64).min(receipt.sealed_size);
         if let Some(bw) = &self.bandwidth {
             let now = crate::common::time::unix_timestamp().unwrap_or(0);
             let bw_cfg = self
@@ -383,14 +384,14 @@ impl OwnerTransfers {
                 .map(|c| c.active().bandwidth)
                 .unwrap_or_default();
             let _ = bw
-                .acquire_download(receipt.sealed_size as usize, &bw_cfg, now)
+                .acquire_download(audited_bytes as usize, &bw_cfg, now)
                 .await;
         }
-        let verified = client.get_verified(receipt, placement.source_hash).await?;
-        crate::metrics::add_owner_download_bytes(receipt.sealed_size);
+        // Verify upload via signed StorageReceipt binding + a single random 64 KiB Merkle block
+        // audit challenge instead of reading back 100% of every uploaded shard.
+        client.audit(receipt).await?;
         self.db
-            .record_bilateral_traffic(client.endpoint().account, 0, receipt.sealed_size);
-        drop(verified);
+            .record_bilateral_traffic(client.endpoint().account, 128, audited_bytes);
         placement.state = PlacementState::Committed;
         placement.updated_at = crate::common::time::unix_timestamp()?.max(placement.updated_at);
         Ok((journal, placement))

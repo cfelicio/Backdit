@@ -179,6 +179,15 @@ impl Controller {
             && config.network.allow_degraded_backups
         {
             BackupPolicy::DegradedPrivate
+        } else if config.network.mode == NetworkMode::Open
+            && config.network.allow_degraded_open_mesh
+        {
+            let connected = self.network.get_connected_peers().await.unwrap_or_default();
+            if connected.len() < crate::config::TOTAL_SHARDS {
+                BackupPolicy::DegradedAlpha
+            } else {
+                BackupPolicy::IndependentHosts
+            }
         } else {
             BackupPolicy::IndependentHosts
         };

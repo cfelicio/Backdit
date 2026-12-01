@@ -14,6 +14,7 @@ pub const MAX_JOURNAL_PLACEMENTS: usize = 4096;
 pub enum BackupPolicy {
     IndependentHosts,
     DegradedPrivate,
+    DegradedAlpha,
 }
 
 /// Immutable owner intent, written with transfer progress before any Store.

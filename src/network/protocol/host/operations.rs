@@ -144,11 +144,16 @@ impl HostService {
                     Vec::new()
                 };
                 let db = self.metadata.clone();
-                let (total_debt, ledger, committed_objects, subnet_committed_debts) = self
-                    .db(move || {
+                let peer_bytes = peer.to_bytes();
+                let (total_debt, ledger, committed_objects, subnet_committed_debts, peer_stats) =
+                    self.db(move || {
                         let total_debt = db.total_bootstrap_debt()?;
                         let ledger = db.get_or_create_bilateral_ledger(owner, now)?;
                         let committed_objects = db.hosted_object_count_for_owner(owner)?;
+                        let peer_stats = match db.get_peer(&peer_bytes)? {
+                            Some(stats) => Some(stats),
+                            None => db.get_peer_stats_for_account(owner)?,
+                        };
                         let mut subnet_debts = Vec::with_capacity(subnet_accounts.len());
                         for acct in subnet_accounts {
                             let debt = if acct == owner {
@@ -157,7 +162,9 @@ impl HostService {
                                 db.get_bilateral_ledger(acct)?
                                     .map(|mut l| {
                                         l.accrue(now);
-                                        if l.balance_byte_seconds >= 0 {
+                                        if l.bytes_stored_by_peer == 0
+                                            && l.balance_byte_seconds >= 0
+                                        {
                                             l.bootstrap_debt_bytes
                                         } else {
                                             0
@@ -167,9 +174,44 @@ impl HostService {
                             };
                             subnet_debts.push((acct, debt));
                         }
-                        Ok((total_debt, ledger, committed_objects, subnet_debts))
+                        Ok((
+                            total_debt,
+                            ledger,
+                            committed_objects,
+                            subnet_debts,
+                            peer_stats,
+                        ))
                     })
                     .await?;
+                let peer_zero_storage = if let Some(net) = self.network.read().await.clone() {
+                    net.zero_storage_peers().await.contains(&peer)
+                } else {
+                    false
+                };
+                let relayed_only =
+                    !allow_local && matches!(observed_subnet, Some(SubnetPrefix::Relayed));
+                let cryptographically_banned = peer_stats
+                    .as_ref()
+                    .is_some_and(|s| s.is_cryptographically_banned(now));
+                let peer_unreachable = peer_stats
+                    .as_ref()
+                    .is_some_and(|s| s.is_currently_unreachable);
+                let starter_loan_eligible =
+                    !peer_zero_storage && !relayed_only && !peer_unreachable;
+                let usable_bytes = storage_cfg.usable_capacity_bytes_for(full_cfg.network.profile);
+                let host_disk_utilization = if usable_bytes == 0 {
+                    1.0
+                } else {
+                    (usage.committed_bytes as f64) / (usable_bytes as f64)
+                };
+                let elastic_multiplier = peer_stats.as_ref().map_or(1.0, |s| {
+                    s.elastic_multiplier(ledger.bytes_stored_by_peer, host_disk_utilization)
+                });
+                let admission_ctx = crate::storage::PartnerAdmissionContext {
+                    elastic_multiplier,
+                    starter_loan_eligible,
+                    cryptographically_banned,
+                };
                 let _reservation = match super::InFlightBootstrapReservations::try_reserve(
                     &self.bootstrap_reservations,
                     &self.subnet_guard,
@@ -186,11 +228,29 @@ impl HostService {
                         ledger: &ledger,
                         subnet_committed_debts: &subnet_committed_debts,
                         incoming_bytes: length,
+                        admission_ctx,
                     },
                 ) {
                     Ok(guard) => guard,
                     Err(err) => {
                         let code = match &err {
+                            crate::storage::HeadroomError::PeerCryptographicallyBanned => {
+                                tracing::warn!(
+                                    peer_id = %peer,
+                                    owner = %owner,
+                                    "Rejected inbound Store from cryptographically banned peer"
+                                );
+                                RemoteError::Unauthorized
+                            }
+                            crate::storage::HeadroomError::StarterLoanIneligible { reason } => {
+                                tracing::debug!(
+                                    peer_id = %peer,
+                                    owner = %owner,
+                                    reason,
+                                    "Rejected unbacked starter Store"
+                                );
+                                RemoteError::InsufficientCredit
+                            }
                             crate::storage::HeadroomError::PhysicalCapacityExceeded { .. }
                             | crate::storage::HeadroomError::TrustedQuotaExceeded { .. }
                             | crate::storage::HeadroomError::UnbackedCapsuleBudgetExceeded {
@@ -442,6 +502,7 @@ impl HostService {
                             sealed_audit_root,
                             sealed_size,
                             proof,
+                            draining_deadline: record.draining_deadline,
                         },
                         block,
                     ))

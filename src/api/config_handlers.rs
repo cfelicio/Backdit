@@ -90,6 +90,7 @@ fn response(config: &BackditConfig) -> FullConfigResponse {
         network: NetworkConfigResponse {
             mode: config.network.mode,
             allow_degraded_backups: config.network.allow_degraded_backups,
+            allow_degraded_open_mesh: config.network.allow_degraded_open_mesh,
             port: config.network.port,
             api_port: config.network.api_port,
             enable_ipv6: config.network.enable_ipv6,
@@ -163,6 +164,10 @@ pub async fn update_config(
         (
             payload.allow_degraded_backups.is_some(),
             "allow_degraded_backups",
+        ),
+        (
+            payload.allow_degraded_open_mesh.is_some(),
+            "allow_degraded_open_mesh",
         ),
         (
             payload.bootstrap_pool_basis_points.is_some(),
@@ -245,6 +250,11 @@ pub async fn update_config(
                 payload.allow_degraded_backups,
                 config.network.allow_degraded_backups,
                 "allow_degraded_backups"
+            );
+            set!(
+                payload.allow_degraded_open_mesh,
+                config.network.allow_degraded_open_mesh,
+                "allow_degraded_open_mesh"
             );
             set!(
                 payload.bootstrap_pool_basis_points,

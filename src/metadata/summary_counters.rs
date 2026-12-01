@@ -48,11 +48,12 @@ impl LedgerCounterValues {
         let base_byte_seconds = ledger
             .balance_byte_seconds
             .saturating_sub(net_rate_bytes.saturating_mul(ledger.last_accrual_timestamp as i128));
-        let bootstrap_debt_bytes = if ledger.balance_byte_seconds >= 0 {
-            ledger.bootstrap_debt_bytes.min(MAX_BOOTSTRAP_DEBT_BYTES)
-        } else {
-            0
-        };
+        let bootstrap_debt_bytes =
+            if ledger.bytes_stored_by_peer == 0 && ledger.balance_byte_seconds >= 0 {
+                ledger.bootstrap_debt_bytes.min(MAX_BOOTSTRAP_DEBT_BYTES)
+            } else {
+                0
+            };
         Self {
             bootstrap_debt_bytes,
             bytes_stored_by_peer: ledger.bytes_stored_by_peer,

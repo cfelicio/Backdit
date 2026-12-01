@@ -6,6 +6,13 @@ services:
     container_name: backdit-node
     restart: unless-stopped
 
+    # Fail-closed LockedBuffer requires >= 128 MiB memlock (256 MiB gives comfortable headroom).
+    # Rootless Docker or unprivileged LXC users may also need to raise their host's memlock limit.
+    ulimits:
+      memlock:
+        soft: 268435456
+        hard: 268435456
+
     # Persistent state for metadata, account identity, and hosted shards.
     # Backdit runs as non-root uid 10001:10001 for container isolation.
     # Before starting with a host bind mount, create and chown the directory on the host:

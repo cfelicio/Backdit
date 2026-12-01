@@ -199,6 +199,9 @@ pub fn handle_command(
             let _ = response.send(());
         }
         NetworkCommand::RecordPeerPoolStatus { .. } => {}
+        NetworkCommand::GetPeerCapacityTiers { response } => {
+            let _ = response.send(std::collections::HashMap::new());
+        }
     }
 }
 
@@ -239,8 +242,11 @@ pub fn handle_swarm_event(
                 return;
             }
 
-            // Friends-only mode: immediately drop connections from non-friends.
-            if ctx.network_mode == NetworkMode::FriendsOnly && !ctx.trusted_peers.contains(&peer_id)
+            // Friends-only mode: immediately drop connections from non-friends, except explicitly
+            // configured bootnodes (used strictly for Circuit Relay v2 signaling and hole punching).
+            if ctx.network_mode == NetworkMode::FriendsOnly
+                && !ctx.trusted_peers.contains(&peer_id)
+                && !ctx.bootnode_peers.contains(&peer_id)
             {
                 debug!(
                     peer_id = %peer_id,
@@ -321,10 +327,10 @@ pub fn handle_swarm_event(
             handle_identify_event(swarm, event, ctx);
         }
         SwarmEvent::Behaviour(BackditBehaviourEvent::Autonat(event)) => {
-            handle_autonat_event(swarm, event);
+            handle_autonat_event(swarm, event, ctx);
         }
         SwarmEvent::Behaviour(BackditBehaviourEvent::Upnp(event)) => {
-            handle_upnp_event(swarm, event, ctx.upnp_unavailable_logged);
+            handle_upnp_event(swarm, event, ctx);
         }
         SwarmEvent::Behaviour(BackditBehaviourEvent::Dcutr(event)) => match event.result {
             Ok(conn_id) => {

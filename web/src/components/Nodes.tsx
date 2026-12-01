@@ -329,7 +329,7 @@ export function Nodes() {
                                         Connection Headroom
                                         <InfoTooltip
                                             label="Connection Headroom"
-                                            text="Live P2P sockets compared against the 75% soft limit (72 in / 72 out / 144 total on desktop). Above 75%, Backdit closes idle stranger connections while keeping your Sticky storage partners, Friends, and bootnodes connected."
+                                            text="Live P2P sockets compared against the 75% soft limit (72 in / 72 out / 144 total on desktop). Above 75%, Backdit closes idle non-partner connections while keeping your Sticky storage partners, Friends, and bootnodes connected."
                                         />
                                     </div>
                                     <div className="mono font-medium mt-0.5">

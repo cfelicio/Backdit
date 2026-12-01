@@ -18,7 +18,7 @@ use std::{io, sync::Arc};
 
 /// Length-delimited exchanges on a reusable stream.
 pub const STREAM_PROTOCOL: libp2p::StreamProtocol =
-    libp2p::StreamProtocol::new("/backdit/placement-stream/1.0.0");
+    libp2p::StreamProtocol::new("/backdit/placement-stream/1.1.0");
 pub const WIRE_VERSION: u16 = 1;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024;
 const MAX_SEALED_BYTES: usize = 64 * 1024 * 1024;
@@ -358,6 +358,8 @@ pub enum ResponseOperation {
         sealed_audit_root: [u8; 32],
         sealed_size: u64,
         proof: Vec<[u8; 32]>,
+        /// Optional Unix timestamp deadline if the host marked this surplus shard `Draining`.
+        draining_deadline: Option<u64>,
     },
     Deleted {
         placement: PlacementId,

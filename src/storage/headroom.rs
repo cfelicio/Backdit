@@ -55,6 +55,31 @@ pub enum HeadroomError {
     },
     #[error("Per-account object count quota exceeded: {objects} > {cap}")]
     DustObjectQuotaExceeded { objects: u64, cap: u64 },
+    #[error("Peer is cryptographically banned and cannot store shards")]
+    PeerCryptographicallyBanned,
+    #[error("Unbacked starter loan denied: {reason}")]
+    StarterLoanIneligible { reason: &'static str },
+}
+
+/// Per-partner admission context computed from local `PeerStats` and reachability state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartnerAdmissionContext {
+    /// Uptime- and disk-tapered elastic surplus multiplier (`>= 1.0`).
+    pub elastic_multiplier: f64,
+    /// True when the peer has verified inbound reachability (`9010`) and offers non-zero storage.
+    pub starter_loan_eligible: bool,
+    /// True when the peer is under a local cryptographic `SoftBan` or `HardBan`.
+    pub cryptographically_banned: bool,
+}
+
+impl Default for PartnerAdmissionContext {
+    fn default() -> Self {
+        Self {
+            elastic_multiplier: 1.0,
+            starter_loan_eligible: true,
+            cryptographically_banned: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +165,33 @@ impl StorageHeadroomSnapshot {
         ledger: &BilateralAccountLedger,
         incoming_bytes: u64,
     ) -> Result<(), HeadroomError> {
+        self.admit_shard_store_with_context(
+            config,
+            economy,
+            ledger,
+            incoming_bytes,
+            PartnerAdmissionContext::default(),
+        )
+    }
+
+    /// Evaluates admission for an incoming shard upload with full v0.1.3 bilateral context:
+    /// - Rejects cryptographically banned peers (`SoftBan` / `HardBan`)
+    /// - Applies uptime- and disk-tapered `elastic_multiplier` on `bytes_stored_by_peer`
+    /// - Strictly isolates the 5% starter pool to `bytes_stored_by_peer == 0` accounts
+    /// - Gates starter loans on reachability, non-zero offered storage, and `!evicted_for_non_recip`
+    pub fn admit_shard_store_with_context(
+        &self,
+        config: &StorageConfig,
+        economy: Option<&EconomyConfig>,
+        ledger: &BilateralAccountLedger,
+        incoming_bytes: u64,
+        ctx: PartnerAdmissionContext,
+    ) -> Result<(), HeadroomError> {
+        // 0. Cryptographic ban rejection (never triggered solely by transient offline status)
+        if ctx.cryptographically_banned {
+            return Err(HeadroomError::PeerCryptographicallyBanned);
+        }
+
         // 1. Physical usable capacity check (always enforced, even for trusted accounts)
         if self.committed_hosted_bytes.saturating_add(incoming_bytes) > self.usable_capacity_bytes {
             return Err(HeadroomError::PhysicalCapacityExceeded {
@@ -161,7 +213,7 @@ impl StorageHeadroomSnapshot {
             return Ok(());
         }
 
-        // 3. Economic prepaid credit and reciprocal backing calculation
+        // 3. Economic prepaid credit and elastic reciprocal backing calculation
         // Converts prepaid byte-seconds into credit-backed bytes over a 30-day spend horizon.
         let credit_backed_bytes: u64 = if ledger.balance_byte_seconds < 0 {
             (ledger.balance_byte_seconds.unsigned_abs()
@@ -170,20 +222,47 @@ impl StorageHeadroomSnapshot {
         } else {
             0
         };
-        let total_backed_bytes = ledger
-            .bytes_stored_by_peer
-            .saturating_add(credit_backed_bytes);
+        let mult = if ctx.elastic_multiplier.is_finite() {
+            ctx.elastic_multiplier.max(1.0)
+        } else {
+            1.0
+        };
+        let elastic_stored_bytes = ((ledger.bytes_stored_by_peer as f64) * mult)
+            .floor()
+            .min(u64::MAX as f64) as u64;
+        let total_backed_bytes = elastic_stored_bytes.saturating_add(credit_backed_bytes);
         let new_unbacked_bytes = ledger
             .bytes_hosted_for_peer
             .saturating_add(incoming_bytes)
             .saturating_sub(total_backed_bytes);
 
-        // Completely backed by reciprocity or prepaid credit
+        // Completely backed by reciprocity (with elastic multiplier) or prepaid credit
         if new_unbacked_bytes == 0 {
             return Ok(());
         }
 
-        // 4. Bootstrap debt checks
+        // 4. Starter-pool isolation: reciprocating partners (`bytes_stored_by_peer > 0`) NEVER
+        // draw from the 5% starter pool. Their excess is capped strictly by elastic + prepaid backing.
+        if ledger.bytes_stored_by_peer > 0 {
+            return Err(HeadroomError::AccountDebtCapExceeded {
+                unbacked: new_unbacked_bytes,
+                cap: 0,
+            });
+        }
+
+        // 5. Reachability, non-zero storage, and post-eviction cooldown gate on unbacked starter loans
+        if ledger.evicted_for_non_recip {
+            return Err(HeadroomError::StarterLoanIneligible {
+                reason: "account previously evicted for non-reciprocity or cryptographic ban",
+            });
+        }
+        if !ctx.starter_loan_eligible {
+            return Err(HeadroomError::StarterLoanIneligible {
+                reason: "peer lacks verified inbound reachability or non-zero offered storage",
+            });
+        }
+
+        // 6. Bootstrap debt checks (64 MiB default cap per account & 5% aggregate starter pool)
         if new_unbacked_bytes > config.max_bootstrap_debt_bytes {
             return Err(HeadroomError::AccountDebtCapExceeded {
                 unbacked: new_unbacked_bytes,
@@ -191,8 +270,6 @@ impl StorageHeadroomSnapshot {
             });
         }
 
-        // Clamp each account's contribution to the aggregate bootstrap pool so established
-        // partners falling into deficit never jam the 5% pool for newcomers.
         let new_pool_contribution = new_unbacked_bytes.min(config.max_bootstrap_debt_bytes);
         let prev_pool_contribution = ledger
             .bootstrap_debt_bytes
@@ -461,12 +538,12 @@ mod tests {
             Err(HeadroomError::PhysicalCapacityExceeded { .. })
         ));
 
-        // Established partner holding 10 GiB with clamped bootstrap_debt_bytes = 512 MiB does NOT
+        // Account holding 10 GiB with clamped bootstrap_debt_bytes = 64 MiB does NOT
         // multiply-jam the pool when a newcomer stores a 64 MiB trial shard on an otherwise empty pool.
         let mut partner_ledger = BilateralAccountLedger::new(partner_acct, 1000);
         partner_ledger.bytes_hosted_for_peer = 10 * 1024 * 1024 * 1024;
         partner_ledger.recompute_bootstrap_debt();
-        assert_eq!(partner_ledger.bootstrap_debt_bytes, 512 * 1024 * 1024);
+        assert_eq!(partner_ledger.bootstrap_debt_bytes, 64 * 1024 * 1024);
 
         let newcomer_ledger = BilateralAccountLedger::new(newcomer_acct, 1000);
         let high_pool_config = test_config(100); // 5% pool = 4 GiB
@@ -514,26 +591,20 @@ mod tests {
         let snapshot = StorageHeadroomSnapshot::compute(&config, 0, existing_debt);
 
         let account = test_account(7);
-        let mut ledger = BilateralAccountLedger::new(account, 1000);
-        // Peer is already hosting 300 MiB for our host!
-        ledger.bytes_stored_by_peer = 300 * 1024 * 1024;
+        let ledger = BilateralAccountLedger::new(account, 1000);
 
-        // Peer requests to upload 305 MiB:
-        // new_unbacked_bytes = (0 + 305 MiB) - 300 MiB = 5 MiB
-        // unbacked_delta = 5 MiB
-        // total_debt + unbacked_delta = 400 MiB + 5 MiB = 424_673_280 <= 429_496_729 -> Admitted!
-        let incoming_admitted = 305 * 1024 * 1024;
+        // Newcomer (bytes_stored_by_peer == 0) requests 5 MiB unbacked:
+        // total_debt + 5 MiB = 405 MiB (424_673_280) <= 429_496_729 -> Admitted!
+        let incoming_admitted = 5 * 1024 * 1024;
         assert!(
             snapshot
                 .admit_shard_store(&config, &ledger, incoming_admitted)
                 .is_ok()
         );
 
-        // Peer requests to upload 320 MiB:
-        // new_unbacked_bytes = (0 + 320 MiB) - 300 MiB = 20 MiB
-        // unbacked_delta = 20 MiB
-        // total_debt + unbacked_delta = 400 MiB + 20 MiB = 440_401_920 > 429_496_729 -> Rejected!
-        let incoming_rejected = 320 * 1024 * 1024;
+        // Newcomer requests 20 MiB unbacked:
+        // total_debt + 20 MiB = 420 MiB (440_401_920) > 429_496_729 -> Rejected!
+        let incoming_rejected = 20 * 1024 * 1024;
         let err = snapshot
             .admit_shard_store(&config, &ledger, incoming_rejected)
             .unwrap_err();

@@ -47,6 +47,7 @@ RUN apt-get update \
     && chown -R backdit:backdit /data
 
 COPY --from=rust-builder /build/target/release/backdit /usr/local/bin/backdit
+COPY THIRD_PARTY_NOTICES.txt /usr/share/doc/backdit/THIRD_PARTY_NOTICES.txt
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 

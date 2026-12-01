@@ -86,17 +86,18 @@ fn test_bootstrap_debt_recomputation() {
     let account = test_account(5);
     let mut ledger = BilateralAccountLedger::new(account, 1000);
 
-    // Brand new peer: we host 100 MiB for them, balance = 0
+    // Brand new peer: we host 100 MiB for them, balance = 0 -> clamped at 64 MiB MAX_BOOTSTRAP_DEBT_BYTES
     ledger.bytes_hosted_for_peer = 100 * 1024 * 1024;
     ledger.recompute_bootstrap_debt();
-    assert_eq!(ledger.bootstrap_debt_bytes, 100 * 1024 * 1024);
+    assert_eq!(ledger.bootstrap_debt_bytes, MAX_BOOTSTRAP_DEBT_BYTES);
 
-    // If they also host 40 MiB for us, unbacked debt is 60 MiB
+    // Once they reciprocate (bytes_stored_by_peer > 0), starter-pool isolation drops bootstrap debt to 0
     ledger.bytes_stored_by_peer = 40 * 1024 * 1024;
     ledger.recompute_bootstrap_debt();
-    assert_eq!(ledger.bootstrap_debt_bytes, 60 * 1024 * 1024);
+    assert_eq!(ledger.bootstrap_debt_bytes, 0);
 
-    // If our host owes them (balance < 0), bootstrap debt is 0 (backed by prepaid credit)
+    // If our host owes them (balance < 0), bootstrap debt is also 0 (backed by prepaid credit)
+    ledger.bytes_stored_by_peer = 0;
     ledger.balance_byte_seconds = -1000;
     ledger.recompute_bootstrap_debt();
     assert_eq!(ledger.bootstrap_debt_bytes, 0);

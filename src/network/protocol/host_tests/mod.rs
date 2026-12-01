@@ -535,23 +535,30 @@ async fn concurrent_store_admissions_do_not_overshoot_5_percent_bootstrap_pool()
     let owner_a = f.owner.clone();
     let owner_b = identity(89, now);
 
-    // Pre-fill bootstrap debt on a third peer just shy of the 5% pool limit so only
-    // a single 256-byte unbacked Store can fit without exceeding the pool.
+    // Pre-fill bootstrap debt across dummy accounts (each <= 64 MiB cap) just shy of the 5% pool
+    // limit so only a single 256-byte unbacked Store can fit without exceeding the pool.
     let active_cfg = f.config.active();
     let pool_limit = active_cfg
         .storage
         .bootstrap_pool_limit_bytes_for(active_cfg.network.profile);
-    let dummy_acct = identity(90, now).account().account_id();
     let payload_len = 256usize;
     let sealed_len = payload_len as u64 + 72;
-    let prefill = pool_limit.saturating_sub(sealed_len + 10);
-    f.service
-        .metadata
-        .update_bilateral_ledger(dummy_acct, now, |l| {
-            l.bootstrap_debt_bytes = prefill;
-            l.bytes_hosted_for_peer = prefill;
-        })
-        .unwrap();
+    let mut remaining_prefill = pool_limit.saturating_sub(sealed_len + 10);
+    let mut dummy_seed = 90u8;
+    while remaining_prefill > 0 {
+        let chunk_debt =
+            remaining_prefill.min(crate::metadata::bilateral::MAX_BOOTSTRAP_DEBT_BYTES);
+        let dummy_acct = identity(dummy_seed, now).account().account_id();
+        dummy_seed = dummy_seed.wrapping_add(1);
+        f.service
+            .metadata
+            .update_bilateral_ledger(dummy_acct, now, |l| {
+                l.bootstrap_debt_bytes = chunk_debt;
+                l.bytes_hosted_for_peer = chunk_debt;
+            })
+            .unwrap();
+        remaining_prefill -= chunk_debt;
+    }
 
     let token_a = session(&f.service, &owner_a).await;
     let token_b = session(&f.service, &owner_b).await;

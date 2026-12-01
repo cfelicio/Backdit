@@ -402,8 +402,26 @@ impl Sentinel {
 
             files_checked += 1;
 
-            // Queue repair if not fully healthy
+            // Queue repair if not fully healthy (skipping intentional small-swarm policies when
+            // all 14/14 shards are intact; Open-mode alpha diversity rebalance handles spreading).
             if health.status != HealthStatus::Healthy {
+                let intentional_small_swarm = usize::from(health.min_chunk_shards)
+                    >= crate::config::TOTAL_SHARDS
+                    && self
+                        .db
+                        .get_backup_intent(file.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| {
+                            matches!(
+                                b.policy,
+                                crate::metadata::BackupPolicy::DegradedPrivate
+                                    | crate::metadata::BackupPolicy::DegradedAlpha
+                            )
+                        });
+                if intentional_small_swarm {
+                    continue;
+                }
                 degraded_found += 1;
                 info!(
                     "File {} is {:?} (min_shards={}), queuing repair",
@@ -432,6 +450,239 @@ impl Sentinel {
             "Sampled health check complete: {} files checked, {} degraded",
             files_checked, degraded_found
         );
+    }
+
+    /// Low-priority background diversity rebalance pass (Open mode only).
+    ///
+    /// Finds `DegradedAlpha` files that have all 14/14 shards intact but fewer than 14 distinct
+    /// hosts, and queues at most a small bounded batch of stripes per cycle whenever newly
+    /// connected peers could increase host diversity.
+    pub(super) async fn run_open_mesh_diversity_rebalance(&self, now: u64) {
+        const MAX_REBALANCE_STRIPES_PER_CYCLE: usize = 2;
+
+        if self.config.active().network.mode != crate::config::NetworkMode::Open {
+            return;
+        }
+        let connected_count = self
+            .network
+            .get_connected_peers()
+            .await
+            .map_or(0, |p| p.len());
+        if connected_count < 2 {
+            return;
+        }
+        let Ok(files) = self.db.list_files() else {
+            return;
+        };
+
+        let policy = self.config.active().repair.policy;
+        let mut queued = 0usize;
+        for file in files {
+            if queued >= MAX_REBALANCE_STRIPES_PER_CYCLE {
+                break;
+            }
+            if file.storage == crate::metadata::FileStorage::PackData
+                || self.db.is_backup_deleting(file.id).unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(Some(backup)) = self.db.get_backup_intent(file.id) else {
+                continue;
+            };
+            if backup.policy != crate::metadata::BackupPolicy::DegradedAlpha {
+                continue;
+            }
+            let Ok(stripe_count) = file.profile.stripe_count(file.size) else {
+                continue;
+            };
+            let mut all_stripes_diverse = stripe_count > 0;
+            for stripe in 0..stripe_count {
+                let Ok(placements) = self.db.placements_for_chunk(
+                    file.id,
+                    backup.file_version_id,
+                    u64::from(stripe),
+                ) else {
+                    all_stripes_diverse = false;
+                    continue;
+                };
+                let committed: Vec<_> = placements
+                    .into_iter()
+                    .filter(|(j, p)| {
+                        j.state == crate::metadata::JournalState::Committed
+                            && p.state == crate::metadata::PlacementState::Committed
+                    })
+                    .map(|(_, p)| p)
+                    .collect();
+                if committed.len() < crate::config::TOTAL_SHARDS {
+                    all_stripes_diverse = false;
+                    continue;
+                }
+                let distinct_accounts: HashSet<_> = committed
+                    .iter()
+                    .filter_map(|p| p.host.as_ref().map(|h| h.account_id))
+                    .collect();
+                if distinct_accounts.len() >= crate::config::TOTAL_SHARDS {
+                    continue;
+                }
+                all_stripes_diverse = false;
+                if queued >= MAX_REBALANCE_STRIPES_PER_CYCLE
+                    || connected_count <= distinct_accounts.len()
+                {
+                    continue;
+                }
+                let key = crate::metadata::repair_policy::RepairKey {
+                    file: file.id,
+                    version: backup.file_version_id,
+                    stripe,
+                };
+                if self.db.request_manual_repair(key, now, &policy).is_ok() {
+                    queued += 1;
+                }
+            }
+            if all_stripes_diverse
+                && self
+                    .db
+                    .upgrade_backup_policy_to_independent(file.id)
+                    .unwrap_or(false)
+            {
+                let mut promoted = HashSet::new();
+                promoted.insert(file.id);
+                self.reconcile_verified_file_health(
+                    now,
+                    &promoted,
+                    &HashSet::new(),
+                    &HashSet::new(),
+                );
+                info!(
+                    file_id = %file.id,
+                    "Promoted DegradedAlpha file to IndependentHosts after reaching 14 distinct hosts on all stripes"
+                );
+            }
+        }
+        if queued > 0 {
+            debug!(
+                queued_stripes = queued,
+                connected_peers = connected_count,
+                "Queued low-priority Open-mode alpha diversity rebalance stripes"
+            );
+        }
+    }
+
+    /// Bounded daily Optimistic Seeding pass (Open mode only).
+    ///
+    /// Established nodes with healthy 14/14 stripes proactively seed at most 1 shard per stripe
+    /// (preserving 13 healthy shards on established hosts) onto reachable newcomers
+    /// (`availability >= 0.80`, non-zero storage, unbanned, `< 5` successful audits) to bootstrap
+    /// Day-1 onboarding safely.
+    pub(super) async fn run_optimistic_seeding(&self, now: u64) {
+        const MAX_SEED_STRIPES_PER_DAY: usize = 2;
+
+        if self.config.active().network.mode != crate::config::NetworkMode::Open {
+            return;
+        }
+        let Ok(connected) = self.network.get_connected_peers().await else {
+            return;
+        };
+        if connected.len() < crate::config::TOTAL_SHARDS {
+            return;
+        }
+        let zero_storage = self.network.zero_storage_peers().await;
+        let pool_closed = self.network.pool_closed_peers().await;
+
+        let mut newcomers = Vec::new();
+        for peer in &connected {
+            if zero_storage.contains(peer) || pool_closed.contains(peer) {
+                continue;
+            }
+            let stats = self.db.get_peer(&peer.to_bytes()).ok().flatten();
+            let eligible = match stats {
+                None => true, // Freshly dialable newcomer with open starter/spare quota
+                Some(s) => {
+                    !s.is_cryptographically_banned(now)
+                        && s.successful_audits < 5
+                        && s.rolling_availability() >= 0.80
+                }
+            };
+            if eligible {
+                newcomers.push(*peer);
+            }
+        }
+        if newcomers.is_empty() {
+            return;
+        }
+
+        let Ok(files) = self.db.list_files() else {
+            return;
+        };
+        let policy = self.config.active().repair.policy;
+        let mut seeded = 0usize;
+        for file in files {
+            if seeded >= MAX_SEED_STRIPES_PER_DAY {
+                break;
+            }
+            if file.storage == crate::metadata::FileStorage::PackData
+                || self.db.is_backup_deleting(file.id).unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(Some(backup)) = self.db.get_backup_intent(file.id) else {
+                continue;
+            };
+            if backup.policy != crate::metadata::BackupPolicy::IndependentHosts {
+                continue;
+            }
+            let Ok(stripe_count) = file.profile.stripe_count(file.size) else {
+                continue;
+            };
+            for stripe in 0..stripe_count {
+                if seeded >= MAX_SEED_STRIPES_PER_DAY {
+                    break;
+                }
+                let Ok(placements) = self.db.placements_for_chunk(
+                    file.id,
+                    backup.file_version_id,
+                    u64::from(stripe),
+                ) else {
+                    continue;
+                };
+                let committed: Vec<_> = placements
+                    .into_iter()
+                    .filter(|(j, p)| {
+                        j.state == crate::metadata::JournalState::Committed
+                            && p.state == crate::metadata::PlacementState::Committed
+                    })
+                    .map(|(_, p)| p)
+                    .collect();
+                if committed.len() < crate::config::TOTAL_SHARDS {
+                    continue;
+                }
+                // Only seed from stripes that currently have 14/14 distinct established hosts
+                // (preserving 13 healthy shards on established hosts if 1 shard migrates).
+                let distinct_accounts: HashSet<_> = committed
+                    .iter()
+                    .filter_map(|p| p.host.as_ref().map(|h| h.account_id))
+                    .collect();
+                if distinct_accounts.len() < crate::config::TOTAL_SHARDS {
+                    continue;
+                }
+                let key = crate::metadata::repair_policy::RepairKey {
+                    file: file.id,
+                    version: backup.file_version_id,
+                    stripe,
+                };
+                if self.db.request_manual_repair(key, now, &policy).is_ok() {
+                    seeded += 1;
+                    break; // At most 1 stripe per file per day
+                }
+            }
+        }
+        if seeded > 0 {
+            debug!(
+                seeded_stripes = seeded,
+                newcomers = newcomers.len(),
+                "Queued bounded daily optimistic seeding pass for reachable newcomers"
+            );
+        }
     }
 
     /// Retries deferred `JournalKind::Delete` placements (`DeletePending`) on returning hosts

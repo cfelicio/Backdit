@@ -56,6 +56,36 @@ impl MetadataDb {
         Ok(())
     }
 
+    /// Promote a `DegradedAlpha` backup intent to `IndependentHosts` once all stripes have been
+    /// rebalanced onto 14 independent host accounts. Returns `Ok(true)` if the policy changed.
+    pub fn upgrade_backup_policy_to_independent(
+        &self,
+        file_id: Uuid,
+    ) -> Result<bool, MetadataError> {
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let mut changed = false;
+        {
+            let mut table = transaction.open_table(super::tables::TABLE_BACKUP_INTENTS)?;
+            let existing = table
+                .get(file_id.as_bytes().as_slice())?
+                .map(|val| deserialize::<super::BackupIntent>(val.value()))
+                .transpose()?;
+            if let Some(mut intent) = existing
+                && intent.policy == super::BackupPolicy::DegradedAlpha
+            {
+                intent.policy = super::BackupPolicy::IndependentHosts;
+                table.insert(
+                    file_id.as_bytes().as_slice(),
+                    serialize(&intent)?.as_slice(),
+                )?;
+                changed = true;
+            }
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     pub fn get_placement(&self, id: PlacementId) -> Result<Option<PlacementRecord>, MetadataError> {
         let transaction = self.db.begin_read()?;
         let table = transaction.open_table(TABLE_PLACEMENTS)?;

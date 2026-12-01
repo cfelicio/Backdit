@@ -71,6 +71,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Generate THIRD_PARTY_NOTICES.txt
+        shell: bash
+        run: cargo deny list --layout crate > THIRD_PARTY_NOTICES.txt
+
       - name: Set build provenance
         shell: bash
         run: |
@@ -101,7 +110,8 @@ jobs:
         run: |
           mkdir -p dist-stage
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist-stage/${{ matrix.binary }}"
-          tar -C dist-stage -czf "dist-stage/${{ matrix.archive }}" "${{ matrix.binary }}"
+          cp THIRD_PARTY_NOTICES.txt dist-stage/THIRD_PARTY_NOTICES.txt
+          tar -C dist-stage -czf "dist-stage/${{ matrix.archive }}" "${{ matrix.binary }}" THIRD_PARTY_NOTICES.txt
 
       - name: Package archive (Windows)
         if: matrix.windows
@@ -109,7 +119,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist-stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist-stage/${{ matrix.binary }}"
-          Compress-Archive -Path "dist-stage/${{ matrix.binary }}" -DestinationPath "dist-stage/${{ matrix.archive }}"
+          Copy-Item "THIRD_PARTY_NOTICES.txt" "dist-stage/THIRD_PARTY_NOTICES.txt"
+          Compress-Archive -Path "dist-stage/${{ matrix.binary }}","dist-stage/THIRD_PARTY_NOTICES.txt" -DestinationPath "dist-stage/${{ matrix.archive }}"
 
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4
@@ -161,6 +172,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Generate THIRD_PARTY_NOTICES.txt
+        run: cargo deny list --layout crate > THIRD_PARTY_NOTICES.txt
 
       - name: Source build timestamp
         id: provenance

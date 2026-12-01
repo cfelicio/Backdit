@@ -542,12 +542,65 @@ pub async fn ban_peer(
     }))
 }
 
-/// GET /api/v1/ledgers - Return all bilateral account ledgers
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BilateralLedgerResponse {
+    #[serde(flatten)]
+    pub ledger: crate::metadata::BilateralAccountLedger,
+    pub availability: f64,
+    pub availability_samples: u8,
+    pub elastic_multiplier: f64,
+    pub draining_shards: usize,
+}
+
+/// GET /api/v1/ledgers - Return all bilateral account ledgers enriched with v0.1.3 telemetry
 pub async fn list_bilateral_ledgers_handler(
     State(state): State<Arc<ApiState>>,
-) -> Result<Json<Vec<crate::metadata::BilateralAccountLedger>>, ApiError> {
+) -> Result<Json<Vec<BilateralLedgerResponse>>, ApiError> {
     let ledgers = state.db.list_bilateral_ledgers().map_err(|e| {
         ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "peer_handlers")
     })?;
-    Ok(Json(ledgers))
+    let draining_counts = state.db.draining_hosted_counts_by_owner().map_err(|e| {
+        ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "peer_handlers")
+    })?;
+    let active_cfg = state.config.active();
+    let usable_bytes = active_cfg
+        .storage
+        .usable_capacity_bytes_for(active_cfg.network.profile);
+    let committed_bytes: u64 = ledgers
+        .iter()
+        .fold(0u64, |acc, l| acc.saturating_add(l.bytes_hosted_for_peer));
+    let host_disk_utilization = if usable_bytes == 0 {
+        1.0
+    } else {
+        (committed_bytes as f64) / (usable_bytes as f64)
+    };
+
+    let mut out = Vec::with_capacity(ledgers.len());
+    for ledger in ledgers {
+        let stats = state
+            .db
+            .get_peer_stats_for_account(ledger.remote_account)
+            .ok()
+            .flatten();
+        let (availability, availability_samples, elastic_multiplier) = match stats {
+            Some(s) => (
+                s.rolling_availability(),
+                s.audit_availability_samples,
+                s.elastic_multiplier(ledger.bytes_stored_by_peer, host_disk_utilization),
+            ),
+            None => (1.0, 0, 1.0),
+        };
+        let draining_shards = draining_counts
+            .get(&ledger.remote_account)
+            .copied()
+            .unwrap_or(0);
+        out.push(BilateralLedgerResponse {
+            ledger,
+            availability,
+            availability_samples,
+            elastic_multiplier,
+            draining_shards,
+        });
+    }
+    Ok(Json(out))
 }

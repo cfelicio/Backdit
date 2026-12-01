@@ -487,10 +487,10 @@ async fn test_inbound_subnet_starter_pool_cap_and_local_bypass() {
     let f = fixture_with_config(cfg).await;
     let now = current_time().unwrap();
 
-    // 10 distinct AccountIds from the same public /24 attempting 56 MiB unbacked Stores:
-    // total admitted across all 10 is capped at 512 MiB (9 * 56 MiB = 504 MiB <= 512 MiB; 10th = 560 MiB > 512 MiB).
+    // 10 distinct AccountIds from the same public /24 attempting 7 MiB unbacked Stores:
+    // total admitted across all 10 is capped at 64 MiB (9 * 7 MiB = 63 MiB <= 64 MiB; 10th = 70 MiB > 64 MiB).
     let public_addr: libp2p::Multiaddr = "/ip4/203.0.113.10/tcp/9010".parse().unwrap();
-    let chunk = vec![0x42u8; 56 * 1024 * 1024];
+    let chunk = vec![0x42u8; 7 * 1024 * 1024];
     let mut accounts = Vec::new();
     for i in 0u8..10 {
         let acct = identity(10 + i, now);
@@ -511,12 +511,12 @@ async fn test_inbound_subnet_starter_pool_cap_and_local_bypass() {
         accounts.push(acct);
     }
 
-    // When Account 0 earns reciprocity (stores 128 MiB for us), its starter debt drops to 0,
-    // freeing 56 MiB on that /24 so Account 9 can now store 56 MiB.
+    // When Account 0 earns reciprocity (stores 16 MiB for us), its starter debt drops to 0,
+    // freeing 7 MiB on that /24 so Account 9 can now store 7 MiB.
     f.service
         .metadata
         .update_bilateral_ledger(accounts[0].account().account_id(), now, |l| {
-            l.bytes_stored_by_peer = 128 * 1024 * 1024;
+            l.bytes_stored_by_peer = 16 * 1024 * 1024;
         })
         .unwrap();
     let sid_9 = session(&f.service, &accounts[9]).await;
@@ -530,37 +530,25 @@ async fn test_inbound_subnet_starter_pool_cap_and_local_bypass() {
     let reply_9 = roundtrip_with_addr(&f.service, &accounts[9], req_9, Some(&public_addr)).await;
     stored(reply_9);
 
-    // Relayed (/p2p-circuit) accounts share a 25% of 5% pool cap (1 GiB on a 100 GiB host).
+    // Relayed (/p2p-circuit) unbacked accounts are denied free starter loans (0 MiB reachability gate).
     let relay_addr: libp2p::Multiaddr = format!(
         "/ip4/198.51.100.1/tcp/9010/p2p/{}/p2p-circuit",
         libp2p::PeerId::random()
     )
     .parse()
     .unwrap();
-    // Each unbacked account has a 512 MiB per-account cap; 3 accounts * 400 MiB = 1.2 GiB > 1 GiB.
-    let chunk_50_mib = vec![0x33u8; 50 * 1024 * 1024];
-    let mut relayed_total = 0u64;
-    for i in 0u8..3 {
-        let acct = identity(30 + i, now);
-        let sid = session(&f.service, &acct).await;
-        for _ in 0..8 {
-            let req = store_request(
-                &f.service,
-                &acct,
-                sid,
-                crate::metadata::PlacementId::random(),
-                &chunk_50_mib,
-            );
-            let reply = roundtrip_with_addr(&f.service, &acct, req, Some(&relay_addr)).await;
-            if relayed_total + 50 * 1024 * 1024 <= 1024 * 1024 * 1024 {
-                stored(reply);
-                relayed_total += 50 * 1024 * 1024;
-            } else {
-                assert_error(reply, RemoteError::InsufficientCredit);
-            }
-        }
-    }
-    assert!(relayed_total <= 1024 * 1024 * 1024);
+    let relay_acct = identity(30, now);
+    let relay_sid = session(&f.service, &relay_acct).await;
+    let relay_req = store_request(
+        &f.service,
+        &relay_acct,
+        relay_sid,
+        crate::metadata::PlacementId::random(),
+        &chunk,
+    );
+    let relay_reply =
+        roundtrip_with_addr(&f.service, &relay_acct, relay_req, Some(&relay_addr)).await;
+    assert_error(relay_reply, RemoteError::InsufficientCredit);
 
     // Loopback with allow_local_network = true bypasses the per-subnet cap across all 10 accounts.
     let mut local_cfg = BackditConfig::default();

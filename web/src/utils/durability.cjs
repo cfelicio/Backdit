@@ -48,13 +48,26 @@ function classifyFileDurability(durability, nowMs = Date.now(), fallbackHealthSt
   }
 
   if (state === 'degraded') {
+    const piecesIntact = typeof durability?.min_reachable_shards === 'number' && durability.min_reachable_shards >= 14;
+    const isDegradedPrivate = piecesIntact && durability?.policy === 'degraded_private';
+    const isDegradedAlpha = piecesIntact && durability?.policy === 'degraded_alpha';
+    const label = isDegradedPrivate
+      ? 'Private'
+      : isDegradedAlpha
+        ? 'Alpha Mesh'
+        : 'Degraded';
+    const fallbackTip = isDegradedPrivate
+      ? 'All 14/14 pieces verified across your private hosts (fewer than 14 distinct hosts configured).'
+      : isDegradedAlpha
+        ? 'All 14/14 pieces verified in alpha small-swarm mode; background rebalance will spread shards as more peers join.'
+        : 'Restore possible, but redundancy is below 14 independent hosts.';
     return {
       state,
-      label: 'Degraded',
+      label,
       dotClass: 'warn',
       badgeClass: 'badge-warning',
       isAwaitingAudit: false,
-      tooltip: rawReason || 'Restore possible, but redundancy is below 14 independent hosts.',
+      tooltip: rawReason || fallbackTip,
     };
   }
 

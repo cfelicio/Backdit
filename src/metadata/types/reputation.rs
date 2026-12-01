@@ -408,4 +408,97 @@ impl PeerStats {
 
         true
     }
+
+    // ========================================================================
+    // Rolling Audit Availability & Elastic Surplus Multiplier (v0.1.3)
+    // ========================================================================
+
+    /// Maximum sliding window size for rolling audit availability.
+    pub const AVAILABILITY_WINDOW_SIZE: u8 = 30;
+
+    /// Record a single audit reachability sample into the 30-attempt sliding window.
+    pub fn record_availability_sample(&mut self, reachable: bool) {
+        const MASK_30: u32 = (1u32 << 30) - 1;
+        self.audit_availability_window =
+            ((self.audit_availability_window << 1) | u32::from(reachable)) & MASK_30;
+        self.audit_availability_samples = self
+            .audit_availability_samples
+            .saturating_add(1)
+            .min(Self::AVAILABILITY_WINDOW_SIZE);
+        self.is_currently_unreachable = !reachable;
+    }
+
+    /// Rolling audit availability in `[0.0, 1.0]` over up to the last 30 audit attempts.
+    /// Returns `1.0` when no audit attempts have been recorded yet.
+    pub fn rolling_availability(&self) -> f64 {
+        let samples = self
+            .audit_availability_samples
+            .min(Self::AVAILABILITY_WINDOW_SIZE);
+        if samples == 0 {
+            return 1.0;
+        }
+        let mask: u32 = if samples >= 30 {
+            (1u32 << 30) - 1
+        } else {
+            (1u32 << samples) - 1
+        };
+        let reachable = (self.audit_availability_window & mask).count_ones();
+        f64::from(reachable) / f64::from(samples)
+    }
+
+    /// Total cryptographic audit proof failures (Merkle + full-fetch).
+    pub fn total_crypto_failures(&self) -> u64 {
+        self.merkle_audits_fail
+            .saturating_add(self.full_fetch_audits_fail)
+    }
+
+    /// True if the peer is currently under a cryptographic `SoftBan` or `HardBan`
+    /// (never true solely for transient offline/unreachable status).
+    pub fn is_cryptographically_banned(&self, now: u64) -> bool {
+        matches!(
+            self.ban_state(now),
+            BanReason::SoftBan { .. } | BanReason::HardBan { .. }
+        )
+    }
+
+    /// Compute the uptime-gated elastic surplus multiplier on `bytes_stored_by_peer`.
+    ///
+    /// Unlocks ONLY when ALL hold:
+    /// - `bytes_stored_by_peer > 0`
+    /// - `score >= 0`
+    /// - `total_crypto_failures() == 0`
+    /// - `rolling_availability() >= 0.80`
+    ///
+    /// Stepped trust ramp by `successful_audits`:
+    /// `< 5 -> 1.0x`, `5..=14 -> 1.5x`, `15..=24 -> 2.5x`, `25+ -> 3.5x`.
+    ///
+    /// Smooth host disk taper:
+    /// full multiplier up to `40%`, linearly tapering to `1.0x` from `40%` to `75%`,
+    /// fixed at `1.0x` above `75%`.
+    pub fn elastic_multiplier(&self, bytes_stored_by_peer: u64, host_disk_utilization: f64) -> f64 {
+        if bytes_stored_by_peer == 0
+            || self.score < 0
+            || self.total_crypto_failures() > 0
+            || self.rolling_availability() < 0.80
+        {
+            return 1.0;
+        }
+        let base = match self.successful_audits {
+            0..=4 => 1.0,
+            5..=14 => 1.5,
+            15..=24 => 2.5,
+            _ => 3.5,
+        };
+        if base <= 1.0 {
+            return 1.0;
+        }
+        let util = host_disk_utilization.clamp(0.0, 1.0);
+        if util <= 0.40 {
+            base
+        } else if util >= 0.75 {
+            1.0
+        } else {
+            1.0 + (base - 1.0) * ((0.75 - util) / 0.35)
+        }
+    }
 }

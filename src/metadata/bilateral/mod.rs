@@ -20,8 +20,8 @@ use crate::metadata::{MetadataDb, MetadataError};
 
 pub const BYTE_SECONDS_PER_GIB_HOUR: i128 = 1024 * 1024 * 1024 * 3600;
 pub const BYTE_SECONDS_PER_GIB_DAY: i128 = BYTE_SECONDS_PER_GIB_HOUR * 24;
-/// Per-account ceiling on aggregate bootstrap pool contribution (512 MiB).
-pub const MAX_BOOTSTRAP_DEBT_BYTES: u64 = 512 * 1024 * 1024;
+/// Per-account ceiling on aggregate bootstrap pool contribution (64 MiB).
+pub const MAX_BOOTSTRAP_DEBT_BYTES: u64 = 64 * 1024 * 1024;
 /// Spend horizon used to convert prepaid credit into backed bytes (30 days).
 pub const SPEND_HORIZON_SECS: u128 = 30 * 86_400;
 /// Bank horizon capping earned credit accumulation per peer (30 days).
@@ -86,6 +86,9 @@ pub struct BilateralAccountLedger {
     pub total_bytes_served: u64,
     /// Cumulative lifetime bytes received from this remote account.
     pub total_bytes_received: u64,
+    /// Set to `true` when GC evicts this account for zero-reciprocity or cryptographic ban.
+    /// Denies free unbacked starter loans until `bytes_stored_by_peer > 0` clears it.
+    pub evicted_for_non_recip: bool,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -105,6 +108,7 @@ impl BilateralAccountLedger {
             bootstrap_debt_bytes: 0,
             total_bytes_served: 0,
             total_bytes_received: 0,
+            evicted_for_non_recip: false,
             created_at: now,
             updated_at: now,
         }
@@ -117,6 +121,15 @@ impl BilateralAccountLedger {
     /// - Clamps negative credit growth at `-(S.max(MIN_BANK_BASIS) * BANK_HORIZON_SECS)` while
     ///   never clawing back existing earned credit.
     pub fn accrue(&mut self, now: u64) {
+        self.accrue_with_reachability(now, false);
+    }
+
+    /// Piecewise accrual step with offline accrual freeze.
+    ///
+    /// When `partner_unreachable == true`, freezes prepaid credit accrual in the partner's favor
+    /// (`delta < 0` when `bytes_stored_by_peer > bytes_hosted_for_peer`) while still advancing
+    /// `last_accrual_timestamp` so offline intervals cannot be retroactively claimed later.
+    pub fn accrue_with_reachability(&mut self, now: u64, partner_unreachable: bool) {
         if now < self.last_accrual_timestamp {
             self.last_accrual_timestamp = now;
             self.recompute_bootstrap_debt();
@@ -128,13 +141,15 @@ impl BilateralAccountLedger {
             let net_rate =
                 (self.bytes_hosted_for_peer as i128) - (self.bytes_stored_by_peer as i128);
             let delta = net_rate.saturating_mul(dt as i128);
-            let mut next = self.balance_byte_seconds.saturating_add(delta);
-            if delta < 0 {
-                let basis = self.bytes_stored_by_peer.max(MIN_BANK_BASIS) as i128;
-                let floor = -basis.saturating_mul(BANK_HORIZON_SECS);
-                next = next.max(self.balance_byte_seconds.min(floor));
+            if !(partner_unreachable && delta < 0) {
+                let mut next = self.balance_byte_seconds.saturating_add(delta);
+                if delta < 0 {
+                    let basis = self.bytes_stored_by_peer.max(MIN_BANK_BASIS) as i128;
+                    let floor = -basis.saturating_mul(BANK_HORIZON_SECS);
+                    next = next.max(self.balance_byte_seconds.min(floor));
+                }
+                self.balance_byte_seconds = next;
             }
-            self.balance_byte_seconds = next;
             self.last_accrual_timestamp = now;
         }
         self.recompute_bootstrap_debt();
@@ -143,18 +158,31 @@ impl BilateralAccountLedger {
 
     /// Recomputes instantaneous unbacked bootstrap debt, clamped per-account at `MAX_BOOTSTRAP_DEBT_BYTES`.
     ///
-    /// Whenever `balance_byte_seconds >= 0` (peer has no net prepaid credit on our host),
-    /// `bootstrap_debt_bytes` is `(bytes_hosted_for_peer - bytes_stored_by_peer).min(MAX_BOOTSTRAP_DEBT_BYTES)`
-    /// so an established partner falling into deficit never jams the 5% aggregate pool.
-    /// When `balance_byte_seconds < 0`, their hosted usage is backed by prepaid credit, so debt is 0.
+    /// Starter-pool isolation invariant (v0.1.3):
+    /// `bootstrap_debt_bytes` strictly tracks unbacked starter loans where `bytes_stored_by_peer == 0`.
+    /// It NEVER increases retroactively for reciprocating partners (`bytes_stored_by_peer > 0`) when
+    /// their elastic multiplier tapers down or their availability drops; surplus bytes for
+    /// reciprocating partners are handled exclusively by graceful draining.
     pub fn recompute_bootstrap_debt(&mut self) {
+        if self.bytes_stored_by_peer > 0 {
+            self.bootstrap_debt_bytes = 0;
+            self.evicted_for_non_recip = false;
+            return;
+        }
         self.bootstrap_debt_bytes = if self.balance_byte_seconds >= 0 {
-            self.bytes_hosted_for_peer
-                .saturating_sub(self.bytes_stored_by_peer)
-                .min(MAX_BOOTSTRAP_DEBT_BYTES)
+            self.bytes_hosted_for_peer.min(MAX_BOOTSTRAP_DEBT_BYTES)
         } else {
             0
         };
+    }
+
+    /// Cryptographic-failure credit slash: clamps banked prepaid credit (`balance_byte_seconds < 0`)
+    /// to `0` so a cheating partner cannot spend previously banked credit.
+    pub fn slash_prepaid_credit(&mut self) {
+        if self.balance_byte_seconds < 0 {
+            self.balance_byte_seconds = 0;
+        }
+        self.recompute_bootstrap_debt();
     }
 
     /// Applies owner-initiated deletion/pruning of `size` bytes stored on this partner:
@@ -356,6 +384,24 @@ impl MetadataDb {
         };
         let mut deltas = Vec::new();
         let write_result: Result<(), MetadataError> = (|| {
+            // Map partner AccountId -> unreachable flag from route hints + TABLE_PEERS
+            // so offline partners do not accrue prepaid credit while unreachable.
+            let mut unreachable_accounts = std::collections::HashSet::new();
+            {
+                let metrics_table = txn.open_table(TABLE_STORAGE_METRICS)?;
+                let peers_table = txn.open_table(TABLE_PEERS)?;
+                for row in metrics_table.range(PARTNER_HINT_PREFIX..PARTNER_HINT_END)? {
+                    let (_, val) = row?;
+                    if let Ok(hint) = deserialize::<PartnerRouteHint>(val.value())
+                        && let Some(peer_row) = peers_table.get(hint.peer_id.as_slice())?
+                        && let Ok(stats) = deserialize::<PeerStats>(peer_row.value())
+                        && stats.is_currently_unreachable
+                    {
+                        unreachable_accounts.insert(hint.account_id);
+                    }
+                }
+            }
+
             let mut table = txn.open_table(TABLE_BILATERAL_LEDGER)?;
 
             let mut entries = Vec::new();
@@ -363,7 +409,8 @@ impl MetadataDb {
                 let (key, val) = row?;
                 let mut ledger: BilateralAccountLedger = deserialize(val.value())?;
                 let old_vals = super::summary_counters::LedgerCounterValues::from_ledger(&ledger);
-                ledger.accrue(now);
+                let partner_unreachable = unreachable_accounts.contains(&ledger.remote_account);
+                ledger.accrue_with_reachability(now, partner_unreachable);
                 if let Some((served, received)) = drained_traffic.remove(&ledger.remote_account) {
                     ledger.total_bytes_served = ledger.total_bytes_served.saturating_add(served);
                     ledger.total_bytes_received =
@@ -478,6 +525,57 @@ impl MetadataDb {
         Ok(table
             .get(key.as_slice())?
             .and_then(|v| deserialize::<PartnerRouteHint>(v.value()).ok()))
+    }
+
+    /// Look up `PeerStats` for a partner account via its cached partner route hint (or fallback
+    /// peer-id lookup by account bytes).
+    pub fn get_peer_stats_for_account(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Option<PeerStats>, MetadataError> {
+        let txn = self.db.begin_read()?;
+        let metrics = txn.open_table(TABLE_STORAGE_METRICS)?;
+        let peers = txn.open_table(TABLE_PEERS)?;
+        let key = partner_hint_key(account_id);
+        if let Some(val) = metrics.get(key.as_slice())?
+            && let Ok(hint) = deserialize::<PartnerRouteHint>(val.value())
+            && let Some(peer_row) = peers.get(hint.peer_id.as_slice())?
+            && let Ok(stats) = deserialize::<PeerStats>(peer_row.value())
+        {
+            return Ok(Some(stats));
+        }
+        if let Some(peer_row) = peers.get(account_id.as_bytes().as_slice())?
+            && let Ok(stats) = deserialize::<PeerStats>(peer_row.value())
+        {
+            return Ok(Some(stats));
+        }
+        Ok(None)
+    }
+
+    /// Cryptographic-failure credit slash: clamp a cheating partner's banked prepaid credit
+    /// (`balance_byte_seconds < 0`) to `0`.
+    pub fn slash_partner_prepaid_credit(
+        &self,
+        remote_account: AccountId,
+        now: u64,
+    ) -> Result<BilateralAccountLedger, MetadataError> {
+        self.update_bilateral_ledger(remote_account, now, |ledger| {
+            ledger.slash_prepaid_credit();
+        })
+    }
+
+    /// Mark an account's bilateral ledger as evicted for zero-reciprocity or cryptographic ban,
+    /// denying free unbacked starter loans until `bytes_stored_by_peer > 0`.
+    pub fn mark_ledger_evicted_for_non_recip(
+        &self,
+        remote_account: AccountId,
+        now: u64,
+    ) -> Result<BilateralAccountLedger, MetadataError> {
+        self.update_bilateral_ledger(remote_account, now, |ledger| {
+            if ledger.bytes_stored_by_peer == 0 {
+                ledger.evicted_for_non_recip = true;
+            }
+        })
     }
 
     /// Batch-lookup bilateral balances accrued to `now` inside a single read transaction.

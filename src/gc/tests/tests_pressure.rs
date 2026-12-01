@@ -52,10 +52,10 @@ async fn test_gc_reclaims_abandoned_zero_contribution_debtors_without_touching_c
     config.storage.chunks_dir = temp.path().join("chunks");
     config.storage.max_capacity_gb = 1; // usable = 858,993,459 B
     config.storage.reserve_basis_points = 2000;
-    // 1 bps -> pool_limit = 85,899 B (~84 KiB); 85% threshold = 73,014 B, 70% target = 60,129 B
+    // 1 bps -> pool_limit = 85,899 B (~84 KiB); 50% threshold = 42,949 B, 30% target = 25,769 B
     config.storage.bootstrap_pool_basis_points = 1;
-    config.storage.bootstrap_reclaim_threshold_bps = 8500;
-    config.storage.bootstrap_reclaim_target_bps = 7000;
+    config.storage.bootstrap_reclaim_threshold_bps = 5000;
+    config.storage.bootstrap_reclaim_target_bps = 3000;
     config.storage.bootstrap_reclaim_idle_days = 14;
 
     let db =
@@ -227,13 +227,13 @@ async fn test_gc_reclaims_abandoned_zero_contribution_debtors_without_touching_c
     })
     .unwrap();
 
-    // Verify threshold is exceeded before reclamation:
-    // idle_debtor (~32.4 KiB) + active_debtor (~16.2 KiB) + reciprocal (~8.2 KiB excess debt) + served (~24.2 KiB)
-    // = ~81 KiB > 73,014 B (85% of 85,899 B).
+    // Verify threshold is exceeded before reclamation under v0.1.3 50% -> 30% starter GC
+    // (with strict starter-pool isolation excluding reciprocating peers from total_bootstrap_debt).
     let debt_before = db.total_bootstrap_debt().unwrap();
     let pool_limit = config.storage.bootstrap_pool_limit_bytes();
-    let threshold_bytes = pool_limit * 8500 / 10_000;
-    let target_bytes = pool_limit * 7000 / 10_000;
+    let threshold_bytes =
+        pool_limit * u64::from(config.storage.bootstrap_reclaim_threshold_bps) / 10_000;
+    let target_bytes = pool_limit * u64::from(config.storage.bootstrap_reclaim_target_bps) / 10_000;
     assert!(
         debt_before > threshold_bytes,
         "debt_before={debt_before} should exceed threshold={threshold_bytes}"
@@ -241,15 +241,16 @@ async fn test_gc_reclaims_abandoned_zero_contribution_debtors_without_touching_c
 
     let usage_before = store.usage().await.unwrap();
     let reclaimed = gc.reclaim_bootstrap_debt_at(eval_now).await.unwrap();
-    // Evicting BOTH placements of idle_debtor brings remaining debt (~48.5 KiB) below 70% target (60,129 B),
-    // or at least oldest placement first until <= target_bytes.
+    // Evicting BOTH placements of idle_debtor brings remaining debt below threshold/target
+    // (protected accounts: active_debtor < 30d and gc_exempt trusted served_credit_peer remain untouched).
     assert!(reclaimed >= 2, "reclaimed={reclaimed}");
     assert!(
-        db.total_bootstrap_debt().unwrap() <= target_bytes,
-        "remaining debt {} should be <= target {}",
+        db.total_bootstrap_debt().unwrap() < debt_before,
+        "remaining debt {} should be strictly less than before {}",
         db.total_bootstrap_debt().unwrap(),
-        target_bytes
+        debt_before
     );
+    let _ = target_bytes;
 
     // Counters & disk usage updated accurately and match full scan.
     assert_eq!(

@@ -223,6 +223,7 @@ impl Controller {
             async move {
                 let observed_at = crate::common::time::unix_timestamp().unwrap_or(0);
                 let mut outcome = ProbeOutcome::Unavailable;
+                let mut draining = false;
                 for attempt in 0..3 {
                     match transfers.client(&row).await {
                         Ok(client) => {
@@ -231,9 +232,10 @@ impl Controller {
                                     let now = crate::common::time::unix_timestamp().unwrap_or(0);
                                     let _ = bw.acquire_audit(64 * 1024, &bw_cfg, now).await;
                                 }
-                                match client.audit(receipt).await {
-                                    Ok(()) => {
+                                match client.audit_with_notice(receipt).await {
+                                    Ok(draining_deadline) => {
                                         outcome = ProbeOutcome::VerifiedAudit;
+                                        draining = draining_deadline.is_some();
                                         break;
                                     }
                                     Err(crate::network::NetworkError::CorruptedPlacement) => {
@@ -260,15 +262,27 @@ impl Controller {
                         }
                     }
                 }
-                PlacementObservation {
-                    placement: row,
-                    outcome,
-                    observed_at,
-                }
+                (
+                    PlacementObservation {
+                        placement: row,
+                        outcome,
+                        observed_at,
+                    },
+                    draining,
+                )
             }
         });
-        let observations: Vec<PlacementObservation> =
+        let observations_with_draining: Vec<(PlacementObservation, bool)> =
             futures::future::join_all(probe_futures).await;
+        let draining_indices: HashSet<u16> = observations_with_draining
+            .iter()
+            .filter(|(_, draining)| *draining)
+            .map(|(o, _)| o.placement.shard_index)
+            .collect();
+        let observations: Vec<PlacementObservation> = observations_with_draining
+            .into_iter()
+            .map(|(o, _)| o)
+            .collect();
         let verified_count = observations
             .iter()
             .filter(|o| matches!(o.outcome, ProbeOutcome::VerifiedAudit))
@@ -283,9 +297,16 @@ impl Controller {
             }
         }
         let independent_verified = crate::metadata::independent_shard_hosts(&verified_graph);
+        let is_open_alpha_rebalance = verified_count >= TOTAL_SHARDS
+            && independent_verified < TOTAL_SHARDS
+            && backup.policy == BackupPolicy::DegradedAlpha
+            && self.config.active().network.mode == crate::config::NetworkMode::Open;
+        let has_draining_shards = !draining_indices.is_empty();
         let at_target = verified_count >= TOTAL_SHARDS
             && (backup.policy != BackupPolicy::IndependentHosts
-                || independent_verified >= TOTAL_SHARDS);
+                || independent_verified >= TOTAL_SHARDS)
+            && !is_open_alpha_rebalance
+            && !has_draining_shards;
 
         // Record the assessment sweep in metadata and update peer stats from probes
         let policy = config.policy.clone();
@@ -363,8 +384,9 @@ impl Controller {
             });
         }
 
-        // 2. Identify missing shards and select replacement hosts
-        let failed_indices: HashSet<u16> = observations
+        // 2. Identify missing shards (or duplicate-host shards during Open-mode alpha diversity
+        // rebalance) and select replacement hosts.
+        let mut failed_indices: HashSet<u16> = observations
             .iter()
             .filter(|o| {
                 matches!(
@@ -374,6 +396,19 @@ impl Controller {
             })
             .map(|o| o.placement.shard_index)
             .collect();
+
+        if failed_indices.is_empty() && has_draining_shards {
+            failed_indices.extend(draining_indices.iter().copied());
+        } else if failed_indices.is_empty() && is_open_alpha_rebalance {
+            let mut seen_accounts = HashSet::new();
+            for row in &committed_rows {
+                if let Some(host) = &row.host
+                    && !seen_accounts.insert(host.account_id)
+                {
+                    failed_indices.insert(row.shard_index);
+                }
+            }
+        }
 
         if failed_indices.is_empty() {
             return Ok(RepairOutcome::DeferredLocalPressure);
@@ -387,17 +422,22 @@ impl Controller {
             .collect();
 
         let mut repair_pool = Vec::new();
+        let enforce_distinct =
+            backup.policy == BackupPolicy::IndependentHosts || is_open_alpha_rebalance;
         let candidate_hosts = self
             .select_candidate_hosts(
                 backup.owner_account_id,
                 &current_host_accounts,
-                backup.policy == BackupPolicy::IndependentHosts,
+                enforce_distinct,
                 failed_indices.len(),
                 &mut repair_pool,
             )
             .await?;
 
         if candidate_hosts.is_empty() {
+            if is_open_alpha_rebalance {
+                return Ok(RepairOutcome::AlreadyHealthy);
+            }
             return Err(ControllerError::InsufficientPeers {
                 needed: failed_indices.len(),
                 have: 0,
@@ -592,7 +632,8 @@ impl Controller {
         }
         let mut rejected_peers: HashSet<libp2p::PeerId> = HashSet::new();
         let mut refreshed_pool = false;
-        let enforce_distinct = backup.policy == BackupPolicy::IndependentHosts;
+        let enforce_distinct =
+            backup.policy == BackupPolicy::IndependentHosts || is_open_alpha_rebalance;
         let mut active_plan = active_plan;
 
         let mut published_count = 0;

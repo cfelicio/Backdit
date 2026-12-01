@@ -1,7 +1,7 @@
-# Backdit Threat Model (`v0.1.2`)
+# Backdit Threat Model (`v0.1.3`)
 
 > [!WARNING]
-> Backdit `v0.1.2` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
+> Backdit `v0.1.3` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
 
 ---
 
@@ -49,7 +49,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 - **Handshake PoW & Connection Limits:** Peer admission uses Proof-of-Work (`pow_difficulty = 16` default, `8..=24` allowed), strict `connection_limits::Behaviour` caps (`96` in / `96` out on `Desktop`, `1024` in / `256` out on `Bootstrap`/`Seed`), `75%` soft watermarks protecting active bilateral partners (`48` sticky cohort), and an inbound per-subnet connection guard (`<= 4` concurrent inbound connections per public IPv4 `/24` or IPv6 `/48`, `<= 24` combined over `/p2p-circuit` relays, immediately closing excess connections via `swarm.close_connection` while exempting `network.friends`, `bootnodes`, and loopback/private subnets when `allow_local_network = true`).
 - **Kademlia Routing Diversity:** `KademliaSubnetGuard` (`4,096`-subnet LRU) enforces `<= 2` distinct peers per public `/24` or `/48` before `kademlia.add_address` (exempting `network.friends`, `bootnodes`, and loopback/private when `allow_local_network = true`).
 - **Inbound Host Starter-Pool, Capsule & Dust Guards (`HostService`):**
-  - **Per-Subnet Starter-Pool Cap (`InboundSubnetGuard`, `4,096`-subnet LRU):** Caps aggregate unbacked starter debt across all accounts observed from any public `/24` or `/48` (`ConnectedPoint` remote socket address) at `max_bootstrap_debt_bytes` (`512 MiB`), and caps `/p2p-circuit` relayed unbacked debt at `(bootstrap_pool_cap / 4).max(max_bootstrap_debt_bytes)`, bypassing loopback/private when `allow_local_network = true` and exempting `[[economy.trusted_accounts]]` and `network.friends`.
+  - **Per-Subnet Starter-Pool Cap (`InboundSubnetGuard`, `4,096`-subnet LRU):** Caps aggregate unbacked starter debt across all accounts observed from any public `/24` or `/48` (`ConnectedPoint` remote socket address) at `max_bootstrap_debt_bytes` (`64 MiB`), gated on verified inbound reachability (`9010`), non-zero offered storage, and `!evicted_for_non_recip` (with strict starter-pool isolation for `bytes_stored_by_peer == 0`). Caps `/p2p-circuit` relayed unbacked debt at `(bootstrap_pool_cap / 4).max(max_bootstrap_debt_bytes)`, bypassing loopback/private when `allow_local_network = true` and exempting `[[economy.trusted_accounts]]` and `network.friends`.
   - **Unbacked `StoreCapsule` Flood Cap:** Reciprocating partners (`bytes_stored_by_peer > 0` or `balance_byte_seconds < 0`) and `[[economy.trusted_accounts]]` stay admitted up to usable disk; unreciprocated accounts are capped at `4` distinct accounts per public `/24` or `/48` and share a host-wide `1%` of `usable_bytes` (`32 MiB ..= 512 MiB`) unbacked capsule budget (with in-place supersession replacing prior size).
   - **Tiny-Shard ("Dust") Object-Count Cap:** Preserves exact byte-for-byte `bytes_hosted_for_peer` conservation while capping non-trusted accounts at `MAX_UNBACKED_OBJECTS_PER_ACCOUNT = 256` objects while relying on unbacked debt, and `256.max((bytes_hosted_for_peer + incoming_len) / 65_536)` globally (`64 KiB` average object floor past `256` objects).
   - **Per-Peer RPC Rate Limiting (`PeerRpcRateLimiter`, `2,048`-peer LRU):** Token-bucket throttling before disk/Merkle reads (`Audit`: `30` burst, `5/sec`; `Get`: `64` burst, `30/sec`; `[[economy.trusted_accounts]]` exempted), rejecting excess bursts with `RemoteError::ResourceUnavailable` (which Sentinel treats as `Unreachable` with no `-10` corruption penalty).
@@ -61,7 +61,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ---
 
-## 4. Known Limits & Residual Risks (`v0.1.2`)
+## 4. Known Limits & Residual Risks (`v0.1.3`)
 
 1. **Unaudited Cryptography & Codebase:** No external security audit has been performed yet.
 2. **Cold-Recovery Rollback & Eclipse Limits:**
@@ -72,8 +72,8 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
    - Bilateral `GiB-hour` ledgers (`balance_byte_seconds`) are computed locally from `StorageReceipt` timestamps and system wall-clock time (`unix_timestamp()`). There is no global consensus or multi-party clock oracle.
    - Significant system clock skew or local DB loss resets/skews a node's bilateral ledger view (though `RecoveryCapsule` preserves ledger state across clean-machine restores).
 4. **No Native Account-Level Sybil Proof Beyond PoW & Subnet Diversity:**
-   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.2` and are deferred to `v0.2.0`.
-   - Use `friends_only` mode for high-trust private backup circles.
+   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.3` and are deferred to `v0.2.0`.
+   - Use `friends_only` mode for a high-trust private mesh.
 5. **External Network Exposure:**
    - If you change `BACKDIT_API_BIND` to `0.0.0.0` (e.g. inside Docker), publish port `9011` strictly to `127.0.0.1:9011` or put it behind an authenticated TLS reverse proxy. Never expose raw port `9011` to the internet.
 
@@ -81,10 +81,10 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ## 5. Threat vs. Protection Summary
 
-| Threat | Protection in `v0.1.2` | Residual Limit |
+| Threat | Protection in `v0.1.3` | Residual Limit |
 | --- | --- | --- |
 | **Curious or malicious storage host reading user files** | Client-side `Zstd` + `XChaCha20-Poly1305` (`file_root`) with unique per-stripe nonces; encrypted `PackIndex`. | Host still sees approximate shard byte size and timing; use Restic/Borg/Kopia for uniform/extra wrapping. |
-| **Malicious uploader pushing unencrypted/abusive bytes to host disk** | Host-side Proof-of-Possession + RFC 9180 HPKE sealing in `LockedBuffer` RAM before disk write (`BKDTSEAL`); per-subnet `512 MiB` starter cap, `4`-account / `1%` (`32-512 MiB`) unbacked capsule cap, `256`-object / `64 KiB` dust cap, and `PeerRpcRateLimiter`. | Multi-subnet rented botnets and ASN diversity remain open for `v0.2.0`; use `friends_only` to restrict uploaders completely. |
+| **Malicious uploader pushing unencrypted/abusive bytes to host disk** | Host-side Proof-of-Possession + RFC 9180 HPKE sealing in `LockedBuffer` RAM before disk write (`BKDTSEAL`); reachability-gated per-subnet `64 MiB` starter cap (`v0.1.3` `/backdit/1.1.0` & `/backdit/placement-stream/1.1.0`), Intern `-25` instant SoftBan + prepaid credit slash + unconditional ban eviction, `4`-account / `1%` (`32-512 MiB`) unbacked capsule cap, `256`-object / `64 KiB` dust cap, and `PeerRpcRateLimiter`. | Multi-subnet rented botnets and ASN diversity remain open for `v0.2.0`; use `friends_only` to restrict uploaders completely. |
 | **Host silently discarding shards (lazy storage)** | Periodic `PlacementStreams` Merkle Proof-of-Storage (`64 KiB` block bytes + sibling proofs) + bounded full fetches (`-10` penalty + repair). | Transiently offline hosts are given `24h` (`Healthy`) grace before repair. |
 | **Local path leakage to P2P swarm** | `TABLE_LOCAL_SOURCES` is strictly local to `redb` and excluded from Recovery Capsules. | Local machine compromise exposes `metadata.redb` unless disk is encrypted (BitLocker/LUKS). |
 | **`download-local` overwriting Backdit config/keys** | Canonical prefix check blocks `data_dir`, `chunks_dir`, and config dir (`403 Forbidden`), plus `..` and overwrite guards. | Can still overwrite non-Backdit files if `overwrite = true` is explicitly passed. |

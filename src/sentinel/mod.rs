@@ -421,16 +421,18 @@ impl Sentinel {
             // P1-4: Per-cycle dedup set to prevent queuing the same file multiple times
             let mut repairs_queued_this_cycle: HashSet<uuid::Uuid> = HashSet::new();
 
-            // Daily: Run 1% sampled health check on all files
+            // Daily: Run 1% sampled health check on all files + bounded optimistic seeding
             if current_day > self.last_health_sample_day && routine_audits_allowed {
                 self.last_health_sample_day = current_day;
                 self.run_sampled_health_check(&mut repairs_queued_this_cycle, now)
                     .await;
+                self.run_optimistic_seeding(now).await;
             }
 
             // Run risk-based audits (Internship Program Phase 1)
             if routine_audits_allowed {
                 self.run_risk_based_audits(now).await;
+                self.run_open_mesh_diversity_rebalance(now).await;
             }
 
             // Check all peers for time-based offline bans

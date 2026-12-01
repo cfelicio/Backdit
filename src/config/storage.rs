@@ -16,16 +16,16 @@ pub(super) fn default_bootstrap_pool_basis_points() -> u16 {
     500
 }
 pub(super) fn default_max_bootstrap_debt_bytes() -> u64 {
-    512 * 1024 * 1024
+    64 * 1024 * 1024
 }
 pub(super) fn default_default_stripe_mib() -> u32 {
     crate::metadata::DEFAULT_STRIPE_MIB
 }
 pub(super) fn default_bootstrap_reclaim_threshold_bps() -> u16 {
-    8500
+    5000
 }
 pub(super) fn default_bootstrap_reclaim_target_bps() -> u16 {
-    7000
+    3000
 }
 pub(super) fn default_bootstrap_reclaim_idle_days() -> u32 {
     14

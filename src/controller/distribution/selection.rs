@@ -26,6 +26,57 @@ pub const DISCOVERY_EARLY_STOP_CAP: usize = 32;
 /// Hard per-stripe cap on hosts sharing any observed public IPv4 `/24` or IPv6 `/48`.
 pub const MAX_SHARDS_PER_PUBLIC_SUBNET: usize = 2;
 
+/// Mix discovery candidates 50/50 between peers in the same or adjacent coarse capacity tier
+/// (`S`/`M`/`L`/`XL`) and random general-swarm peers.
+pub(crate) fn mix_peers_by_capacity_tier(
+    peers: Vec<PeerId>,
+    local_tier: crate::network::pow::CapacityTier,
+    peer_tiers: &HashMap<PeerId, crate::network::pow::CapacityTier>,
+) -> Vec<PeerId> {
+    if peers.len() <= 1 || peer_tiers.is_empty() {
+        return peers;
+    }
+    let mut same_or_adjacent = Vec::new();
+    let mut other = Vec::new();
+    for peer in peers {
+        if peer_tiers
+            .get(&peer)
+            .is_some_and(|tier| local_tier.is_same_or_adjacent(*tier))
+        {
+            same_or_adjacent.push(peer);
+        } else {
+            other.push(peer);
+        }
+    }
+    let mut rng = rand::rng();
+    same_or_adjacent.shuffle(&mut rng);
+    other.shuffle(&mut rng);
+
+    let mut mixed = Vec::with_capacity(same_or_adjacent.len() + other.len());
+    let mut a = same_or_adjacent.into_iter();
+    let mut b = other.into_iter();
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) => {
+                mixed.push(x);
+                mixed.push(y);
+            }
+            (Some(x), None) => {
+                mixed.push(x);
+                mixed.extend(a);
+                break;
+            }
+            (None, Some(y)) => {
+                mixed.push(y);
+                mixed.extend(b);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    mixed
+}
+
 /// Input parameters for bounded candidate host selection.
 pub(crate) struct CandidateDiscoveryInput<'a> {
     pub local_peer: PeerId,
@@ -150,9 +201,18 @@ pub(super) struct RankedCandidate {
 /// and soft tenure (`successful_audits > 0`), enforcing at most `MAX_SHARDS_PER_PUBLIC_SUBNET`
 /// (`2`) shards per observed public IPv4 `/24` or IPv6 `/48` (bypassed for loopback/private
 /// prefixes when `allow_local_network = true`).
+#[cfg(test)]
 pub(super) fn rank_candidates_with_policy(
+    candidates: Vec<RankedCandidate>,
+    allow_local_network: bool,
+) -> Vec<HostEndpoint> {
+    rank_candidates_with_policy_and_overflow(candidates, allow_local_network, false)
+}
+
+pub(super) fn rank_candidates_with_policy_and_overflow(
     mut candidates: Vec<RankedCandidate>,
     allow_local_network: bool,
+    allow_subnet_overflow: bool,
 ) -> Vec<HostEndpoint> {
     // Shuffle before stable priority sort so equal-priority peers spread uniformly.
     candidates.shuffle(&mut rand::rng());
@@ -206,7 +266,35 @@ pub(super) fn rank_candidates_with_policy(
             }
         }
         let Some(pick_idx) = best_idx else {
-            break;
+            if !allow_subnet_overflow {
+                break;
+            }
+            // Alpha / private degraded fallback: maximize distinct subnets first, then allow
+            // remaining distinct eligible accounts even when fewer than 7 distinct /24 or /48
+            // subnets are reachable.
+            let mut overflow_idx: Option<usize> = None;
+            let mut overflow_tier = usize::MAX;
+            for (idx, candidate) in candidates.iter().enumerate() {
+                let tier = candidate
+                    .subnets
+                    .iter()
+                    .map(|prefix| *subnet_counts.get(prefix).unwrap_or(&0))
+                    .max()
+                    .unwrap_or(0);
+                if tier < overflow_tier {
+                    overflow_tier = tier;
+                    overflow_idx = Some(idx);
+                }
+            }
+            let Some(pick) = overflow_idx else {
+                break;
+            };
+            let chosen = candidates.remove(pick);
+            for prefix in chosen.subnets {
+                *subnet_counts.entry(prefix).or_insert(0) += 1;
+            }
+            ordered.push(chosen.host);
+            continue;
         };
         let chosen = candidates.remove(pick_idx);
         for prefix in chosen.subnets {
@@ -490,7 +578,11 @@ where
             successful_audits,
         });
     }
-    let hosts: Vec<HostEndpoint> = rank_candidates_with_policy(ranked, input.allow_local_network);
+    let hosts: Vec<HostEndpoint> = rank_candidates_with_policy_and_overflow(
+        ranked,
+        input.allow_local_network,
+        !input.enforce_distinct_accounts,
+    );
 
     // Retain all usable connected verified hosts for subsequent stripes in the same upload.
     if hosts.is_empty() {
@@ -596,6 +688,14 @@ impl Controller {
         banned_peers.extend(clients.unreachable_peers());
         let mut pool_closed_peers = self.network.pool_closed_peers().await;
         pool_closed_peers.extend(clients.pool_closed_peers());
+        let peer_tiers = self.network.peer_capacity_tiers().await;
+        let active_cfg = self.config.active();
+        let local_tier = crate::network::pow::CapacityTier::from_offered_gb(
+            active_cfg
+                .storage
+                .effective_offered_storage_gb(active_cfg.network.profile),
+        );
+        let connected_peers = mix_peers_by_capacity_tier(connected_peers, local_tier, &peer_tiers);
 
         let mut partner_peers = Vec::new();
         let mut partner_hints: HashMap<PeerId, Vec<String>> = HashMap::new();

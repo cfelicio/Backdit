@@ -333,14 +333,16 @@ impl Sentinel {
                                 client
                                     .get_verified(receipt, placement.source_hash)
                                     .await
-                                    .map(|_| ())
+                                    .map(|_| None)
                             }
-                            AuditVerification::MerkleOnly => client.audit(receipt).await,
+                            AuditVerification::MerkleOnly => {
+                                client.audit_with_notice(receipt).await
+                            }
                         };
 
                         out.touched_files.insert(placement.file_id);
                         match rpc_result {
-                            Ok(()) => {
+                            Ok(draining_deadline) => {
                                 let audited_bytes = match verification_type {
                                     AuditVerification::FullFetch => {
                                         metrics::inc_outbound_audit_passed();
@@ -355,6 +357,19 @@ impl Sentinel {
                                 };
                                 db.record_bilateral_traffic(host.account_id, 128, audited_bytes);
                                 audits_performed.fetch_add(1, Ordering::Relaxed);
+                                if let Some(deadline) = draining_deadline {
+                                    info!(
+                                        placement = %placement.id,
+                                        peer = ?hex::encode(&peer_id),
+                                        deadline,
+                                        "Risk audit: host advertised graceful Draining notice; queuing clean migration without penalty"
+                                    );
+                                    out.failed_stripes.insert((
+                                        placement.file_id,
+                                        placement.file_version_id,
+                                        placement.chunk_index as u32,
+                                    ));
+                                }
                             }
                             Err(ref err)
                                 if classify_audit_rpc_error(err) == AuditErrorClass::Unreachable =>
@@ -412,6 +427,9 @@ impl Sentinel {
                                     }
                                     AuditVerification::MerkleOnly => merkle_fail += 1,
                                 }
+                                // Cryptographic-failure credit slash: clamp partner's banked
+                                // prepaid credit to 0 so cheaters cannot spend prior credit.
+                                let _ = db.slash_partner_prepaid_credit(host.account_id, now);
                                 out.failed_placements.insert(placement.id);
                                 out.failed_stripes.insert((
                                     placement.file_id,

@@ -142,6 +142,17 @@ impl Controller {
         let mut journals = Vec::with_capacity(shards.len());
         let mut new_intents = Vec::new();
         let mut new_slots = Vec::new();
+        let mut used_counts: std::collections::HashMap<AccountId, usize> =
+            std::collections::HashMap::new();
+        for (_, row) in &existing {
+            if matches!(
+                row.state,
+                PlacementState::Pending | PlacementState::Committed
+            ) && let Some(host) = &row.host
+            {
+                *used_counts.entry(host.account_id).or_insert(0) += 1;
+            }
+        }
         for shard in &shards {
             self.check_transfer_running()?;
             let index = shard.shard_index as usize;
@@ -173,17 +184,26 @@ impl Controller {
                 }
                 Some(journal.id)
             } else {
-                let host = hosts
-                    .iter()
-                    .find(|host| {
-                        backup.policy == BackupPolicy::DegradedPrivate
-                            || !used.contains(&host.account)
-                    })
-                    .ok_or(ControllerError::InsufficientPeers {
-                        needed: TOTAL_SHARDS,
-                        have: used.len(),
-                    })?;
+                // Maximize distinct accounts & subnets first; in degraded policies
+                // (DegradedPrivate / DegradedAlpha), wrap round-robin across eligible hosts.
+                let host = if backup.policy == BackupPolicy::IndependentHosts {
+                    hosts.iter().find(|host| !used.contains(&host.account))
+                } else {
+                    hosts
+                        .iter()
+                        .find(|host| !used.contains(&host.account))
+                        .or_else(|| {
+                            hosts.iter().min_by_key(|host| {
+                                used_counts.get(&host.account).copied().unwrap_or(0)
+                            })
+                        })
+                }
+                .ok_or(ControllerError::InsufficientPeers {
+                    needed: TOTAL_SHARDS,
+                    have: used.len(),
+                })?;
                 used.insert(host.account);
+                *used_counts.entry(host.account).or_insert(0) += 1;
                 new_slots.push(journals.len());
                 new_intents.push(OwnerPlacementIntent {
                     file_id: file,
@@ -374,8 +394,15 @@ impl Controller {
                 .find(|host| {
                     !credit_banned.contains(&host.peer)
                         && !bootstrap_banned.contains(&host.peer)
-                        && (backup.policy == BackupPolicy::DegradedPrivate
-                            || !used_accounts.contains(&host.account))
+                        && !used_accounts.contains(&host.account)
+                })
+                .or_else(|| {
+                    (backup.policy != BackupPolicy::IndependentHosts).then(|| {
+                        candidates.iter().find(|host| {
+                            !credit_banned.contains(&host.peer)
+                                && !bootstrap_banned.contains(&host.peer)
+                        })
+                    })?
                 })
                 .copied()
         };

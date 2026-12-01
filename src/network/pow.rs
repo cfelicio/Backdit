@@ -4,7 +4,63 @@ use libp2p::PeerId;
 use sha2::{Digest, Sha256};
 
 /// Agent version prefix for Identify protocol.
-pub const AGENT_VERSION_PREFIX: &str = "backdit/1.0.0";
+pub const AGENT_VERSION_PREFIX: &str = "backdit/1.1.0";
+
+/// Coarse storage capacity band advertised in Identify (`;tier=S|M|L|XL`) for 50/50 tier sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CapacityTier {
+    /// `< 100 GiB`
+    Small,
+    /// `100 GiB .. 1000 GiB`
+    Medium,
+    /// `1 TiB .. 4 TiB`
+    Large,
+    /// `>= 4 TiB`
+    XLarge,
+}
+
+impl CapacityTier {
+    pub fn from_offered_gb(offered_gb: u64) -> Self {
+        if offered_gb < 100 {
+            Self::Small
+        } else if offered_gb < 1_000 {
+            Self::Medium
+        } else if offered_gb < 4_000 {
+            Self::Large
+        } else {
+            Self::XLarge
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "S",
+            Self::Medium => "M",
+            Self::Large => "L",
+            Self::XLarge => "XL",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "S" => Some(Self::Small),
+            "M" => Some(Self::Medium),
+            "L" => Some(Self::Large),
+            "XL" => Some(Self::XLarge),
+            _ => None,
+        }
+    }
+
+    pub fn is_same_or_adjacent(self, other: Self) -> bool {
+        let rank = |t: Self| match t {
+            Self::Small => 0i8,
+            Self::Medium => 1,
+            Self::Large => 2,
+            Self::XLarge => 3,
+        };
+        (rank(self) - rank(other)).abs() <= 1
+    }
+}
 
 /// Count the number of leading zero bits in a byte slice.
 #[inline]
@@ -134,7 +190,8 @@ pub fn format_agent_version_with_storage(
     )
 }
 
-/// Format the agent version string including storage mode (`;storage=0`) and bootstrap pool status (`;pool=open|closed`).
+/// Format the agent version string including storage mode (`;storage=0`), bootstrap pool status (`;pool=open|closed`),
+/// and optional coarse capacity tier (`;tier=S|M|L|XL`).
 pub fn format_agent_version_with_storage_and_pool(
     nonce: u64,
     build_hash: Option<&str>,
@@ -142,6 +199,26 @@ pub fn format_agent_version_with_storage_and_pool(
     provenance_sha256: Option<&str>,
     zero_storage: bool,
     pool_open: bool,
+) -> String {
+    format_agent_version_with_storage_pool_and_tier(
+        nonce,
+        build_hash,
+        provenance_hex,
+        provenance_sha256,
+        zero_storage,
+        pool_open,
+        None,
+    )
+}
+
+pub fn format_agent_version_with_storage_pool_and_tier(
+    nonce: u64,
+    build_hash: Option<&str>,
+    provenance_hex: Option<&str>,
+    provenance_sha256: Option<&str>,
+    zero_storage: bool,
+    pool_open: bool,
+    capacity_tier: Option<CapacityTier>,
 ) -> String {
     let mut version = format!("{};pow={}", AGENT_VERSION_PREFIX, nonce);
     if let Some(hash) = build_hash
@@ -164,6 +241,9 @@ pub fn format_agent_version_with_storage_and_pool(
     }
     if zero_storage {
         version.push_str(";storage=0");
+    } else if let Some(tier) = capacity_tier {
+        version.push_str(";tier=");
+        version.push_str(tier.as_str());
     }
     version.push_str(if pool_open && !zero_storage {
         ";pool=open"
@@ -171,6 +251,11 @@ pub fn format_agent_version_with_storage_and_pool(
         ";pool=closed"
     });
     version
+}
+
+/// Parse coarse capacity tier (`;tier=S|M|L|XL`) from an Identify agent version string.
+pub fn parse_capacity_tier(agent_version: &str) -> Option<CapacityTier> {
+    parse_agent_field(agent_version, "tier").and_then(CapacityTier::parse)
 }
 
 /// Parse whether the peer advertised pure zero-storage (`;storage=0`) routing/bootstrap mode.

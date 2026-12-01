@@ -4,6 +4,31 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-01
+
+### Breaking (Pre-Launch Alpha Schema & Wire Bump)
+- **`redb` metadata schema bumped (`METADATA_SCHEMA_VERSION = 1 -> 2`):** Added v0.1.3 availability, eviction cooldown, and graceful draining fields directly to `PeerStats`, `BilateralAccountLedger`, and `HostedPlacementRecord`. Opening an older `v0.1.2` database now fails fast with an actionable alpha-reset error instead of a raw `postcard` decode error. Existing `config.toml` files remain compatible via `#[serde(default)]`.
+- **Wire protocol bumped (`1.0.0 -> 1.1.0`):** Bumped Kademlia/Identify `PROTOCOL_ID` to `"/backdit/1.1.0"`, Identify `AGENT_VERSION_PREFIX` to `"backdit/1.1.0"` (adding coarse capacity-tier advertisement `;tier=S|M|L|XL`), and `PlacementStreams` `STREAM_PROTOCOL` to `"/backdit/placement-stream/1.1.0"` (adding `draining_deadline: Option<u64>` to `ResponseOperation::Audit`).
+
+### Added
+- **Hardened Bilateral Economy (`P7-FINAL`):**
+  - **Reachability-gated `64 MiB` starter pool & strict pool isolation:** Lowered default `max_bootstrap_debt_bytes` from `512 MiB` to `64 MiB` (enforced per account and per public `/24` IPv4 or `/48` IPv6 subnet), gated unbacked starter loans on verified direct reachability, non-zero offered storage, and `!evicted_for_non_recip` (`0 MiB` for relayed-only or zero-storage peers; Recovery Capsules remain exempt within their bounded budget), and isolated `bootstrap_debt_bytes` strictly to `bytes_stored_by_peer == 0` so reciprocating partners never spill into the 5% starter pool when multipliers taper or availability dips.
+  - **Audit-linked economy & rolling availability gate:** Added 30-attempt sliding audit availability tracking on `PeerStats` (transient `Unreachable` timeouts lower rolling availability without `-10`/`-25` score penalties), Intern (`< 20` passes) `-25` instant `SoftBan` on cryptographic proof failure, inbound `Store` rejection for cryptographically banned peers, offline GiB-hour prepaid credit accrual freeze, cryptographic-failure prepaid credit slash (`balance_byte_seconds < 0 -> 0`), and `evicted_for_non_recip` post-eviction cooldown until reciprocity resumes.
+  - **Uptime-gated elastic surplus multiplier (`40% -> 75%` taper):** Stepped `1.0x / 1.5x / 2.5x / 3.5x` multiplier on `bytes_stored_by_peer` unlocked only when `bytes_stored_by_peer > 0`, `score >= 0`, `failed_audits == 0`, and `availability >= 0.80`, tapering linearly to `1.0x` across `40%–75%` usable host disk.
+  - **Two-tier starter GC & two-phase `72h` graceful surplus draining:** Unconditional cryptographic-ban eviction; two-tier zero-reciprocity starter GC (`50% -> 30%` pressure reclaim at `30d` + unconditional `60d` expiry); and two-phase `72h` graceful draining on surplus shards above `1:1 + prepaid` triggered by `85% -> 78%` disk hysteresis OR partner rolling availability `< 0.70` (with `>= 5` probes), rate-limited to `2%/day` (min `1` shard) after `72h` or `>= 90%` disk while strictly protecting `1:1` symmetric shards, net creditors, `gc_exempt` trusted accounts, and Recovery Capsules. Sentinel migrates `Draining` shards cleanly (preferring local source + normal `Delete`) without host audit penalties.
+  - **Optimistic seeding & 50/50 capacity-tier sampling:** Added bounded daily optimistic seeding (Open mode, max `2` healthy `14/14` stripes/day, preserving `13` established shards) and 50/50 same/adjacent capacity-tier + random swarm candidate mixing.
+  - **Ledger telemetry in API & Web UI:** Enriched `GET /api/v1/ledgers` with `availability`, `availability_samples`, `elastic_multiplier`, `evicted_for_non_recip`, and `draining_shards` and displayed them in the Web UI Ledgers table.
+- **Public Mesh Alpha Degraded Mode (`allow_degraded_open_mesh`):** Added live-reloadable `network.allow_degraded_open_mesh` (`BACKDIT_ALLOW_DEGRADED_OPEN_MESH`, default `true`), `BackupPolicy::DegradedAlpha`, round-robin shard placement when `< 14` hosts are reachable in Open mode, background diversity rebalancing (`run_open_mesh_diversity_rebalance`) with automatic promotion to `IndependentHosts` once all stripes reach 14 distinct hosts, and clean amber UI status without false repair alarms.
+- **Standalone Windows static CRT & third-party notices:** Added `.cargo/config.toml` with `-C target-feature=+crt-static` for `x86_64-pc-windows-msvc` (zero `vcruntime140.dll` dependency), generated `THIRD_PARTY_NOTICES.txt` bundled into release archives and Docker images, and added `256 MiB` `memlock` ulimit to `docker-compose.yml`.
+
+### Changed
+- **Audit-based upload verification (`store_and_verify`):** Replaced 100% full-shard read-back after upload with signed `StorageReceipt` binding verification plus a single random `64 KiB` Merkle block audit challenge, eliminating 2x upload WAN amplification.
+- **Bootnode DHT server lock-in & AutoNAT hysteresis:** Locked `NetworkProfile::Bootstrap` permanently to `KadMode::Server` (reporting `dht_mode = "full"` / `nat_status = "public"` with routable external addresses and skipping relay reservations), and added distinct-peer AutoNAT hysteresis (`NatHysteresis`) for Desktop/Seed nodes.
+- **Friends-Only bootnode relay exemption:** Exempted explicitly configured `bootnode_peers` from `FriendsOnly` connection drops so NAT'd friends can use Circuit Relay v2 signaling and DCUtR hole punching while keeping placement streams and storage admission strictly restricted to `trusted_peers`.
+
+### Security
+- **Resolved `RUSTSEC-2026-0626` (`snow`):** Updated `snow` `0.10.0 -> 0.10.3` (with `curve25519-dalek` `5.1.0`) and `sha2` `0.11.2 -> 0.11.3` (yanked); `cargo deny check` passes with zero advisory ignores.
+
 ## [0.1.2] - 2026-11-29
 
 ### Added

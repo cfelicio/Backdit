@@ -9,6 +9,8 @@ interface NetworkSettingsTabProps {
     setNetworkMode: (val: NetworkMode) => void;
     allowDegradedBackups: boolean;
     setAllowDegradedBackups: (val: boolean) => void;
+    allowDegradedOpenMesh: boolean;
+    setAllowDegradedOpenMesh: (val: boolean) => void;
     enableIpv6: boolean;
     setEnableIpv6: (val: boolean) => void;
     enableUpnp: boolean;
@@ -66,6 +68,8 @@ export function NetworkSettingsTab({
     setNetworkMode,
     allowDegradedBackups,
     setAllowDegradedBackups,
+    allowDegradedOpenMesh,
+    setAllowDegradedOpenMesh,
     enableIpv6,
     setEnableIpv6,
     enableUpnp,
@@ -167,6 +171,27 @@ export function NetworkSettingsTab({
                         Requires friends-only mode. Allows backups with fewer than 14 distinct hosts.
                     </p>
                 </div>
+            </div>
+
+            <div className="p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-lg space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                    <span className="text-sm font-medium inline-flex items-center gap-1.5 flex-wrap">
+                        Allow Degraded Public Uploads (Alpha)
+                        {isLocked('allow_degraded_open_mesh') && <EnvBadge />}
+                    </span>
+                    <button
+                        type="button"
+                        disabled={networkMode !== 'open' || isLocked('allow_degraded_open_mesh')}
+                        onClick={() => setAllowDegradedOpenMesh(!allowDegradedOpenMesh)}
+                        className={`toggle ${allowDegradedOpenMesh && networkMode === 'open' ? 'active' : ''} ${networkMode !== 'open' || isLocked('allow_degraded_open_mesh') ? 'opacity-50' : ''}`}
+                        role="switch"
+                        aria-checked={allowDegradedOpenMesh && networkMode === 'open'}
+                        aria-label="Allow Degraded Public Uploads (Alpha)"
+                    />
+                </div>
+                <p className="text-xs text-amber-200/90">
+                    Alpha convenience while the public mesh grows past 14 nodes: maximizes distinct hosts and subnets first, then wraps round-robin across available eligible peers and rebalances in the background as new peers join. Disable for strict 14-host fault isolation.
+                </p>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

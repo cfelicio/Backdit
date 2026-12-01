@@ -94,11 +94,21 @@ impl DurabilityFacts {
         facts.policy = Some(match policy {
             BackupPolicy::IndependentHosts => "independent_hosts",
             BackupPolicy::DegradedPrivate => "degraded_private",
+            BackupPolicy::DegradedAlpha => "degraded_alpha",
         });
         facts.reason = if empty {
             "Empty file: no remote data shards are required".into()
         } else if durable {
             "All stripes were verified on 14 independent host accounts; account diversity does not prove physical topology diversity".into()
+        } else if minimum >= crate::config::TOTAL_SHARDS && policy == BackupPolicy::DegradedPrivate
+        {
+            format!(
+                "All {minimum}/14 pieces verified across {domains} private hosts (fewer than 14 distinct hosts configured)."
+            )
+        } else if minimum >= crate::config::TOTAL_SHARDS && policy == BackupPolicy::DegradedAlpha {
+            format!(
+                "All {minimum}/14 pieces verified across {domains} hosts (alpha small-swarm mode). Background diversity rebalance will spread shards as more peers join."
+            )
         } else if reconstructable {
             format!(
                 "Safe to restore: {minimum}/14 pieces verified across {domains} hosts (requires 8). Sentinel repair is queued to restore full 14/14 redundancy."
@@ -109,6 +119,16 @@ impl DurabilityFacts {
             )
         };
         facts
+    }
+
+    /// Returns `true` when all 14/14 shards are intact under an intentional small-swarm policy
+    /// (`DegradedPrivate` or `DegradedAlpha`), so UI alarm badges and integrity error counters do
+    /// not treat it as an active repair failure.
+    pub(crate) fn is_intentional_small_swarm(&self) -> bool {
+        self.state == DurabilityState::Degraded
+            && self.min_reachable_shards.unwrap_or(0) as usize >= crate::config::TOTAL_SHARDS
+            && (self.min_independent_hosts.unwrap_or(0) as usize) < crate::config::TOTAL_SHARDS
+            && matches!(self.policy, Some("degraded_private" | "degraded_alpha"))
     }
 
     pub(crate) fn committed_unverified(
@@ -123,6 +143,7 @@ impl DurabilityFacts {
         facts.policy = policy.map(|p| match p {
             BackupPolicy::IndependentHosts => "independent_hosts",
             BackupPolicy::DegradedPrivate => "degraded_private",
+            BackupPolicy::DegradedAlpha => "degraded_alpha",
         });
         facts.reason = if min_committed_hosts >= crate::config::TOTAL_SHARDS {
             format!(
@@ -371,7 +392,7 @@ impl Controller {
         let mut weakest_file_id: Option<String> = None;
         let mut weakest_chunk_shards: Option<u8> = None;
 
-        let mut live_observed: Vec<(Uuid, u8, DurabilityState)> = Vec::new();
+        let mut live_observed: Vec<(Uuid, u8, DurabilityState, bool)> = Vec::new();
         {
             let cache = self
                 .durability
@@ -387,21 +408,27 @@ impl Controller {
                         .facts
                         .min_reachable_shards
                         .unwrap_or(crate::config::TOTAL_SHARDS as u8);
-                    live_observed.push((file_id, min_s, entry.facts.state));
+                    live_observed.push((
+                        file_id,
+                        min_s,
+                        entry.facts.state,
+                        entry.facts.is_intentional_small_swarm(),
+                    ));
                 }
             }
         }
 
         if !live_observed.is_empty() {
-            live_observed.sort_by_key(|(id, _, _)| *id);
-            let ids: Vec<Uuid> = live_observed.iter().map(|(id, _, _)| *id).collect();
+            live_observed.sort_by_key(|(id, _, _, _)| *id);
+            let ids: Vec<Uuid> = live_observed.iter().map(|(id, _, _, _)| *id).collect();
             let existing = self.db.existing_file_ids(&ids).unwrap_or_default();
-            for (file_id, min_s, state) in live_observed {
+            for (file_id, min_s, state, intentional_small_swarm) in live_observed {
                 if !existing.contains(&file_id) {
                     continue;
                 }
                 match state {
                     DurabilityState::Durable => durable_files += 1,
+                    DurabilityState::Degraded if intentional_small_swarm => durable_files += 1,
                     DurabilityState::Degraded => degraded_files += 1,
                     DurabilityState::Unavailable => unavailable_files += 1,
                     DurabilityState::Unknown => {}

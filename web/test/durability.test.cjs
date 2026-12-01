@@ -115,3 +115,42 @@ test('active durable, degraded, and unavailable states map accurately and expire
   assert.equal(expired.badgeClass, 'badge-neutral');
   assert.equal(expired.isAwaitingAudit, true);
 });
+
+test('intentional small-swarm policies with 14/14 pieces keep amber badge without repair alarm label', () => {
+  const nowSec = 1_700_000_000;
+  const privateSmall = classifyFileDurability(
+    {
+      state: 'degraded',
+      min_reachable_shards: 14,
+      min_independent_hosts: 4,
+      total_chunks: 1,
+      total_shards: 14,
+      observed_at: nowSec - 60,
+      valid_for_secs: 900,
+      policy: 'degraded_private',
+      reason: 'All 14/14 pieces verified across 4 private hosts.',
+    },
+    nowSec * 1000
+  );
+  assert.equal(privateSmall.label, 'Private');
+  assert.equal(privateSmall.badgeClass, 'badge-warning');
+  assert.equal(privateSmall.dotClass, 'warn');
+
+  const alphaSmall = classifyFileDurability(
+    {
+      state: 'degraded',
+      min_reachable_shards: 14,
+      min_independent_hosts: 6,
+      total_chunks: 1,
+      total_shards: 14,
+      observed_at: nowSec - 60,
+      valid_for_secs: 900,
+      policy: 'degraded_alpha',
+      reason: 'All 14/14 pieces verified across 6 hosts (alpha small-swarm mode).',
+    },
+    nowSec * 1000
+  );
+  assert.equal(alphaSmall.label, 'Alpha Mesh');
+  assert.equal(alphaSmall.badgeClass, 'badge-warning');
+  assert.equal(alphaSmall.dotClass, 'warn');
+});

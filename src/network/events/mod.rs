@@ -13,7 +13,7 @@ use libp2p::{
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use crate::config::{BuildHashPolicy, NetworkMode};
+use crate::config::{BuildHashPolicy, NetworkMode, NetworkProfile};
 use crate::metadata::MetadataDb;
 
 use crate::network::behaviour::{BackditBehaviour, BackditBehaviourEvent};
@@ -50,6 +50,150 @@ pub struct EventHandlerContext<'a> {
     pub loopback_peers: &'a HashSet<PeerId>,
     pub pow_verified_peers: &'a mut HashSet<PeerId>,
     pub upnp_unavailable_logged: &'a mut bool,
+    pub nat_hysteresis: &'a mut NatHysteresis,
+}
+
+/// Effective NAT reachability state after applying profile lock-in and small-swarm hysteresis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectiveNatStatus {
+    Unknown,
+    Public,
+    Private,
+}
+
+/// Stabilizes AutoNAT transitions:
+/// - `NetworkProfile::Bootstrap`: permanently locked to `KadMode::Server`, ignores `Private`
+///   demotions, and reports `dht_mode = "full"` whenever routable external addresses are configured.
+/// - `Desktop`/`Seed`: requires consecutive failures across distinct peers before demoting from
+///   `Public` to `Private`, and honors confirmed explicit `external_addresses` or bootnode
+///   dial-back probes so port-forwarded nodes stop bouncing in 3–4 peer swarms.
+#[derive(Clone, Debug)]
+pub struct NatHysteresis {
+    profile: NetworkProfile,
+    has_explicit_external: bool,
+    effective: EffectiveNatStatus,
+    private_failure_peers: HashSet<PeerId>,
+}
+
+impl NatHysteresis {
+    pub fn new(profile: NetworkProfile, has_explicit_external: bool) -> Self {
+        let effective = if has_explicit_external {
+            EffectiveNatStatus::Public
+        } else {
+            EffectiveNatStatus::Unknown
+        };
+        Self {
+            profile,
+            has_explicit_external,
+            effective,
+            private_failure_peers: HashSet::new(),
+        }
+    }
+
+    pub fn is_bootstrap(&self) -> bool {
+        self.profile == NetworkProfile::Bootstrap
+    }
+
+    pub fn effective_status(&self) -> EffectiveNatStatus {
+        self.effective
+    }
+
+    pub fn effective_nat_str(&self) -> &'static str {
+        match self.effective {
+            EffectiveNatStatus::Public => "public",
+            EffectiveNatStatus::Private => "private",
+            EffectiveNatStatus::Unknown => "unknown",
+        }
+    }
+
+    pub fn effective_dht_mode(
+        &self,
+        has_routable_external: bool,
+        has_connected_peers: bool,
+    ) -> &'static str {
+        if self.is_bootstrap() && (has_routable_external || self.has_explicit_external) {
+            return "full";
+        }
+        match self.effective {
+            EffectiveNatStatus::Public => "full",
+            EffectiveNatStatus::Private => "partial",
+            EffectiveNatStatus::Unknown => {
+                if has_routable_external {
+                    "full"
+                } else if has_connected_peers {
+                    "partial"
+                } else {
+                    "unknown"
+                }
+            }
+        }
+    }
+
+    /// Record a successful AutoNAT outbound dial-back probe from a remote peer.
+    /// Returns `true` if the node transitioned into `Public`.
+    pub fn on_probe_success(&mut self) -> bool {
+        self.private_failure_peers.clear();
+        let promoted = self.effective != EffectiveNatStatus::Public;
+        self.effective = EffectiveNatStatus::Public;
+        promoted
+    }
+
+    /// Record a failed AutoNAT outbound dial-back probe from a specific remote peer.
+    pub fn on_probe_failure(&mut self, peer: PeerId) {
+        if !self.is_bootstrap() {
+            self.private_failure_peers.insert(peer);
+        }
+    }
+
+    /// Record a routable UPnP external address mapping.
+    pub fn on_upnp_external(&mut self) {
+        self.private_failure_peers.clear();
+        self.effective = EffectiveNatStatus::Public;
+    }
+
+    /// Apply a libp2p AutoNAT `StatusChanged` event and return whether the node should demote
+    /// to `KadMode::Client` / private NAT mode (`true` means demote to Private).
+    pub fn on_status_changed(
+        &mut self,
+        new: &autonat::NatStatus,
+        routable_public: bool,
+    ) -> EffectiveNatStatus {
+        if self.is_bootstrap() {
+            if (matches!(new, autonat::NatStatus::Public(_)) && routable_public)
+                || self.has_explicit_external
+            {
+                self.effective = EffectiveNatStatus::Public;
+            }
+            return self.effective;
+        }
+
+        match new {
+            autonat::NatStatus::Public(_) => {
+                if routable_public {
+                    self.private_failure_peers.clear();
+                    self.effective = EffectiveNatStatus::Public;
+                }
+            }
+            autonat::NatStatus::Private => {
+                let required_distinct_failures = if self.has_explicit_external {
+                    3
+                } else if self.effective == EffectiveNatStatus::Public {
+                    2
+                } else {
+                    0
+                };
+                if self.private_failure_peers.len() >= required_distinct_failures {
+                    self.effective = EffectiveNatStatus::Private;
+                }
+            }
+            autonat::NatStatus::Unknown => {
+                if self.has_explicit_external {
+                    self.effective = EffectiveNatStatus::Public;
+                }
+            }
+        }
+        self.effective
+    }
 }
 
 /// Maximum distinct peers accepted per public `/24` or `/48` into Kademlia routing buckets.
@@ -162,6 +306,7 @@ pub struct BuildHashState {
     reliable_peer_saved: HashMap<PeerId, (u64, Vec<Multiaddr>)>,
     zero_storage_peers: HashSet<PeerId>,
     pool_closed_peers: HashSet<PeerId>,
+    peer_capacity_tiers: HashMap<PeerId, crate::network::pow::CapacityTier>,
     latest_bootnode_version: Option<(u64, u64, u64)>,
 }
 
@@ -233,6 +378,22 @@ impl BuildHashState {
 
     pub fn pool_closed_peers(&self) -> HashSet<PeerId> {
         self.pool_closed_peers.clone()
+    }
+
+    pub fn record_peer_capacity_tier(
+        &mut self,
+        peer_id: PeerId,
+        tier: Option<crate::network::pow::CapacityTier>,
+    ) {
+        if let Some(tier) = tier {
+            self.peer_capacity_tiers.insert(peer_id, tier);
+        } else {
+            self.peer_capacity_tiers.remove(&peer_id);
+        }
+    }
+
+    pub fn peer_capacity_tiers(&self) -> HashMap<PeerId, crate::network::pow::CapacityTier> {
+        self.peer_capacity_tiers.clone()
     }
 
     /// Record a SemVer `crate_version` advertised by a configured bootnode.
@@ -333,6 +494,7 @@ mod tests {
         let mut kad_subnet_guard = KademliaSubnetGuard::default();
         let mut pow_verified_peers = HashSet::new();
         let mut upnp_unavailable_logged = false;
+        let mut nat_hysteresis = NatHysteresis::new(NetworkProfile::Desktop, false);
 
         let mut ctx = EventHandlerContext {
             pow_difficulty: 8,
@@ -352,6 +514,7 @@ mod tests {
             loopback_peers: &loopback_peers,
             pow_verified_peers: &mut pow_verified_peers,
             upnp_unavailable_logged: &mut upnp_unavailable_logged,
+            nat_hysteresis: &mut nat_hysteresis,
         };
 
         let p1 = PeerId::random();
@@ -449,6 +612,7 @@ mod tests {
         let mut kad_subnet_guard = KademliaSubnetGuard::default();
         let mut pow_verified_peers = HashSet::new();
         let mut upnp_unavailable_logged = false;
+        let mut nat_hysteresis = NatHysteresis::new(NetworkProfile::Desktop, false);
 
         let mut ctx = EventHandlerContext {
             pow_difficulty: 8,
@@ -468,6 +632,7 @@ mod tests {
             loopback_peers: &loopback_peers,
             pow_verified_peers: &mut pow_verified_peers,
             upnp_unavailable_logged: &mut upnp_unavailable_logged,
+            nat_hysteresis: &mut nat_hysteresis,
         };
 
         let remote_kp = libp2p::identity::Keypair::generate_ed25519();
@@ -536,5 +701,55 @@ mod tests {
             }
         }
         assert!(in_kad_after.contains(&remote_peer));
+    }
+
+    #[test]
+    fn bootstrap_nat_hysteresis_locks_server_and_reports_full_dht() {
+        let mut h = NatHysteresis::new(NetworkProfile::Bootstrap, true);
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+        assert_eq!(h.effective_dht_mode(true, false), "full");
+
+        // AutoNAT Private demotions and probe errors must never demote Bootstrap nodes.
+        h.on_probe_failure(PeerId::random());
+        h.on_probe_failure(PeerId::random());
+        h.on_probe_failure(PeerId::random());
+        let after = h.on_status_changed(&autonat::NatStatus::Private, false);
+        assert_eq!(after, EffectiveNatStatus::Public);
+        assert_eq!(h.effective_nat_str(), "public");
+        assert_eq!(h.effective_dht_mode(true, true), "full");
+    }
+
+    #[test]
+    fn desktop_nat_hysteresis_requires_distinct_peer_failures_before_demoting_public() {
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, true);
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+
+        let p1 = PeerId::random();
+        let p2 = PeerId::random();
+        let p3 = PeerId::random();
+
+        // Repeated failures from the same peer or < 3 distinct peers hold Public when explicit external_addresses set.
+        h.on_probe_failure(p1);
+        h.on_probe_failure(p1);
+        assert_eq!(
+            h.on_status_changed(&autonat::NatStatus::Private, false),
+            EffectiveNatStatus::Public
+        );
+        h.on_probe_failure(p2);
+        assert_eq!(
+            h.on_status_changed(&autonat::NatStatus::Private, false),
+            EffectiveNatStatus::Public
+        );
+
+        // 3rd distinct peer failure allows demotion.
+        h.on_probe_failure(p3);
+        assert_eq!(
+            h.on_status_changed(&autonat::NatStatus::Private, false),
+            EffectiveNatStatus::Private
+        );
+
+        // A dial-back probe success immediately promotes back to Public and resets failure count.
+        assert!(h.on_probe_success());
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
     }
 }

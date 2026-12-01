@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.2`)
+# Backdit Quickstart & Backup Workflows (`v0.1.3`)
 
 Backdit is a single self-contained binary with an embedded Web UI.
 
@@ -143,16 +143,16 @@ In the Web UI (`http://127.0.0.1:9011`):
 
 ---
 
-## 4. Setting Up a `Friends-Only` Mesh
+## 4. Setting Up a `Friends-Only` Private Mesh
 
-Since public `open` mode requires `14` independent host accounts, a `friends_only` circle is the fastest way to run reliable backups among machines you and your friends control.
+A `friends_only` private mesh is ideal when you want strict private backups among machines you and your friends control (explicitly configured `bootnodes` are still allowed for Circuit Relay v2 signaling/hole punching, while shard hosting and placement remain restricted to `friends`). You can supply bootnode multiaddresses at any time via `--bootnodes`, `BACKDIT_BOOTNODES`, `config.toml` (`[network].bootnodes`), or the Web UI Setup Wizard.
 
 1. On each node, run `backdit status` (or check the Web UI Dashboard) to get its `Peer ID` (`12D3KooW...`) and listening multiaddr (`/ip4/<IP>/tcp/9010/p2p/<PeerId>` or `/dns/<host>/udp/9010/quic-v1/p2p/<PeerId>`).
-2. Edit `config.toml` on every node in the circle (or configure in **Settings -> Network**):
+2. Edit `config.toml` on every node in the private mesh (or configure in **Settings -> Network**):
    ```toml
    [network]
    mode = "friends_only"
-   # Set to true ONLY if your private circle has fewer than 14 independent machines:
+   # Set to true ONLY if your private mesh has fewer than 14 independent machines:
    allow_degraded_backups = true
    bootnodes = [
      "/dns/friend-a.example.com/tcp/9010/p2p/12D3KooW...",
@@ -166,7 +166,7 @@ Since public `open` mode requires `14` independent host accounts, a `friends_onl
    ```
 3. Restart `backdit daemon` so all nodes pick up the updated `friends_only` allowlist.
    - If you have `14+` distinct machines/accounts, keep `allow_degraded_backups = false` for full independent-host `8+6` durability.
-   - With fewer than `14` machines, `allow_degraded_backups = true` permits repeated hosts within the mesh and reports the resulting lower fault tolerance in the UI as Degraded.
+   - With fewer than `14` machines, `allow_degraded_backups = true` permits repeated hosts within the private mesh and reports the resulting lower fault tolerance honestly in the UI.
 4. *(Optional)* Grant asymmetric hosting quotas to explicitly trusted family or backup accounts with `[[economy.trusted_accounts]]` (kept strictly separate from `[network].friends` peering allowlists):
    ```toml
    [[economy.trusted_accounts]]
@@ -199,7 +199,7 @@ If your machine or drive fails completely, you can recover your backed-up files 
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.2"}
+  # {"profile":"desktop","status":"ok","version":"0.1.3"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash

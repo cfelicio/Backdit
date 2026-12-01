@@ -27,6 +27,9 @@ pub enum HostedPlacementState {
 pub struct HostedPlacementRecord {
     pub receipt: StorageReceipt,
     pub state: HostedPlacementState,
+    /// Optional Unix timestamp deadline when this surplus shard entered graceful `Draining`
+    /// (72h grace period before rate-limited forced eviction).
+    pub draining_deadline: Option<u64>,
 }
 impl HostedPlacementRecord {
     pub fn validate(&self) -> Result<(), MetadataError> {
@@ -80,6 +83,7 @@ impl MetadataDb {
         let candidate = HostedPlacementRecord {
             receipt,
             state: HostedPlacementState::Prepared,
+            draining_deadline: None,
         };
         let mut transaction = self.begin_write_critical()?;
         transaction.set_durability(Durability::Immediate)?;
@@ -131,6 +135,7 @@ impl MetadataDb {
             HostedPlacementRecord {
                 receipt,
                 state: HostedPlacementState::Prepared,
+                draining_deadline: None,
             },
         )
     }
@@ -151,6 +156,7 @@ impl MetadataDb {
             HostedPlacementRecord {
                 receipt: expected.receipt.clone(),
                 state: HostedPlacementState::Committed,
+                draining_deadline: expected.draining_deadline,
             },
         )
     }
@@ -240,6 +246,7 @@ impl MetadataDb {
             HostedPlacementRecord {
                 receipt: expected.receipt.clone(),
                 state: HostedPlacementState::Deleted,
+                draining_deadline: None,
             },
         )
     }
@@ -259,8 +266,52 @@ impl MetadataDb {
             HostedPlacementRecord {
                 receipt: expected.receipt.clone(),
                 state: HostedPlacementState::Evicted,
+                draining_deadline: None,
             },
         )
+    }
+
+    /// Mark a `Committed` hosted placement as `Draining` with a graceful eviction deadline.
+    /// Returns `Ok(true)` if the deadline was newly set (idempotent if already draining).
+    pub fn mark_hosted_placement_draining(
+        &self,
+        id: PlacementId,
+        deadline: u64,
+    ) -> Result<bool, MetadataError> {
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        let mut changed = false;
+        {
+            let mut table = transaction.open_table(TABLE_HOST_PLACEMENTS)?;
+            let existing = table
+                .get(id.as_bytes().as_slice())?
+                .map(|value| decode_record(value.value(), id))
+                .transpose()?;
+            if let Some(mut record) = existing
+                && record.state == HostedPlacementState::Committed
+                && record.draining_deadline.is_none()
+            {
+                record.draining_deadline = Some(deadline);
+                table.insert(id.as_bytes().as_slice(), serialize(&record)?.as_slice())?;
+                changed = true;
+            }
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
+    /// Count currently `Committed` placements marked `Draining` per owner account.
+    pub fn draining_hosted_counts_by_owner(
+        &self,
+    ) -> Result<std::collections::HashMap<AccountId, usize>, MetadataError> {
+        let mut counts = std::collections::HashMap::new();
+        for record in self.list_hosted_placements()? {
+            if record.state == HostedPlacementState::Committed && record.draining_deadline.is_some()
+            {
+                *counts.entry(record.receipt.owner_account_id).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
     }
 
     /// Prune `Evicted` tombstones older than `retention_secs` so `TABLE_HOST_PLACEMENTS`

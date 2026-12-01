@@ -64,6 +64,7 @@ export function Settings({ onSignOut }: SettingsProps) {
     // Network & Peers
     const [networkMode, setNetworkMode] = useState<NetworkMode>('open');
     const [allowDegradedBackups, setAllowDegradedBackups] = useState(false);
+    const [allowDegradedOpenMesh, setAllowDegradedOpenMesh] = useState(true);
     const [port, setPort] = useState(9010);
     const [apiPort, setApiPort] = useState(9011);
     const [enableIpv6, setEnableIpv6] = useState(true);
@@ -122,6 +123,7 @@ export function Settings({ onSignOut }: SettingsProps) {
         setRestartRequired(cfg.restart_required ?? false);
         setNetworkMode(cfg.network.mode || 'open');
         setAllowDegradedBackups(cfg.network.allow_degraded_backups ?? false);
+        setAllowDegradedOpenMesh(cfg.network.allow_degraded_open_mesh ?? true);
         setPort(cfg.network.port);
         setApiPort(cfg.network.api_port ?? 9011);
         setEnableIpv6(cfg.network.enable_ipv6 ?? true);
@@ -242,6 +244,7 @@ export function Settings({ onSignOut }: SettingsProps) {
             enableUpnp !== config.network.enable_upnp ||
             networkMode !== (config.network.mode || 'open') ||
             allowDegradedBackups !== (config.network.allow_degraded_backups ?? false) ||
+            allowDegradedOpenMesh !== (config.network.allow_degraded_open_mesh ?? true) ||
             buildHashPolicy !== (config.network.build_hash_policy || 'off') ||
             JSON.stringify(bootnodes) !== JSON.stringify(config.network.bootnodes) ||
             JSON.stringify(friends) !== JSON.stringify(config.network.friends || []) ||
@@ -267,6 +270,7 @@ export function Settings({ onSignOut }: SettingsProps) {
         enableUpnp,
         networkMode,
         allowDegradedBackups,
+        allowDegradedOpenMesh,
         buildHashPolicy,
         bootnodes,
         friends,
@@ -355,6 +359,9 @@ export function Settings({ onSignOut }: SettingsProps) {
             }
             if (allowDegradedBackups !== (config.network.allow_degraded_backups ?? false)) {
                 update.allow_degraded_backups = allowDegradedBackups;
+            }
+            if (allowDegradedOpenMesh !== (config.network.allow_degraded_open_mesh ?? true)) {
+                update.allow_degraded_open_mesh = allowDegradedOpenMesh;
             }
             if (buildHashPolicy !== (config.network.build_hash_policy || 'off')) {
                 update.build_hash_policy = buildHashPolicy;
@@ -682,6 +689,8 @@ export function Settings({ onSignOut }: SettingsProps) {
                     setNetworkMode={setNetworkMode}
                     allowDegradedBackups={allowDegradedBackups}
                     setAllowDegradedBackups={setAllowDegradedBackups}
+                    allowDegradedOpenMesh={allowDegradedOpenMesh}
+                    setAllowDegradedOpenMesh={setAllowDegradedOpenMesh}
                     enableIpv6={enableIpv6}
                     setEnableIpv6={setEnableIpv6}
                     enableUpnp={enableUpnp}

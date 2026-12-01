@@ -20,6 +20,7 @@ pub struct FullConfigResponse {
 pub struct NetworkConfigResponse {
     pub mode: crate::config::NetworkMode,
     pub allow_degraded_backups: bool,
+    pub allow_degraded_open_mesh: bool,
     pub port: u16,
     pub api_port: u16,
     pub enable_ipv6: bool,
@@ -61,6 +62,7 @@ pub struct UpdateConfigRequest {
     pub attestation_window_secs: Option<u64>,
     pub network_mode: Option<crate::config::NetworkMode>,
     pub allow_degraded_backups: Option<bool>,
+    pub allow_degraded_open_mesh: Option<bool>,
     pub bootstrap_pool_basis_points: Option<u16>,
     pub log_level: Option<String>,
     pub metered_mode: Option<bool>,

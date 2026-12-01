@@ -249,6 +249,20 @@ impl NetworkHandle {
             .try_send(NetworkCommand::RecordPeerPoolStatus { peer, pool_open });
     }
 
+    /// Get peers' advertised coarse capacity tiers (`S`/`M`/`L`/`XL`).
+    pub async fn peer_capacity_tiers(&self) -> HashMap<PeerId, crate::network::pow::CapacityTier> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(NetworkCommand::GetPeerCapacityTiers { response: tx })
+            .await
+            .is_err()
+        {
+            return HashMap::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
     /// Store a record in the DHT (for Cloud Header backup).
     pub async fn put_dht_record(&self, key: [u8; 32], value: Vec<u8>) -> Result<(), NetworkError> {
         let (tx, rx) = oneshot::channel();

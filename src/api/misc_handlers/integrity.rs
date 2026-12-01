@@ -85,7 +85,8 @@ pub async fn get_integrity(
                         if matches!(
                             facts.state,
                             DurabilityState::Degraded | DurabilityState::Unavailable
-                        ) {
+                        ) && !facts.is_intentional_small_swarm()
+                        {
                             let health_status = match facts.state {
                                 DurabilityState::Unavailable => "critical",
                                 DurabilityState::Degraded => "at_risk",

@@ -128,6 +128,8 @@ pub struct GarbageCollector {
 
     /// Policy for GC decision making (Issue #20).
     policy: DefaultGcPolicy,
+    /// Disk-pressure draining hysteresis latch (enters at >= 85% usable disk, exits below 78%).
+    draining_mode_active: std::sync::atomic::AtomicBool,
 }
 
 impl GarbageCollector {
@@ -139,6 +141,7 @@ impl GarbageCollector {
             initial_delay: GC_INITIAL_DELAY,
             gc_interval: GC_INTERVAL,
             policy: DefaultGcPolicy,
+            draining_mode_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -154,6 +157,7 @@ impl GarbageCollector {
             initial_delay: gc_interval.min(GC_INITIAL_DELAY),
             gc_interval,
             policy: DefaultGcPolicy,
+            draining_mode_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -170,6 +174,7 @@ impl GarbageCollector {
             initial_delay,
             gc_interval,
             policy: DefaultGcPolicy,
+            draining_mode_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -349,9 +354,15 @@ impl GarbageCollector {
 
         // Account-authorized lifecycle is installed with Recovery Capsules.
         let orphan_deleted = self.gc_hosted_placements().await?;
+        let banned_reclaimed = self.reclaim_banned_peers_at(now).await?;
         let bootstrap_reclaimed = self.reclaim_bootstrap_debt_at(now).await?;
+        let surplus_draining_reclaimed = self.reclaim_surplus_draining_at(now).await?;
         let stale_partner_reclaimed = self.reclaim_stale_partners_on_disk_pressure(now).await?;
-        shards_deleted += orphan_deleted + bootstrap_reclaimed + stale_partner_reclaimed;
+        shards_deleted += orphan_deleted
+            + banned_reclaimed
+            + bootstrap_reclaimed
+            + surplus_draining_reclaimed
+            + stale_partner_reclaimed;
 
         Ok(GcResult {
             peers_scanned,

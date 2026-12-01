@@ -198,6 +198,9 @@ pub(super) fn handle_identify_event(
         let pool_open = crate::network::pow::parse_is_pool_open(&info.agent_version);
         ctx.build_hash_state
             .record_peer_pool_status(peer_id, pool_open);
+        let capacity_tier = crate::network::pow::parse_capacity_tier(&info.agent_version);
+        ctx.build_hash_state
+            .record_peer_capacity_tier(peer_id, capacity_tier);
 
         let build_hash =
             parse_build_hash(&info.agent_version).map(|hash| hash.to_ascii_lowercase());
@@ -413,59 +416,120 @@ pub(super) fn handle_identify_event(
     }
 }
 
-pub(super) fn handle_autonat_event(swarm: &mut Swarm<BackditBehaviour>, event: autonat::Event) {
-    if let autonat::Event::StatusChanged { new, .. } = event {
-        match new {
-            autonat::NatStatus::Public(addr) => {
-                if !crate::network::address_hygiene::is_routable_external_addr(&addr) {
-                    debug!(external_addr = %addr, "Ignoring non-global AutoNAT public address candidate");
-                    return;
-                }
-                // We're publicly reachable, run as Kademlia server
-                info!("🌐 NAT Status: PUBLIC - Node is directly dialable");
-                info!("   Dialable address: {}", addr);
-
-                // Explicitly add the discovered public address so it's included in Identify messages.
-                swarm.add_external_address(addr.clone());
-
-                // Log all external listen addresses for user reference
-                let external_addrs: Vec<_> = swarm.external_addresses().cloned().collect();
-                if !external_addrs.is_empty() {
-                    info!("   All external addresses:");
-                    for ext_addr in &external_addrs {
-                        info!("     - {}", ext_addr);
-                    }
-                }
-
+pub(super) fn handle_autonat_event(
+    swarm: &mut Swarm<BackditBehaviour>,
+    event: autonat::Event,
+    ctx: &mut EventHandlerContext<'_>,
+) {
+    match event {
+        autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Response {
+            peer,
+            address,
+            ..
+        }) => {
+            if crate::network::address_hygiene::is_routable_external_addr(&address) {
+                let is_bootnode = ctx.bootnode_peers.contains(&peer);
+                let promoted = ctx.nat_hysteresis.on_probe_success();
+                swarm.add_external_address(address.clone());
                 swarm
                     .behaviour_mut()
                     .kademlia
                     .set_mode(Some(KadMode::Server));
+                if promoted {
+                    info!(
+                        peer = %peer,
+                        is_bootnode = is_bootnode,
+                        external_addr = %address,
+                        "🌐 AutoNAT dial-back probe succeeded; confirming PUBLIC reachability"
+                    );
+                }
             }
-            autonat::NatStatus::Private => {
-                // We're behind NAT, run as Kademlia client (relay reservation is orchestrated by builder loop)
-                info!("🔒 NAT Status: PRIVATE - Node is behind NAT/firewall");
-                info!(
-                    "   For optimal performance, consider port-forwarding UDP+TCP port to this node."
-                );
-                info!("   Attempting relay fallback for inbound connections...");
-
+        }
+        autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Error {
+            peer: Some(peer),
+            ..
+        }) => {
+            ctx.nat_hysteresis.on_probe_failure(peer);
+        }
+        autonat::Event::StatusChanged { new, .. } => {
+            if ctx.nat_hysteresis.is_bootstrap() {
+                if let autonat::NatStatus::Public(addr) = &new
+                    && crate::network::address_hygiene::is_routable_external_addr(addr)
+                {
+                    swarm.add_external_address(addr.clone());
+                    ctx.nat_hysteresis.on_status_changed(&new, true);
+                } else {
+                    ctx.nat_hysteresis.on_status_changed(&new, false);
+                }
+                // Permanently lock Bootstrap nodes to KadMode::Server.
                 swarm
                     .behaviour_mut()
                     .kademlia
-                    .set_mode(Some(KadMode::Client));
+                    .set_mode(Some(KadMode::Server));
+                return;
             }
-            autonat::NatStatus::Unknown => {
-                debug!("NAT Status: UNKNOWN - Still probing...");
+
+            let routable_public = matches!(
+                &new,
+                autonat::NatStatus::Public(addr)
+                    if crate::network::address_hygiene::is_routable_external_addr(addr)
+            );
+            let prev = ctx.nat_hysteresis.effective_status();
+            let effective = ctx.nat_hysteresis.on_status_changed(&new, routable_public);
+
+            match new {
+                autonat::NatStatus::Public(addr) => {
+                    if !routable_public {
+                        debug!(external_addr = %addr, "Ignoring non-global AutoNAT public address candidate");
+                        return;
+                    }
+                    info!("🌐 NAT Status: PUBLIC - Node is directly dialable");
+                    info!("   Dialable address: {}", addr);
+                    swarm.add_external_address(addr.clone());
+                    let external_addrs: Vec<_> = swarm.external_addresses().cloned().collect();
+                    if !external_addrs.is_empty() {
+                        info!("   All external addresses:");
+                        for ext_addr in &external_addrs {
+                            info!("     - {}", ext_addr);
+                        }
+                    }
+                    swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .set_mode(Some(KadMode::Server));
+                }
+                autonat::NatStatus::Private => {
+                    if effective == super::EffectiveNatStatus::Private {
+                        info!("🔒 NAT Status: PRIVATE - Node is behind NAT/firewall");
+                        info!(
+                            "   For optimal performance, consider port-forwarding UDP+TCP port to this node."
+                        );
+                        info!("   Attempting relay fallback for inbound connections...");
+                        swarm
+                            .behaviour_mut()
+                            .kademlia
+                            .set_mode(Some(KadMode::Client));
+                    } else {
+                        debug!(
+                            prev = ?prev,
+                            effective = ?effective,
+                            "AutoNAT reported Private, holding Public/Server due to small-swarm hysteresis"
+                        );
+                    }
+                }
+                autonat::NatStatus::Unknown => {
+                    debug!("NAT Status: UNKNOWN - Still probing...");
+                }
             }
         }
+        _ => {}
     }
 }
 
 pub(super) fn handle_upnp_event(
     swarm: &mut Swarm<BackditBehaviour>,
     event: upnp::Event,
-    upnp_unavailable_logged: &mut bool,
+    ctx: &mut EventHandlerContext<'_>,
 ) {
     match event {
         upnp::Event::NewExternalAddr {
@@ -478,6 +542,7 @@ pub(super) fn handle_upnp_event(
             }
             info!(external_addr = %addr, "🧭 UPnP mapped external address");
             swarm.add_external_address(addr.clone());
+            ctx.nat_hysteresis.on_upnp_external();
 
             // If UPnP succeeded, we have a working inbound mapping and can participate
             // as a full DHT node immediately.
@@ -494,8 +559,8 @@ pub(super) fn handle_upnp_event(
             swarm.remove_external_address(&addr);
         }
         upnp::Event::GatewayNotFound | upnp::Event::NonRoutableGateway => {
-            if !*upnp_unavailable_logged {
-                *upnp_unavailable_logged = true;
+            if !*ctx.upnp_unavailable_logged {
+                *ctx.upnp_unavailable_logged = true;
                 debug!(
                     "🧭 UPnP gateway unavailable or non-routable; relying on direct ports or relay/DCUtR"
                 );

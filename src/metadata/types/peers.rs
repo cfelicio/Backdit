@@ -153,6 +153,18 @@ pub struct PeerStats {
     pub get_served_found: u64,
     #[serde(default)]
     pub get_served_not_found: u64,
+
+    // ========================================================================
+    // Rolling Audit Availability & Reachability (v0.1.3)
+    // ========================================================================
+    /// 30-bit sliding window of the last `audit_availability_samples` audit attempts
+    /// (bit 0 = most recent; 1 = reachable/responded, 0 = unreachable timeout).
+    pub audit_availability_window: u32,
+    /// Number of valid samples recorded in `audit_availability_window` (`0..=30`).
+    pub audit_availability_samples: u8,
+    /// True while the peer's latest audit attempt timed out unreachable (freezes positive
+    /// prepaid credit accrual until the peer responds again).
+    pub is_currently_unreachable: bool,
 }
 
 impl Default for PeerStats {
@@ -206,6 +218,9 @@ impl Default for PeerStats {
             last_inbound_audit_challenge: 0,
             get_served_found: 0,
             get_served_not_found: 0,
+            audit_availability_window: 0,
+            audit_availability_samples: 0,
+            is_currently_unreachable: false,
         }
     }
 }

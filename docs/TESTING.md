@@ -35,8 +35,8 @@ Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-
 3. **`tests/scale_simulation_test.rs` (`6` tests):**
    - Synthetic `5 TiB` *metadata* catalog sizing, `redb` batch commit scaling, NTFS-bounded shard directory sharding, Kademlia logarithmic scaling simulation, crypto/RS CPU throughput, and memory-bounded stripe reconstruction.
 
-4. **`tests/economics_simulation_test.rs`:**
-   - Symmetric and asymmetric bilateral `GiB-hour` zero-sum conservation, `512 MiB` bootstrap debt cap enforcement and reciprocal repayment, bootstrap pool clamping & exhaustion, `30d` spend/bank horizons, owner-delete severance credit vs repair supersession, recovery capsule debt-cap bypass, accrual lifecycle transitions, and ledger restoration on capsule hydration.
+4. **`tests/economics_simulation_test.rs` (`11` tests):**
+   - Symmetric and asymmetric bilateral `GiB-hour` zero-sum conservation, `64 MiB` starter debt cap enforcement and reciprocal repayment, strict starter-pool isolation (`bytes_stored_by_peer > 0`), bootstrap pool exhaustion, `30d` spend/bank horizons, `40% -> 75%` elastic multiplier taper & 35%-uptime lock, Intern `-25` SoftBan + inbound `Store` rejection + prepaid credit slash + offline accrual freeze, owner-delete severance credit vs repair supersession, recovery capsule debt-cap bypass, ledger restoration on capsule hydration, and fail-fast `METADATA_SCHEMA_VERSION = 2` rejection of old `v0.1.2` (`schema 1`) databases.
 
 5. **`tests/protocol_fuzzing_test.rs` (`5` tests):**
    - Frame header length overflow bounds (`MAX_FRAME_BYTES`), control body fuzzing and tampered payload digests, timestamp window and clock-skew rejection, replay protection, and signature mutation checks.
@@ -67,7 +67,7 @@ Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-
 - **Reliable peer cache & address hygiene (`src/metadata/reliable_peers.rs`, `src/controller/distribution/tests/tests_part2.rs`):**
   - Covers `64`-entry LRU cache, `8`-hint cap, non-routable IP filtering, and swarm rejoin when bootnodes are offline.
 - **Inbound Sybil, capsule, dust, connection & RPC rate-limiting guards (`src/network/protocol/host_tests/adversarial.rs`, `src/network/headroom.rs`, `src/network/events/mod.rs`, `src/network/transport_tests/transport_headroom.rs`):**
-  - Covers `512 MiB` per-public-`/24`/`/48` and `25%`-of-pool `/p2p-circuit` starter caps (`allow_local_network = true` bypass), `4`-account / `1%` (`32-512 MiB`) unbacked `StoreCapsule` limits, `256`-object / `64 KiB` dust ratio caps with exact `bytes_hosted_for_peer` conservation, `4`-per-subnet / `24`-relayed inbound connection caps (`swarm.close_connection`), `<= 2` per-subnet Kademlia bucket diversity, and `PeerRpcRateLimiter` token buckets (`30`/`5s` `Audit`, `64`/`30s` `Get`).
+  - Covers `64 MiB` per-public-`/24`/`/48` starter caps (`allow_local_network = true` bypass), `0 MiB` reachability gate denying unbacked `/p2p-circuit` relayed starter loans, `4`-account / `1%` (`32-512 MiB`) unbacked `StoreCapsule` limits, `256`-object / `64 KiB` dust ratio caps with exact `bytes_hosted_for_peer` conservation, `4`-per-subnet / `24`-relayed inbound connection caps (`swarm.close_connection`), `<= 2` per-subnet Kademlia bucket diversity, and `PeerRpcRateLimiter` token buckets (`30`/`5s` `Audit`, `64`/`30s` `Get`).
 
 ---
 

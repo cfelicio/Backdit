@@ -77,9 +77,9 @@ fn schema_rejects_legacy_and_unknown_versions_without_adopting_data() {
         999
     );
 
-    // Previously generated experimental v2 records have different receipt/table
-    // contracts and are rejected intact rather than silently adopted.
-    for version in 2..14 {
+    // Previously generated v0.1.2 (schema 1) and unknown future schemas are rejected intact
+    // rather than silently adopted.
+    for version in (1u32..14).filter(|&v| v != crate::metadata::METADATA_SCHEMA_VERSION) {
         let old_v2 = dir.path().join(format!("old-schema-{version}.redb"));
         {
             let db = redb::Database::create(&old_v2).unwrap();

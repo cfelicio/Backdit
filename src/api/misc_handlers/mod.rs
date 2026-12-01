@@ -221,8 +221,10 @@ fn compute_immediate_upload_estimate_with(
 
     let eligible_hosts = per_host_shard_caps.len();
     let total_shards_required = crate::config::TOTAL_SHARDS;
-    let degraded_allowed = active_cfg.network.mode == crate::config::NetworkMode::FriendsOnly
-        && active_cfg.network.allow_degraded_backups;
+    let degraded_allowed = (active_cfg.network.mode == crate::config::NetworkMode::FriendsOnly
+        && active_cfg.network.allow_degraded_backups)
+        || (active_cfg.network.mode == crate::config::NetworkMode::Open
+            && active_cfg.network.allow_degraded_open_mesh);
     if eligible_hosts < total_shards_required && (!degraded_allowed || eligible_hosts == 0) {
         return (Some(0), Some(eligible_hosts));
     }

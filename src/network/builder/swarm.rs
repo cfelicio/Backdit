@@ -7,7 +7,14 @@ pub(in crate::network) fn build_swarm_with_upnp(
     enable_upnp: bool,
 ) -> Result<Swarm<BackditBehaviour>, NetworkError> {
     let zero_storage = config.profile == crate::config::NetworkProfile::Bootstrap;
-    build_swarm_with_options(keypair, config, enable_upnp, zero_storage, !zero_storage)
+    build_swarm_with_options(
+        keypair,
+        config,
+        enable_upnp,
+        zero_storage,
+        !zero_storage,
+        None,
+    )
 }
 
 pub(in crate::network) fn build_swarm_with_options(
@@ -16,6 +23,7 @@ pub(in crate::network) fn build_swarm_with_options(
     enable_upnp: bool,
     zero_storage: bool,
     pool_open: bool,
+    capacity_tier: Option<crate::network::pow::CapacityTier>,
 ) -> Result<Swarm<BackditBehaviour>, NetworkError> {
     let peer_id = keypair.public().to_peer_id();
 
@@ -60,14 +68,16 @@ pub(in crate::network) fn build_swarm_with_options(
             // Identify protocol - solve POW puzzle and embed nonce in agent_version
             let pow_nonce = solve_puzzle(&peer_id, config.pow_difficulty);
             info!("Solved POW puzzle for PeerId with nonce {}", pow_nonce);
-            let agent_version = format_agent_version_with_storage_and_pool(
-                pow_nonce,
-                current_build_hash(),
-                current_provenance_hex(),
-                current_provenance_sha256(),
-                zero_storage,
-                pool_open,
-            );
+            let agent_version =
+                crate::network::pow::format_agent_version_with_storage_pool_and_tier(
+                    pow_nonce,
+                    current_build_hash(),
+                    current_provenance_hex(),
+                    current_provenance_sha256(),
+                    zero_storage,
+                    pool_open,
+                    capacity_tier,
+                );
             let identify_config = identify::Config::new(PROTOCOL_ID.to_string(), id_keys.public())
                 .with_agent_version(agent_version);
             let identify = identify::Behaviour::new(identify_config);

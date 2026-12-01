@@ -121,6 +121,10 @@ impl BackditConfig {
             config.network.allow_local_peers =
                 Some(parse_bool_env("BACKDIT_ALLOW_LOCAL_PEERS", &val)?);
         }
+        if let Some(val) = env("BACKDIT_ALLOW_DEGRADED_OPEN_MESH") {
+            config.network.allow_degraded_open_mesh =
+                parse_bool_env("BACKDIT_ALLOW_DEGRADED_OPEN_MESH", &val)?;
+        }
         if let Some(val) = env("BACKDIT_BOOTSTRAP_PEERS").or_else(|| env("BACKDIT_BOOTNODES")) {
             config.network.bootnodes = val
                 .split(',')
@@ -281,6 +285,9 @@ pub fn env_locked_fields() -> Vec<String> {
     }
     if has("BACKDIT_ALLOW_DEGRADED_BACKUPS") {
         locked.push("allow_degraded_backups".to_string());
+    }
+    if has("BACKDIT_ALLOW_DEGRADED_OPEN_MESH") {
+        locked.push("allow_degraded_open_mesh".to_string());
     }
     if has("BACKDIT_ENABLE_IPV6") {
         locked.push("enable_ipv6".to_string());

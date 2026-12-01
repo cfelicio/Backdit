@@ -39,8 +39,7 @@ use crate::network::headroom::{
 };
 use crate::network::placement_runtime::PlacementRuntime;
 use crate::network::pow::{
-    current_build_hash, current_provenance_hex, current_provenance_sha256,
-    format_agent_version_with_storage_and_pool, solve_puzzle,
+    current_build_hash, current_provenance_hex, current_provenance_sha256, solve_puzzle,
 };
 use crate::network::protocol::HostService;
 
@@ -117,12 +116,20 @@ pub async fn start_network_runtime(
             < active_cfg
                 .storage
                 .bootstrap_pool_limit_bytes_for(active_cfg.network.profile);
+    let capacity_tier = (!zero_storage).then(|| {
+        crate::network::pow::CapacityTier::from_offered_gb(
+            active_cfg
+                .storage
+                .effective_offered_storage_gb(active_cfg.network.profile),
+        )
+    });
     let swarm = build_swarm_with_options(
         keypair,
         &active_cfg.network,
         active_cfg.network.effective_enable_upnp(),
         zero_storage,
         pool_open,
+        capacity_tier,
     )?;
 
     // Create command channel
@@ -185,12 +192,20 @@ pub async fn start_placement_network_runtime(
             < active_cfg
                 .storage
                 .bootstrap_pool_limit_bytes_for(active_cfg.network.profile);
+    let capacity_tier = (!zero_storage).then(|| {
+        crate::network::pow::CapacityTier::from_offered_gb(
+            active_cfg
+                .storage
+                .effective_offered_storage_gb(active_cfg.network.profile),
+        )
+    });
     let swarm = build_swarm_with_options(
         keypair,
         &active_cfg.network,
         active_cfg.network.effective_enable_upnp(),
         zero_storage,
         pool_open,
+        capacity_tier,
     )?;
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let task = tokio::spawn(run_network_loop_with_host(

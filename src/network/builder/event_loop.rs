@@ -161,11 +161,18 @@ pub(in crate::network) async fn run_network_loop_with_options(
         .collect();
 
     let allow_local_addrs = crate::network::address_hygiene::allow_local_network(&config);
+    let has_explicit_routable_external = config
+        .external_addresses
+        .iter()
+        .filter_map(|s| s.parse::<Multiaddr>().ok())
+        .any(|a| crate::network::address_hygiene::is_routable_external_addr(&a));
     let has_configured_global_anchor = effective_bootnodes
         .iter()
         .chain(config.external_addresses.iter())
         .filter_map(|s| s.parse::<Multiaddr>().ok())
         .any(|a| crate::network::address_hygiene::is_routable_external_addr(&a));
+    let mut nat_hysteresis =
+        crate::network::events::NatHysteresis::new(config.profile, has_explicit_routable_external);
     let mut loopback_conns: std::collections::HashMap<
         PeerId,
         HashSet<libp2p::swarm::ConnectionId>,
@@ -357,6 +364,9 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     NetworkCommand::GetPoolClosedPeers { response } => {
                         let _ = response.send(build_hash_state.pool_closed_peers());
                     }
+                    NetworkCommand::GetPeerCapacityTiers { response } => {
+                        let _ = response.send(build_hash_state.peer_capacity_tiers());
+                    }
                     NetworkCommand::RecordPeerPoolStatus { peer, pool_open } => {
                         build_hash_state.record_peer_pool_status(peer, pool_open);
                     }
@@ -407,12 +417,23 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         let _ = response.send(());
                     }
 
+                    NetworkCommand::GetNatStatus { response } => {
+                        let _ = response.send(nat_hysteresis.effective_nat_str().to_string());
+                    }
+
+                    NetworkCommand::GetDhtMode { response } => {
+                        let has_routable_external = swarm
+                            .external_addresses()
+                            .any(crate::network::address_hygiene::is_routable_external_addr);
+                        let has_connected = swarm.connected_peers().next().is_some();
+                        let mode = nat_hysteresis
+                            .effective_dht_mode(has_routable_external, has_connected)
+                            .to_string();
+                        let _ = response.send(mode);
+                    }
+
                     NetworkCommand::GetReachability { response } => {
-                        let nat_status = match swarm.behaviour().autonat.nat_status() {
-                            autonat::NatStatus::Public(_) => "public".to_string(),
-                            autonat::NatStatus::Private => "private".to_string(),
-                            autonat::NatStatus::Unknown => "unknown".to_string(),
-                        };
+                        let nat_status = nat_hysteresis.effective_nat_str().to_string();
                         let has_v4 = !ipv4_listeners.is_empty()
                             || swarm.listeners().any(|a| {
                                 !a.iter().any(|p| p == Protocol::P2pCircuit)
@@ -466,7 +487,8 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 let allowed_peer = |peer: &libp2p::PeerId| {
                     !banned_peers.contains(peer)
                         && (config.mode != crate::config::NetworkMode::FriendsOnly
-                            || trusted_peers.contains(peer))
+                            || trusted_peers.contains(peer)
+                            || bootnode_peers.contains(peer))
                 };
                 if let libp2p::swarm::SwarmEvent::NewListenAddr {
                     listener_id,
@@ -577,10 +599,10 @@ pub(in crate::network) async fn run_network_loop_with_options(
                                 .entry(*peer_id)
                                 .or_insert_with(Instant::now);
                         }
-                        if matches!(
-                            swarm.behaviour().autonat.nat_status(),
-                            autonat::NatStatus::Private
-                        ) {
+                        if !nat_hysteresis.is_bootstrap()
+                            && nat_hysteresis.effective_status()
+                                == crate::network::events::EffectiveNatStatus::Private
+                        {
                             headroom.set_nat_private(true);
                             try_reserve_relay(
                                 &mut swarm,
@@ -634,10 +656,10 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         placements.disconnect(*peer_id);
                         relay_listeners.retain(|_, p| p != peer_id);
                         headroom.remove_relay_reservation(peer_id);
-                        if matches!(
-                            swarm.behaviour().autonat.nat_status(),
-                            autonat::NatStatus::Private
-                        ) && relay_listeners.is_empty()
+                        if !nat_hysteresis.is_bootstrap()
+                            && nat_hysteresis.effective_status()
+                                == crate::network::events::EffectiveNatStatus::Private
+                            && relay_listeners.is_empty()
                         {
                             try_reserve_relay(
                                 &mut swarm,
@@ -651,52 +673,53 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     }
                 }
                 if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::Autonat(
-                    autonat::Event::StatusChanged { new, .. },
+                    autonat::Event::StatusChanged { .. },
                 )) = &event
                 {
-                    match new {
-                        autonat::NatStatus::Private => {
-                            headroom.set_nat_private(true);
-                            let mut ctx = EventHandlerContext {
-                                pow_difficulty: config.pow_difficulty,
-                                pending: &mut pending,
-                                workers: &workers,
-                                metadata_db: metadata_db.as_ref(),
-                                trusted_peers: &trusted_peers,
-                                bootnode_peers: &bootnode_peers,
-                                banned_peers: &banned_peers,
-                                network_mode: config.mode,
-                                build_hash_policy: config.build_hash_policy,
-                                trusted_build_hashes: &trusted_build_hashes,
-                                build_hash_state: &mut build_hash_state,
-                                kad_subnet_guard: &mut kad_subnet_guard,
-                                allow_local_addrs,
-                                allow_auto_loopback,
-                                loopback_peers: &loopback_peers,
-                                pow_verified_peers: &mut pow_verified_peers,
-                                upnp_unavailable_logged: &mut upnp_unavailable_logged,
-                            };
-                            if let libp2p::swarm::SwarmEvent::Behaviour(ev) = event {
-                                handle_swarm_event(
-                                    &mut swarm,
-                                    libp2p::swarm::SwarmEvent::Behaviour(ev),
-                                    &mut ctx,
-                                );
-                            }
-                            try_reserve_relay(
-                                &mut swarm,
-                                &mut headroom,
-                                &mut relay_listeners,
-                                &mut failed_relay_peers,
-                                &bootnode_peers,
-                                &banned_peers,
-                            );
-                            continue;
-                        }
-                        autonat::NatStatus::Public(_) | autonat::NatStatus::Unknown => {
-                            headroom.set_nat_private(false);
-                        }
+                    let mut ctx = EventHandlerContext {
+                        pow_difficulty: config.pow_difficulty,
+                        pending: &mut pending,
+                        workers: &workers,
+                        metadata_db: metadata_db.as_ref(),
+                        trusted_peers: &trusted_peers,
+                        bootnode_peers: &bootnode_peers,
+                        banned_peers: &banned_peers,
+                        network_mode: config.mode,
+                        build_hash_policy: config.build_hash_policy,
+                        trusted_build_hashes: &trusted_build_hashes,
+                        build_hash_state: &mut build_hash_state,
+                        kad_subnet_guard: &mut kad_subnet_guard,
+                        allow_local_addrs,
+                        allow_auto_loopback,
+                        loopback_peers: &loopback_peers,
+                        pow_verified_peers: &mut pow_verified_peers,
+                        upnp_unavailable_logged: &mut upnp_unavailable_logged,
+                        nat_hysteresis: &mut nat_hysteresis,
+                    };
+                    if let libp2p::swarm::SwarmEvent::Behaviour(ev) = event {
+                        handle_swarm_event(
+                            &mut swarm,
+                            libp2p::swarm::SwarmEvent::Behaviour(ev),
+                            &mut ctx,
+                        );
                     }
+                    if !nat_hysteresis.is_bootstrap()
+                        && nat_hysteresis.effective_status()
+                            == crate::network::events::EffectiveNatStatus::Private
+                    {
+                        headroom.set_nat_private(true);
+                        try_reserve_relay(
+                            &mut swarm,
+                            &mut headroom,
+                            &mut relay_listeners,
+                            &mut failed_relay_peers,
+                            &bootnode_peers,
+                            &banned_peers,
+                        );
+                    } else {
+                        headroom.set_nat_private(false);
+                    }
+                    continue;
                 }
                 if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
                     relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
@@ -737,6 +760,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     loopback_peers: &loopback_peers,
                     pow_verified_peers: &mut pow_verified_peers,
                     upnp_unavailable_logged: &mut upnp_unavailable_logged,
+                    nat_hysteresis: &mut nat_hysteresis,
                 };
 
                 handle_swarm_event(&mut swarm, event, &mut ctx);

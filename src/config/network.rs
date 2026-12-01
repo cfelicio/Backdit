@@ -101,6 +101,12 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub allow_degraded_backups: bool,
 
+    /// Alpha convenience for `open` mode: when fewer than 14 distinct eligible hosts (or fewer
+    /// than 7 distinct `/24`/`/48` subnets) are reachable on the public mesh, maximize distinct
+    /// accounts/subnets first and wrap round-robin to complete all 14 RS(8+6) shards.
+    #[serde(default = "default_true")]
+    pub allow_degraded_open_mesh: bool,
+
     /// Optional override for maximum established inbound connections.
     #[serde(default)]
     pub max_incoming_connections: Option<u32>,
@@ -189,6 +195,7 @@ impl Default for NetworkConfig {
             mode: NetworkMode::Open,
             profile: NetworkProfile::Desktop,
             allow_degraded_backups: false,
+            allow_degraded_open_mesh: default_true(),
             max_incoming_connections: None,
             max_outgoing_connections: None,
             max_ready_sessions: None,

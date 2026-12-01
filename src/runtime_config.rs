@@ -134,6 +134,7 @@ impl RuntimeConfig {
                 .unwrap_or_else(|poison| poison.into_inner());
             state.active.storage.max_capacity_gb = next.storage.max_capacity_gb;
             state.active.storage.offered_storage_gb = next.storage.offered_storage_gb;
+            state.active.network.allow_degraded_open_mesh = next.network.allow_degraded_open_mesh;
             // Preserve startup capacity while publishing live repair controls together.
             let repair_capacity = state.active.repair.max_concurrent_jobs;
             state.active.repair = next.repair.clone();
@@ -150,7 +151,9 @@ fn status(state: &ConfigState) -> ConfigStatus {
     let a = &state.active;
     let p = &state.persisted;
     let mut pending_fields = Vec::new();
-    if a.network != p.network {
+    let mut saved_network = p.network.clone();
+    saved_network.allow_degraded_open_mesh = a.network.allow_degraded_open_mesh;
+    if a.network != saved_network {
         pending_fields.push("network".to_string());
     }
     if a.metadata != p.metadata {

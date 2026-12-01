@@ -41,12 +41,12 @@ fn test_storage_config(quota_gb: u64) -> StorageConfig {
         offered_storage_gb: None,
         host_store_encryption: true,
         host_store_key_path: None,
-        reserve_basis_points: 2000,                  // 20% free reserve
-        bootstrap_pool_basis_points: 500,            // 5% bootstrap pool
-        max_bootstrap_debt_bytes: 512 * 1024 * 1024, // 512 MiB per-account debt cap
+        reserve_basis_points: 2000,                 // 20% free reserve
+        bootstrap_pool_basis_points: 500,           // 5% bootstrap pool
+        max_bootstrap_debt_bytes: 64 * 1024 * 1024, // 64 MiB per-account debt cap
         default_stripe_mib: 64,
-        bootstrap_reclaim_threshold_bps: 8500,
-        bootstrap_reclaim_target_bps: 7000,
+        bootstrap_reclaim_threshold_bps: 5000,
+        bootstrap_reclaim_target_bps: 3000,
         bootstrap_reclaim_idle_days: 14,
     }
 }
@@ -118,41 +118,41 @@ fn test_bootstrap_debt_cap_enforcement_and_reciprocal_repayment() {
     // Brand new peer Dave at t=0: balance == 0
     let mut dave_ledger = BilateralAccountLedger::new(dave, t0);
 
-    // 1. Dave attempts to upload 256 MiB (under 512 MiB debt cap) -> Admitted
-    let chunk_256 = 256 * 1024 * 1024;
+    // 1. Dave attempts to upload 32 MiB (under 64 MiB starter debt cap) -> Admitted
+    let chunk_32 = 32 * 1024 * 1024;
     assert!(
         snapshot
-            .admit_shard_store(&storage_cfg, &dave_ledger, chunk_256)
+            .admit_shard_store(&storage_cfg, &dave_ledger, chunk_32)
             .is_ok()
     );
 
-    // Host commits the 256 MiB
-    dave_ledger.bytes_hosted_for_peer = chunk_256;
+    // Host commits the 32 MiB
+    dave_ledger.bytes_hosted_for_peer = chunk_32;
     dave_ledger.recompute_bootstrap_debt();
-    assert_eq!(dave_ledger.bootstrap_debt_bytes, chunk_256);
+    assert_eq!(dave_ledger.bootstrap_debt_bytes, chunk_32);
 
-    // 2. Dave attempts to upload another 300 MiB:
-    // Total unbacked = 256 + 300 = 556 MiB > 512 MiB -> Rejected with AccountDebtCapExceeded!
-    let chunk_300 = 300 * 1024 * 1024;
+    // 2. Dave attempts to upload another 40 MiB:
+    // Total unbacked = 32 + 40 = 72 MiB > 64 MiB -> Rejected with AccountDebtCapExceeded!
+    let chunk_40 = 40 * 1024 * 1024;
     let err = snapshot
-        .admit_shard_store(&storage_cfg, &dave_ledger, chunk_300)
+        .admit_shard_store(&storage_cfg, &dave_ledger, chunk_40)
         .unwrap_err();
     assert!(
-        matches!(err, HeadroomError::AccountDebtCapExceeded { unbacked, cap } if unbacked == 556 * 1024 * 1024 && cap == 512 * 1024 * 1024)
+        matches!(err, HeadroomError::AccountDebtCapExceeded { unbacked, cap } if unbacked == 72 * 1024 * 1024 && cap == 64 * 1024 * 1024)
     );
 
     // 3. Reciprocal Repayment:
-    // Dave starts hosting 400 MiB for our host!
-    dave_ledger.bytes_stored_by_peer = 400 * 1024 * 1024;
+    // Dave starts hosting 100 MiB for our host!
+    dave_ledger.bytes_stored_by_peer = 100 * 1024 * 1024;
     dave_ledger.recompute_bootstrap_debt();
-    // Unbacked debt: max(256 - 400, 0) = 0!
+    // Starter-pool isolation: reciprocating partner has 0 bootstrap debt!
     assert_eq!(dave_ledger.bootstrap_debt_bytes, 0);
 
-    // 4. Now Dave re-attempts the 300 MiB upload:
-    // Unbacked = (256 + 300) - 400 = 156 MiB <= 512 MiB -> Admitted!
+    // 4. Now Dave re-attempts the 40 MiB upload:
+    // Hosted 32 + 40 = 72 MiB <= 100 MiB stored -> Fully backed and Admitted!
     assert!(
         snapshot
-            .admit_shard_store(&storage_cfg, &dave_ledger, chunk_300)
+            .admit_shard_store(&storage_cfg, &dave_ledger, chunk_40)
             .is_ok()
     );
 }
@@ -614,7 +614,7 @@ fn test_owner_delete_grants_severance_without_repair_or_pool_jam() {
     let expected_pre_severance = ((ten_gib - sealed_size) as i128) * 8;
     let expected_balance = expected_pre_severance - (sealed_size as i128) * BANK_HORIZON_SECS;
     assert_eq!(after_delete.balance_byte_seconds, expected_balance);
-    // Clamped aggregate pool contribution: while balance < 0 it is 0, and even at balance >= 0 it is <= 512 MiB
+    // Clamped aggregate pool contribution: while balance < 0 it is 0, and even at balance >= 0 it is <= 64 MiB
     assert_eq!(after_delete.bootstrap_debt_bytes, 0);
     let mut simulated_day31 = after_delete;
     simulated_day31.balance_byte_seconds = 1;
@@ -623,4 +623,162 @@ fn test_owner_delete_grants_severance_without_repair_or_pool_jam() {
         simulated_day31.bootstrap_debt_bytes,
         MAX_BOOTSTRAP_DEBT_BYTES
     );
+}
+
+#[test]
+fn test_v013_flaky_peer_locked_at_1x_and_elastic_disk_taper() {
+    use backdit::metadata::PeerStats;
+
+    // Mature reliable peer (25+ audits, 100% availability) unlocks 3.5x up to 40% disk,
+    // tapers smoothly from 40% -> 75%, and fixes at 1.0x above 75%.
+    let mut reliable = PeerStats {
+        successful_audits: 25,
+        score: 25,
+        ..Default::default()
+    };
+    for _ in 0..20 {
+        reliable.record_availability_sample(true);
+    }
+    assert!((reliable.rolling_availability() - 1.0).abs() < 1e-9);
+    assert!((reliable.elastic_multiplier(1 << 30, 0.30) - 3.5).abs() < 1e-9);
+    assert!((reliable.elastic_multiplier(1 << 30, 0.40) - 3.5).abs() < 1e-9);
+    // Midpoint 0.575 => 1.0 + 2.5 * ((0.75 - 0.575) / 0.35) = 2.25
+    assert!((reliable.elastic_multiplier(1 << 30, 0.575) - 2.25).abs() < 1e-6);
+    assert!((reliable.elastic_multiplier(1 << 30, 0.75) - 1.0).abs() < 1e-9);
+    assert!((reliable.elastic_multiplier(1 << 30, 0.90) - 1.0).abs() < 1e-9);
+
+    // 35%-uptime flaky peer (7 reachable, 13 unreachable out of 20) is locked at 1.0x
+    // even with 25+ successful audits and low host disk utilization.
+    let mut flaky = PeerStats {
+        successful_audits: 25,
+        score: 25,
+        ..Default::default()
+    };
+    for i in 0..20 {
+        flaky.record_availability_sample(i < 7);
+    }
+    assert!((flaky.rolling_availability() - 0.35).abs() < 1e-9);
+    assert!((flaky.elastic_multiplier(1 << 30, 0.20) - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_v013_intern_crypto_ban_store_rejection_and_credit_slash() {
+    use backdit::metadata::OutboundAuditOutcome;
+    use backdit::storage::PartnerAdmissionContext;
+
+    let db = MetadataDb::open_in_memory(&MetadataConfig::default()).unwrap();
+    let now = 1_750_000_000u64;
+    let peer_bytes = libp2p::PeerId::random().to_bytes();
+    let remote = test_account(77);
+
+    // Intern (< 20 passes) failing a single cryptographic audit receives -25 -> instant SoftBan.
+    db.record_outbound_audit(&peer_bytes, OutboundAuditOutcome::MerkleFail, now)
+        .unwrap();
+    let stats = db.get_peer(&peer_bytes).unwrap().unwrap();
+    assert_eq!(stats.score, -25);
+    assert!(stats.is_cryptographically_banned(now));
+
+    // Inbound Store admission rejects cryptographically banned peers.
+    let cfg = test_storage_config(100);
+    let snap = StorageHeadroomSnapshot::compute(&cfg, 0, 0);
+    let mut ledger = BilateralAccountLedger::new(remote, now);
+    ledger.bytes_stored_by_peer = 100 * 1024 * 1024;
+    let err = snap.admit_shard_store_with_context(
+        &cfg,
+        None,
+        &ledger,
+        8 * 1024 * 1024,
+        PartnerAdmissionContext {
+            elastic_multiplier: 1.0,
+            starter_loan_eligible: true,
+            cryptographically_banned: true,
+        },
+    );
+    assert_eq!(err, Err(HeadroomError::PeerCryptographicallyBanned));
+
+    // Cryptographic-failure credit slash clamps banked prepaid credit (< 0) to 0.
+    db.update_bilateral_ledger(remote, now, |l| {
+        l.bytes_stored_by_peer = 100 * 1024 * 1024;
+        l.balance_byte_seconds = -500_000_000_000;
+    })
+    .unwrap();
+    let slashed = db.slash_partner_prepaid_credit(remote, now).unwrap();
+    assert_eq!(slashed.balance_byte_seconds, 0);
+
+    // Offline GiB-hour accrual freeze pauses prepaid credit growth (< 0) while unreachable.
+    let mut offline_ledger = BilateralAccountLedger::new(remote, now);
+    offline_ledger.bytes_stored_by_peer = 64 * 1024 * 1024;
+    offline_ledger.accrue_with_reachability(now + 3600, true);
+    assert_eq!(offline_ledger.balance_byte_seconds, 0);
+    assert_eq!(offline_ledger.last_accrual_timestamp, now + 3600);
+}
+
+#[test]
+fn test_v013_starter_pool_isolation_for_reciprocating_partners() {
+    use backdit::storage::PartnerAdmissionContext;
+
+    let now = 1_750_000_000u64;
+    let cfg = test_storage_config(100); // 80 GiB usable, 4 GiB starter pool, 64 MiB cap
+    let snap = StorageHeadroomSnapshot::compute(&cfg, 0, 0);
+    let partner = test_account(88);
+
+    // Partner stores 100 MiB for us; previously admitted 250 MiB hosted at 2.5x elastic multiplier.
+    let mut ledger = BilateralAccountLedger::new(partner, now);
+    ledger.bytes_stored_by_peer = 100 * 1024 * 1024;
+    ledger.bytes_hosted_for_peer = 250 * 1024 * 1024;
+    ledger.recompute_bootstrap_debt();
+    // Starter-pool isolation: reciprocating partner NEVER consumes starter pool debt.
+    assert_eq!(ledger.bootstrap_debt_bytes, 0);
+
+    // Even when elastic_multiplier tapers back to 1.0x (or availability < 0.80),
+    // recompute_bootstrap_debt stays 0 and new excess uploads cannot spill into the starter pool.
+    ledger.accrue(now + 3600);
+    assert_eq!(ledger.bootstrap_debt_bytes, 0);
+    let err = snap.admit_shard_store_with_context(
+        &cfg,
+        None,
+        &ledger,
+        8 * 1024 * 1024,
+        PartnerAdmissionContext {
+            elastic_multiplier: 1.0,
+            starter_loan_eligible: true,
+            cryptographically_banned: false,
+        },
+    );
+    assert!(matches!(
+        err,
+        Err(HeadroomError::AccountDebtCapExceeded { cap: 0, .. })
+    ));
+}
+
+#[test]
+fn test_v013_alpha_schema_mismatch_fails_fast() {
+    use backdit::metadata::{METADATA_SCHEMA_VERSION, MetadataError};
+    use redb::TableDefinition;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("old_v012.redb");
+    {
+        let raw = redb::Database::create(&db_path).unwrap();
+        let w = raw.begin_write().unwrap();
+        {
+            const TABLE_SCHEMA: TableDefinition<u8, u32> = TableDefinition::new("backdit_schema");
+            w.open_table(TABLE_SCHEMA).unwrap().insert(0, 1u32).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    const { assert!(METADATA_SCHEMA_VERSION >= 2) };
+    let err = match MetadataDb::open(&db_path, &MetadataConfig::default()) {
+        Ok(_) => panic!("expected old v0.1.2 schema to fail fast"),
+        Err(err) => err,
+    };
+    match err {
+        MetadataError::UnsupportedSchema(msg) => {
+            assert!(
+                msg.contains("Alpha database schema changed in v0.1.3"),
+                "unexpected message: {msg}"
+            );
+        }
+        other => panic!("expected UnsupportedSchema, got {other:?}"),
+    }
 }

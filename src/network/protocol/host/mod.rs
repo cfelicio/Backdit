@@ -74,6 +74,7 @@ pub(super) struct StoreAdmissionParams<'a> {
     pub(super) ledger: &'a crate::metadata::BilateralAccountLedger,
     pub(super) subnet_committed_debts: &'a [(crate::account::AccountId, u64)],
     pub(super) incoming_bytes: u64,
+    pub(super) admission_ctx: crate::storage::PartnerAdmissionContext,
 }
 
 impl InFlightBootstrapReservations {
@@ -95,6 +96,7 @@ impl InFlightBootstrapReservations {
             ledger,
             subnet_committed_debts,
             incoming_bytes,
+            admission_ctx,
         } = params;
         let mut guard = reservations.lock().unwrap_or_else(|e| e.into_inner());
         let mut subnets = subnet_guard.lock().unwrap_or_else(|e| e.into_inner());
@@ -110,7 +112,8 @@ impl InFlightBootstrapReservations {
         effective_ledger.bytes_hosted_for_peer = effective_ledger
             .bytes_hosted_for_peer
             .saturating_add(acc_hosted);
-        if effective_ledger.balance_byte_seconds >= 0 {
+        if effective_ledger.bytes_stored_by_peer == 0 && effective_ledger.balance_byte_seconds >= 0
+        {
             effective_ledger.bootstrap_debt_bytes = effective_ledger
                 .bootstrap_debt_bytes
                 .saturating_add(acc_unbacked)
@@ -123,15 +126,16 @@ impl InFlightBootstrapReservations {
             effective_committed,
             effective_total_debt,
         );
-        snapshot.admit_shard_store_with_economy(
+        snapshot.admit_shard_store_with_context(
             storage_cfg,
             Some(economy_cfg),
             &effective_ledger,
             incoming_bytes,
+            admission_ctx,
         )?;
 
         let is_trusted = economy_cfg.trusted_quota(&ledger.remote_account).is_some();
-        let unbacked_delta = if is_trusted {
+        let unbacked_delta = if is_trusted || effective_ledger.bytes_stored_by_peer > 0 {
             0
         } else {
             let credit_backed: u64 = if effective_ledger.balance_byte_seconds < 0 {
@@ -141,13 +145,10 @@ impl InFlightBootstrapReservations {
             } else {
                 0
             };
-            let total_backed = effective_ledger
-                .bytes_stored_by_peer
-                .saturating_add(credit_backed);
             let new_unbacked = effective_ledger
                 .bytes_hosted_for_peer
                 .saturating_add(incoming_bytes)
-                .saturating_sub(total_backed);
+                .saturating_sub(credit_backed);
             let new_pool_contrib = new_unbacked.min(storage_cfg.max_bootstrap_debt_bytes);
             let prev_pool_contrib = effective_ledger
                 .bootstrap_debt_bytes

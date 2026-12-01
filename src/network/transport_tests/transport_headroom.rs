@@ -61,7 +61,13 @@ async fn production_api_live_durability_distinguishes_restore_from_host_diversit
             full["health_details"]["reason"]
                 .as_str()
                 .unwrap()
-                .contains("across 1 hosts (requires 8)")
+                .contains("across 1 private hosts")
+        );
+        assert!(
+            !full["health_details"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Sentinel repair is queued")
         );
         controller.invalidate_file_durability(file);
         assert_eq!(
@@ -73,7 +79,9 @@ async fn production_api_live_durability_distinguishes_restore_from_host_diversit
         let listing = file_api_get(&app, &token, "/api/v1/files").await;
         assert_eq!(listing["files"][0]["durability"], full["durability"]);
         let status = file_api_get(&app, &token, "/api/v1/status").await;
-        assert_eq!(status["durability"]["degraded_files"], 1);
+        // All 14/14 pieces are intact under intentional DegradedPrivate policy; must not raise active degraded alarm counter.
+        assert_eq!(status["durability"]["degraded_files"], 0);
+        assert_eq!(status["durability"]["durable_files"], 1);
         assert!(status.get("survival_window_hours").is_none());
         for (_, row) in rows.iter().take(6) {
             host.objects

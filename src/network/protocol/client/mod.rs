@@ -318,6 +318,15 @@ impl PlacementClient {
 
     /// Challenge an unpredictable sealed block using only its signed receipt.
     pub async fn audit(&self, receipt: &StorageReceipt) -> Result<(), NetworkError> {
+        self.audit_with_notice(receipt).await.map(|_| ())
+    }
+
+    /// Challenge an unpredictable sealed block and return any graceful `Draining` deadline
+    /// advertised by the host in its `1.1.0` audit response.
+    pub async fn audit_with_notice(
+        &self,
+        receipt: &StorageReceipt,
+    ) -> Result<Option<u64>, NetworkError> {
         self.validate_receipt(receipt)?;
         let count = crate::storage::audit::block_count(receipt.sealed_size)
             .map_err(|_| NetworkError::CorruptedPlacement)? as u64;
@@ -330,7 +339,7 @@ impl PlacementClient {
                 break (value % count) as u32;
             }
         };
-        self.audit_block(receipt, index).await
+        self.audit_block_with_notice(receipt, index).await
     }
 
     /// An explicit index supports diagnostics; normal audit chooses it randomly.
@@ -339,11 +348,22 @@ impl PlacementClient {
         receipt: &StorageReceipt,
         block_index: u32,
     ) -> Result<(), NetworkError> {
+        self.audit_block_with_notice(receipt, block_index)
+            .await
+            .map(|_| ())
+    }
+
+    /// Challenge a specific sealed block and return any host `Draining` deadline notice.
+    pub async fn audit_block_with_notice(
+        &self,
+        receipt: &StorageReceipt,
+        block_index: u32,
+    ) -> Result<Option<u64>, NetworkError> {
         let block_len = crate::storage::audit::block_length(receipt.sealed_size, block_index)
             .map_err(|_| NetworkError::CorruptedPlacement)?;
         let result = self.audit_block_inner(receipt, block_index).await;
         match &result {
-            Ok(()) => {
+            Ok(_) => {
                 crate::metrics::inc_outbound_audit_passed();
                 crate::metrics::add_peer_upload_bytes(128);
                 crate::metrics::add_peer_download_bytes(block_len as u64);
@@ -366,7 +386,7 @@ impl PlacementClient {
         &self,
         receipt: &StorageReceipt,
         block_index: u32,
-    ) -> Result<(), NetworkError> {
+    ) -> Result<Option<u64>, NetworkError> {
         self.validate_receipt(receipt)?;
         crate::storage::audit::block_length(receipt.sealed_size, block_index)
             .map_err(|_| NetworkError::CorruptedPlacement)?;
@@ -389,11 +409,13 @@ impl PlacementClient {
             sealed_root,
             sealed_audit_root,
             sealed_size,
+            draining_deadline,
             ..
         } = &reply.control.body
         else {
             return Err(NetworkError::CorruptedPlacement);
         };
+        let draining_deadline = *draining_deadline;
         if *sealed_root != receipt.sealed_root
             || *sealed_audit_root != receipt.sealed_audit_root
             || *sealed_size != receipt.sealed_size
@@ -432,7 +454,7 @@ impl PlacementClient {
             )
             .map_err(|_| NetworkError::PlacementAuthenticationFailed)?;
         self.validate_receipt(receipt)?;
-        Ok(())
+        Ok(draining_deadline)
     }
     pub async fn delete(&self, placement: PlacementId) -> Result<(), NetworkError> {
         let reply = self

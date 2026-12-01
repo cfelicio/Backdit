@@ -473,6 +473,11 @@ export interface BilateralAccountLedger {
     bootstrap_debt_bytes: number;
     total_bytes_served: number;
     total_bytes_received: number;
+    evicted_for_non_recip?: boolean;
+    availability?: number;
+    availability_samples?: number;
+    elastic_multiplier?: number;
+    draining_shards?: number;
     created_at: number;
     updated_at: number;
 }
@@ -511,6 +516,7 @@ export type BuildHashPolicy = 'off' | 'allowlist' | 'friends_majority';
 export interface NetworkConfigResponse {
     mode: NetworkMode;
     allow_degraded_backups: boolean;
+    allow_degraded_open_mesh: boolean;
     port: number;
     api_port: number;
     enable_ipv6: boolean;
@@ -563,6 +569,7 @@ export interface UpdateConfigRequest {
     trusted_build_hashes?: string[];
     network_mode?: NetworkMode;
     allow_degraded_backups?: boolean;
+    allow_degraded_open_mesh?: boolean;
     bootstrap_pool_basis_points?: number;
     log_level?: string;
     metered_mode?: boolean;
@@ -598,7 +605,7 @@ export interface FileDurability {
     total_shards: number;
     observed_at: number | null;
     valid_for_secs: number;
-    policy: 'independent_hosts' | 'degraded_private' | null;
+    policy: 'independent_hosts' | 'degraded_private' | 'degraded_alpha' | null;
     reason: string;
 }
 

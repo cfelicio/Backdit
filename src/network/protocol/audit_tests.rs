@@ -41,6 +41,7 @@ fn audit_body(request: &Request, ciphertext: &[u8]) -> (ResponseOperation, Vec<u
             sealed_audit_root: tree.root(),
             sealed_size: ciphertext.len() as u64,
             proof: tree.proof(block_index).unwrap(),
+            draining_deadline: None,
         },
         ciphertext[start..end].to_vec(),
     )
