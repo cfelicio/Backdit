@@ -614,6 +614,8 @@ mod tests {
         config.network.port = peer_port;
         config.network.pow_difficulty = 8;
         config.network.bootnodes.clear();
+        config.network.allow_local_peers = Some(true);
+        config.network.enable_upnp = Some(false);
         config.storage.data_dir = data.clone();
         config.storage.chunks_dir = data.join("chunks");
         config.metadata.soft_state.flush_interval_ms = 60000;
