@@ -698,7 +698,7 @@ export function Dashboard() {
                   Net Bilateral Credit
                   <InfoTooltip
                     label="Net Bilateral Credit"
-                    text="GiB-hours earned hosting peer shards minus GiB-hours burned storing yours. Keep Offered Quota around 2.2–2.5x your backed-up data so RS (8+6) overhead stays balanced."
+                    text="GiB-hours earned hosting peer shards minus GiB-hours burned storing yours. Keep Offered Quota around 2.2-2.5x your backed-up data so RS (8+6) overhead stays balanced."
                   />
                 </dt>
                 <dd className="mono">
@@ -740,7 +740,7 @@ export function Dashboard() {
           used={status.shard_storage_used_bytes}
           total={status.storage_usable_bytes}
           label="Hosted Storage Contribution"
-          tooltip="Encrypted peer shards stored on this host. Rule of thumb: backing up 1 TB requires offering ~2.2–2.5 TB to cover 1.75x RS (8+6) redundancy plus repair and bootstrap headroom."
+          tooltip="Encrypted peer shards stored on this host. Rule of thumb: backing up 1 TB requires offering ~2.2-2.5 TB to cover 1.75x RS (8+6) redundancy plus repair and bootstrap headroom."
           footer={
             <div className="space-y-2">
               <dl className="space-y-1">
@@ -749,7 +749,7 @@ export function Dashboard() {
                     Offered capacity
                     <InfoTooltip
                       label="Offered Capacity Rule of Thumb"
-                      text="Rule of thumb: 2.2–2.5x your target backup size (e.g., offer 2.2–2.5 TB to back up 1 TB) for 1.75x RS (8+6) overhead plus repair and bootstrap headroom."
+                      text="Rule of thumb: 2.2-2.5x your target backup size (e.g., offer 2.2-2.5 TB to back up 1 TB) for 1.75x RS (8+6) overhead plus repair and bootstrap headroom."
                     />
                   </dt>
                   <dd className="mono">{formatBytes(status.storage_quota_bytes)}</dd>

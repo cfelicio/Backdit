@@ -203,7 +203,7 @@ export function HostingTab({
                                                         <div className="text-muted text-[10px] mt-0.5">20+ audits passed</div>
                                                     )}
                                                 </td>
-                                                <td className="mono text-xs whitespace-nowrap">{isClientOnly ? '—' : p.score}</td>
+                                                <td className="mono text-xs whitespace-nowrap">{isClientOnly ? '-' : p.score}</td>
                                                 <td className="text-xs text-right whitespace-nowrap">
                                                     {p.ban_reason && (
                                                         <div className="text-muted text-[11px] mb-1">{p.ban_reason}</div>

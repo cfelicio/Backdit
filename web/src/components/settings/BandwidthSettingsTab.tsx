@@ -229,7 +229,7 @@ export function BandwidthSettingsTab({
                     {scheduleEnabled && (
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[var(--border-subtle)]">
                             <div>
-                                <label className="block text-xs text-muted mb-1">Window Start (UTC 0–23)</label>
+                                <label className="block text-xs text-muted mb-1">Window Start (UTC 0-23)</label>
                                 <input
                                     type="number"
                                     min="0"
@@ -240,7 +240,7 @@ export function BandwidthSettingsTab({
                                 />
                             </div>
                             <div>
-                                <label className="block text-xs text-muted mb-1">Window End (UTC 0–23)</label>
+                                <label className="block text-xs text-muted mb-1">Window End (UTC 0-23)</label>
                                 <input
                                     type="number"
                                     min="0"

@@ -124,7 +124,7 @@ fn create_and_commit_14_placements(
 }
 
 // ============================================================================
-// Test 1: Clean-Machine Capsule Hydration Drill (Master Plan §2166–2180)
+// Test 1: Clean-Machine Capsule Hydration Drill (Master Plan §2166-2180)
 // ============================================================================
 
 #[test]

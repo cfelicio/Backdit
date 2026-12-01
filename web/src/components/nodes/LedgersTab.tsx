@@ -112,7 +112,7 @@ export function LedgersTab({
                                 <th className="min-w-[120px]">
                                     <span className="inline-flex items-center gap-1">
                                         Uptime / Elastic
-                                        <InfoTooltip label="Uptime & Elastic Multiplier" text="Rolling 30-audit availability and active uptime-gated elastic surplus multiplier (1.0x–3.5x, tapering from 40% to 75% host disk)." />
+                                        <InfoTooltip label="Uptime & Elastic Multiplier" text="Rolling 30-audit availability and active uptime-gated elastic surplus multiplier (1.0x-3.5x, tapering from 40% to 75% host disk)." />
                                     </span>
                                 </th>
                                 <th className="min-w-[130px]">

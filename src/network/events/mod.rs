@@ -66,7 +66,7 @@ pub enum EffectiveNatStatus {
 ///   demotions, and reports `dht_mode = "full"` whenever routable external addresses are configured.
 /// - `Desktop`/`Seed`: requires consecutive failures across distinct peers before demoting from
 ///   `Public` to `Private`, and honors confirmed explicit `external_addresses` or bootnode
-///   dial-back probes so port-forwarded nodes stop bouncing in 3–4 peer swarms.
+///   dial-back probes so port-forwarded nodes stop bouncing in 3-4 peer swarms.
 #[derive(Clone, Debug)]
 pub struct NatHysteresis {
     profile: NetworkProfile,
