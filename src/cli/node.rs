@@ -613,6 +613,7 @@ mod tests {
         let mut config = BackditConfig::default();
         config.network.port = peer_port;
         config.network.pow_difficulty = 8;
+        config.network.bootnodes.clear();
         config.storage.data_dir = data.clone();
         config.storage.chunks_dir = data.join("chunks");
         config.metadata.soft_state.flush_interval_ms = 60000;
@@ -747,7 +748,21 @@ mod tests {
             .unwrap();
         let _api = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, api_port)).unwrap();
         let _tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, peer_port)).unwrap();
-        let _udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, peer_port)).unwrap();
+        // libp2p-quic drops its UDP socket inside a spawned endpoint driver task; allow a brief
+        // yield window for the runtime and kernel to release the UDP port on Linux.
+        let _udp = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, peer_port)) {
+                    Ok(sock) => break sock,
+                    Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!("unexpected UDP bind error after shutdown: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("UDP peer port was not released within 2s after shutdown");
         assert!(
             marker.exists(),
             "shutdown must retain unfinished recovery work"
