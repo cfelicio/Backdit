@@ -365,7 +365,10 @@ async fn production_v2_reopen_and_host_device_rotation_preserve_original_receipt
         );
         let host = disk.launch(true).await;
         let client = owner.client(&host).await;
-        assert_eq!(client.store(id, bytes, hash).await.unwrap(), receipt);
+        // v0.1.6: ResponseOperation::Stored enforces receipt.host_device_peer_id == actual_peer,
+        // so re-storing against a rotated device that returns the old device's receipt is rejected,
+        // while Get (ResponseOperation::Found) and Delete still accept the preserved historical receipt.
+        assert!(client.store(id, bytes, hash).await.is_err());
         assert_eq!(
             client
                 .get_verified(&receipt, hash)

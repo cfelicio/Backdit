@@ -276,10 +276,13 @@ impl PlacementClient {
 
     /// Fetch and authenticate an encrypted placement during disaster recovery when the
     /// full host `StorageReceipt` was omitted from the compact Root Capsule reference.
+    /// Verifies both the host-sealed ciphertext (`expected_sealed_root`) and the unsealed
+    /// shard plaintext (`expected_source_hash`).
     pub async fn get_recovered(
         &self,
         placement: PlacementId,
         expected_sealed_root: [u8; 32],
+        expected_source_hash: [u8; 32],
     ) -> Result<(StorageReceipt, LockedBuffer), NetworkError> {
         let reply = self
             .exchange(RequestOperation::Get { placement }, None)
@@ -306,7 +309,9 @@ impl PlacementClient {
                     &ciphertext,
                 )
                 .map_err(sealing_error)?;
-                if buffer.as_slice().len() as u64 != receipt.source_size {
+                if buffer.as_slice().len() as u64 != receipt.source_size
+                    || Sha256::digest(buffer.as_slice())[..] != expected_source_hash[..]
+                {
                     return Err(NetworkError::CorruptedPlacement);
                 }
                 Ok::<_, NetworkError>(buffer)

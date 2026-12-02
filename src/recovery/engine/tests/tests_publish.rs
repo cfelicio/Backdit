@@ -185,6 +185,35 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
                                     Err(e) => Err(crate::network::NetworkError::Protocol(e)),
                                 }
                             }
+                            RequestOperation::Get { placement } => {
+                                let entry = host.objects.lock().unwrap().get(placement).cloned();
+                                match entry {
+                                    Some((receipt, sealed_bytes)) => Response::signed(
+                                        &host.id,
+                                        &request.control,
+                                        request.control.auth.session,
+                                        ResponseOperation::Found { receipt },
+                                        sealed_bytes,
+                                        ts,
+                                    )
+                                    .map_err(|e| {
+                                        crate::network::NetworkError::Protocol(e.to_string())
+                                    }),
+                                    None => Response::signed(
+                                        &host.id,
+                                        &request.control,
+                                        request.control.auth.session,
+                                        ResponseOperation::Error {
+                                            code: crate::network::protocol::RemoteError::NotFound,
+                                        },
+                                        vec![],
+                                        ts,
+                                    )
+                                    .map_err(|e| {
+                                        crate::network::NetworkError::Protocol(e.to_string())
+                                    }),
+                                }
+                            }
                             RequestOperation::StoreCapsule { locator, .. } => {
                                 attempts.fetch_add(1, Ordering::Relaxed);
                                 let active = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
@@ -500,6 +529,7 @@ async fn test_chunked_capsule_5tb_catalog_and_delta_recovery() {
     let publish_cfg = RecoveryPublishConfig {
         target_segment_compressed_bytes: DEFAULT_CAPSULE_SEGMENT_TARGET_BYTES,
         compact_delta_count: 16,
+        ..RecoveryPublishConfig::default()
     };
     let pool = PlacementClientPool::new(owner.clone(), network.clone(), workers.clone());
 
@@ -843,11 +873,12 @@ async fn recovery_publish_filters_uneligible_peers_fails_over_past_24_and_report
                         length,
                         digest,
                     } => {
-                        let bytes = request
-                            .payload
-                            .as_ref()
-                            .map(|p| p.as_slice().to_vec())
-                            .unwrap_or_default();
+                        let payload = request.payload.unwrap();
+                        let permit = host.admission.admit(&request.control, ts).unwrap();
+                        let obj = host
+                            .admission
+                            .seal(&permit, owner_peer, *placement, payload, ts)
+                            .unwrap();
                         let receipt = StorageReceipt::sign(
                             ReceiptBinding {
                                 placement_id: *placement,
@@ -856,9 +887,9 @@ async fn recovery_publish_filters_uneligible_peers_fails_over_past_24_and_report
                                     .account()
                                     .storage_recipient_public(),
                                 source_size: *length,
-                                sealed_size: *length + 72,
-                                sealed_root: *digest,
-                                sealed_audit_root: *digest,
+                                sealed_size: obj.sealed_bytes().len() as u64,
+                                sealed_root: obj.sealed_root(),
+                                sealed_audit_root: obj.sealed_audit_root(),
                                 store_fingerprint: placement_store_fingerprint(
                                     *placement,
                                     server_owner.account().account_id(),
@@ -875,7 +906,7 @@ async fn recovery_publish_filters_uneligible_peers_fails_over_past_24_and_report
                         host.objects
                             .lock()
                             .unwrap()
-                            .insert(*placement, (receipt.clone(), bytes));
+                            .insert(*placement, (receipt.clone(), obj.sealed_bytes().to_vec()));
                         Response::signed(
                             &host.id,
                             &request.control,
@@ -885,6 +916,31 @@ async fn recovery_publish_filters_uneligible_peers_fails_over_past_24_and_report
                             ts,
                         )
                         .unwrap()
+                    }
+                    RequestOperation::Get { placement } => {
+                        let entry = host.objects.lock().unwrap().get(placement).cloned();
+                        match entry {
+                            Some((receipt, sealed_bytes)) => Response::signed(
+                                &host.id,
+                                &request.control,
+                                request.control.auth.session,
+                                ResponseOperation::Found { receipt },
+                                sealed_bytes,
+                                ts,
+                            )
+                            .unwrap(),
+                            None => Response::signed(
+                                &host.id,
+                                &request.control,
+                                request.control.auth.session,
+                                ResponseOperation::Error {
+                                    code: RemoteError::NotFound,
+                                },
+                                vec![],
+                                ts,
+                            )
+                            .unwrap(),
+                        }
                     }
                     RequestOperation::StoreCapsule { locator, .. } => Response::signed(
                         &host.id,

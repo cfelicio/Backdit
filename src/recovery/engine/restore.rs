@@ -10,6 +10,7 @@ async fn recover_single_segment(
     seg_ref: &CapsuleSegmentRef,
     host_directory: &[CapsuleHostDirEntry],
     pool: &PlacementClientPool,
+    metadata: &MetadataDb,
     account: &crate::account::AccountKeys,
 ) -> Result<SegmentPayload, RecoveryError> {
     let mut shard_slots: Vec<Option<Vec<u8>>> = vec![None; TOTAL_SHARDS];
@@ -30,10 +31,34 @@ async fn recover_single_segment(
                 peer,
             };
             let client = connect_or_fallback(pool, ep, &entry.address_hints).await?;
-            let (_, buf) = client
-                .get_recovered(placement_ref.placement_id, placement_ref.sealed_root)
-                .await?;
-            Ok::<_, RecoveryError>((slot, buf.as_slice().to_vec()))
+            match client
+                .get_recovered(
+                    placement_ref.placement_id,
+                    placement_ref.sealed_root,
+                    placement_ref.source_hash,
+                )
+                .await
+            {
+                Ok((_, buf)) => Ok::<_, RecoveryError>((slot, buf.as_slice().to_vec())),
+                Err(err) => {
+                    if matches!(err, crate::network::NetworkError::CorruptedPlacement) {
+                        warn!(
+                            peer = %peer,
+                            slot,
+                            segment = %seg_ref.segment_id,
+                            "Recovery segment shard failed source_hash/HPKE verification; penalizing host and skipping shard"
+                        );
+                        let now = current_time().unwrap_or(0);
+                        let _ = metadata.record_outbound_audit(
+                            &peer.to_bytes(),
+                            crate::metadata::OutboundAuditOutcome::FullFetchFail,
+                            now,
+                        );
+                        let _ = metadata.slash_partner_prepaid_credit(entry.account_id, now);
+                    }
+                    Err(RecoveryError::NetworkError(err))
+                }
+            }
         })
         .buffer_unordered(CAPSULE_PUBLISH_CONCURRENCY);
 
@@ -50,7 +75,7 @@ async fn recover_single_segment(
 
     if fetched < ERASURE_K {
         return Err(RecoveryError::InvalidBackup(format!(
-            "Insufficient segment shards recovered for {} ({fetched}/{ERASURE_K})",
+            "Insufficient verified segment shards recovered for {} ({fetched}/{ERASURE_K})",
             seg_ref.segment_id
         )));
     }
@@ -71,29 +96,79 @@ async fn recover_single_segment(
 
 /// Discovers, validates, reconstructs all segments (`buffer_unordered(4)`), merges deltas,
 /// and atomically hydrates a clean machine's `MetadataDb`.
+///
+/// Fails closed if all replicas advertising the highest verified `(sequence, created_at,
+/// ciphertext_hash)` fail `GetCapsule`, or if the winning sequence is older than the local
+/// `MetadataDb` sequence floor. Use [`restore_clean_machine_with_options`] with
+/// `allow_stale = true` to explicitly override rollback protection.
 pub async fn restore_clean_machine(
     identity: &IdentityBundle,
     metadata: &MetadataDb,
     network: &NetworkHandle,
     known_hosts: Option<&[PeerId]>,
 ) -> Result<(RecoveryCapsuleHeader, RecoveryCapsulePayload), RecoveryError> {
+    restore_clean_machine_with_options(identity, metadata, network, known_hosts, false).await
+}
+
+/// Variant of [`restore_clean_machine`] with an explicit opt-in `allow_stale` override
+/// for deliberate stale-capsule hydration after total loss of the newest replicas.
+pub async fn restore_clean_machine_with_options(
+    identity: &IdentityBundle,
+    metadata: &MetadataDb,
+    network: &NetworkHandle,
+    known_hosts: Option<&[PeerId]>,
+    allow_stale: bool,
+) -> Result<(RecoveryCapsuleHeader, RecoveryCapsulePayload), RecoveryError> {
     let account = identity.account();
     let locator = compute_capsule_locator(account);
-    let valid_replicas = poll_valid_capsule_replicas(identity, network, known_hosts).await?;
+    let valid_replicas =
+        poll_valid_capsule_replicas(identity, network, Some(metadata), known_hosts).await?;
+    let Some((_, top_header)) = valid_replicas.first() else {
+        return Err(RecoveryError::CapsuleResolutionFailed);
+    };
+    let winning_key = (
+        top_header.sequence,
+        top_header.created_at,
+        top_header.ciphertext_hash,
+    );
     if let Some(summary) = summarize_discovered_replicas(&valid_replicas) {
         info!(
             sequence = summary.capsule_sequence,
             published_unix = summary.capsule_published_unix,
             confirming_hosts = summary.confirming_hosts,
-            "Discovered Recovery Capsule #{} · Published {} · Confirmed across {} hosts",
+            equivocation_detected = summary.equivocation_detected,
+            "Discovered Recovery Capsule #{} · Published {} · Confirmed across {} distinct host accounts",
             summary.capsule_sequence,
             summary.capsule_published_unix,
             summary.confirming_hosts
         );
     }
 
+    // Enforce local monotonic sequence floor on non-empty databases unless explicitly overridden.
+    if !allow_stale
+        && let Ok(local_seq) = metadata.last_published_capsule_seq()
+        && local_seq > 0
+        && winning_key.0 < local_seq
+    {
+        return Err(RecoveryError::InvalidBackup(format!(
+            "Refusing capsule rollback: discovered sequence {} is older than local monotonic floor {}",
+            winning_key.0, local_seq
+        )));
+    }
+
+    // Fail closed on the highest verified (sequence, created_at, ciphertext_hash) unless
+    // the caller explicitly opted into stale-capsule fallback.
+    let candidate_replicas: Vec<_> = if allow_stale {
+        valid_replicas
+    } else {
+        valid_replicas
+            .into_iter()
+            .filter(|(_, h)| (h.sequence, h.created_at, h.ciphertext_hash) == winning_key)
+            .collect()
+    };
+
     let mut fetched_root: Option<(RecoveryCapsuleHeader, RecoveryRootBody)> = None;
-    for (winner_session, winner_header) in valid_replicas {
+    for (winner_session, winner_header) in candidate_replicas {
         let Ok(now) = current_time() else {
             continue;
         };
@@ -158,7 +233,8 @@ pub async fn restore_clean_machine(
                 let host_dir = Arc::clone(&host_dir);
                 async move {
                     let seg_payload =
-                        recover_single_segment(&seg_ref, &host_dir, &pool, account).await?;
+                        recover_single_segment(&seg_ref, &host_dir, &pool, metadata, account)
+                            .await?;
                     Ok((idx, seg_payload))
                 }
             })

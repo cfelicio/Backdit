@@ -64,6 +64,9 @@ pub type RecoveryRootCapsule = RecoveryCapsule;
 pub struct RecoveryPublishConfig {
     pub target_segment_compressed_bytes: usize,
     pub compact_delta_count: usize,
+    /// When true (alpha `allow_degraded_open_mesh` or `friends_only` `allow_degraded_backups`),
+    /// allow wrapping recovery segment shards round-robin across `< 14` available hosts.
+    pub allow_degraded_hosts: bool,
 }
 
 impl Default for RecoveryPublishConfig {
@@ -71,6 +74,7 @@ impl Default for RecoveryPublishConfig {
         Self {
             target_segment_compressed_bytes: DEFAULT_CAPSULE_SEGMENT_TARGET_BYTES,
             compact_delta_count: DEFAULT_CAPSULE_DELTA_COMPACTION_COUNT,
+            allow_degraded_hosts: false,
         }
     }
 }
@@ -96,6 +100,8 @@ pub struct SegmentPlacementRef {
     pub host_idx: u32,
     pub placement_id: PlacementId,
     pub sealed_root: [u8; 32],
+    /// SHA-256 of the unsealed Reed-Solomon shard bytes (verified before RS decode).
+    pub source_hash: [u8; 32],
 }
 
 /// Signed metadata pointer to one immutable `8+6` erasure-coded catalog segment.
@@ -140,6 +146,11 @@ impl RecoveryRootBody {
         if self.sequence != header.sequence {
             return Err(RecoveryError::InvalidBackup(
                 "Root body sequence does not match capsule header".into(),
+            ));
+        }
+        if self.timestamp != header.created_at {
+            return Err(RecoveryError::InvalidBackup(
+                "Root body timestamp does not match capsule header".into(),
             ));
         }
         for entry in &self.host_directory {
@@ -386,7 +397,9 @@ pub fn seal_root_capsule(
     let mut header = RecoveryCapsuleHeader {
         magic: CAPSULE_MAGIC,
         version: CAPSULE_VERSION,
+        subtype: crate::recovery::capsule::CAPSULE_SUBTYPE_ROOT,
         owner_account_id: account.account_id(),
+        locator: crate::recovery::capsule::compute_capsule_locator(account),
         sequence,
         created_at: body.timestamp,
         nonce,
@@ -435,9 +448,19 @@ pub fn unseal_root_capsule(
     ciphertext: &[u8],
     account: &AccountKeys,
 ) -> Result<RecoveryRootBody, RecoveryError> {
+    if header.subtype != crate::recovery::capsule::CAPSULE_SUBTYPE_ROOT {
+        return Err(RecoveryError::InvalidBackup(
+            "Root capsule subtype mismatch (expected root)".into(),
+        ));
+    }
     if header.owner_account_id != account.account_id() {
         return Err(RecoveryError::InvalidBackup(
             "Root capsule account does not match expected account".into(),
+        ));
+    }
+    if header.locator != crate::recovery::capsule::compute_capsule_locator(account) {
+        return Err(RecoveryError::InvalidBackup(
+            "Root capsule locator does not match expected account locator".into(),
         ));
     }
     header.verify_signature()?;

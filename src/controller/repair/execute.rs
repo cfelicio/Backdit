@@ -235,7 +235,16 @@ impl Controller {
                                 match client.audit_with_notice(receipt).await {
                                     Ok(draining_deadline) => {
                                         outcome = ProbeOutcome::VerifiedAudit;
-                                        draining = draining_deadline.is_some();
+                                        if let Some(deadline) = draining_deadline {
+                                            let now =
+                                                crate::common::time::unix_timestamp().unwrap_or(0);
+                                            draining = !matches!(
+                                                crate::metadata::classify_draining_deadline(
+                                                    deadline, now
+                                                ),
+                                                crate::metadata::DrainingDeadlineStatus::OutOfBounds
+                                            );
+                                        }
                                         break;
                                     }
                                     Err(crate::network::NetworkError::CorruptedPlacement) => {
@@ -311,11 +320,18 @@ impl Controller {
         // Record the assessment sweep in metadata and update peer stats from probes
         let policy = config.policy.clone();
         let obs_clone = observations.clone();
+        let draining_for_db = draining_indices.clone();
         let assessment_now = crate::common::time::unix_timestamp()?;
         let _state = self
             .metadata_work(move |db| {
                 for obs in &obs_clone {
                     if let Some(host) = &obs.placement.host {
+                        let ts = obs.observed_at.max(assessment_now);
+                        if draining_for_db.contains(&obs.placement.shard_index) {
+                            // Do NOT award +1 reputation score on draining responses; apply cooldown.
+                            let _ = db.record_draining_notice(&host.device_peer_id, ts, false);
+                            continue;
+                        }
                         let outcome = match obs.outcome {
                             ProbeOutcome::VerifiedAudit | ProbeOutcome::VerifiedGet => {
                                 Some(crate::metadata::OutboundAuditOutcome::MerklePass)
@@ -329,11 +345,7 @@ impl Controller {
                             ProbeOutcome::Unknown => None,
                         };
                         if let Some(outcome) = outcome {
-                            let _ = db.record_outbound_audit(
-                                &host.device_peer_id,
-                                outcome,
-                                obs.observed_at.max(assessment_now),
-                            );
+                            let _ = db.record_outbound_audit(&host.device_peer_id, outcome, ts);
                         }
                     }
                 }
@@ -587,9 +599,15 @@ impl Controller {
                 .await?;
             let stripe_bytes = reconstructed.len() as u64;
             let cpu = crate::workers::PlacementCpu::with_workers(self.workers.clone());
+            let stripe_ctx = vault::StripeContext::new(
+                backup.owner_account_id,
+                backup.file_id,
+                backup.file_version_id,
+                stripe_idx,
+            );
             let (_chunk_manifest, shards) = cpu
                 .run(move || {
-                    vault::process_chunk(&reconstructed.data, &key_bytes, &nonce, stripe_idx)
+                    vault::process_chunk(&reconstructed.data, &key_bytes, &nonce, &stripe_ctx)
                 })
                 .await??;
             crate::metrics::inc_repair_from_p2p();

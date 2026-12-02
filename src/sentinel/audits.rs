@@ -350,7 +350,10 @@ impl Sentinel {
                                         receipt.sealed_size
                                     }
                                     AuditVerification::MerkleOnly => {
-                                        merkle_pass += 1;
+                                        // Do NOT award +1 reputation score on draining audit responses.
+                                        if draining_deadline.is_none() {
+                                            merkle_pass += 1;
+                                        }
                                         (crate::storage::audit::BLOCK_BYTES as u64)
                                             .min(receipt.sealed_size)
                                     }
@@ -358,17 +361,59 @@ impl Sentinel {
                                 db.record_bilateral_traffic(host.account_id, 128, audited_bytes);
                                 audits_performed.fetch_add(1, Ordering::Relaxed);
                                 if let Some(deadline) = draining_deadline {
-                                    info!(
-                                        placement = %placement.id,
-                                        peer = ?hex::encode(&peer_id),
-                                        deadline,
-                                        "Risk audit: host advertised graceful Draining notice; queuing clean migration without penalty"
-                                    );
-                                    out.failed_stripes.insert((
-                                        placement.file_id,
-                                        placement.file_version_id,
-                                        placement.chunk_index as u32,
-                                    ));
+                                    match crate::metadata::classify_draining_deadline(deadline, now) {
+                                        crate::metadata::DrainingDeadlineStatus::Valid(valid_dl) => {
+                                            let allow_migration = db
+                                                .record_draining_notice(&peer_id, now, true)
+                                                .unwrap_or(false);
+                                            if allow_migration {
+                                                info!(
+                                                    placement = %placement.id,
+                                                    peer = ?hex::encode(&peer_id),
+                                                    deadline = valid_dl,
+                                                    "Risk audit: host advertised graceful Draining notice; queuing clean migration without score reward"
+                                                );
+                                                out.failed_stripes.insert((
+                                                    placement.file_id,
+                                                    placement.file_version_id,
+                                                    placement.chunk_index as u32,
+                                                ));
+                                            } else {
+                                                warn!(
+                                                    placement = %placement.id,
+                                                    peer = ?hex::encode(&peer_id),
+                                                    "Risk audit: host exceeded daily draining migration cap; throttling churn"
+                                                );
+                                            }
+                                        }
+                                        crate::metadata::DrainingDeadlineStatus::Expired => {
+                                            let allow_migration = db
+                                                .record_draining_notice(&peer_id, now, true)
+                                                .unwrap_or(false);
+                                            warn!(
+                                                placement = %placement.id,
+                                                peer = ?hex::encode(&peer_id),
+                                                deadline,
+                                                "Risk audit: host advertised already-expired draining deadline; treating as ungraceful"
+                                            );
+                                            if allow_migration {
+                                                out.failed_stripes.insert((
+                                                    placement.file_id,
+                                                    placement.file_version_id,
+                                                    placement.chunk_index as u32,
+                                                ));
+                                            }
+                                        }
+                                        crate::metadata::DrainingDeadlineStatus::OutOfBounds => {
+                                            let _ = db.record_draining_notice(&peer_id, now, false);
+                                            warn!(
+                                                placement = %placement.id,
+                                                peer = ?hex::encode(&peer_id),
+                                                deadline,
+                                                "Risk audit: ignoring out-of-bounds draining_deadline (> now + 8d) and applying placement cooldown"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             Err(ref err)

@@ -276,7 +276,50 @@ pub fn port_mapped_external_candidates(
     quic.push(Protocol::Udp(listen_port));
     quic.push(Protocol::QuicV1);
 
-    vec![tcp, quic]
+    vec![quic, tcp]
+}
+
+/// Given a confirmed global `/ip4|ip6/<IP>/tcp/<port>` address, returns the sibling
+/// `/ip4|ip6/<IP>/udp/<port>/quic-v1` address (and vice versa), stripping any trailing `/p2p/...`.
+///
+/// Advertising both transports after AutoNAT confirms reachability lets peers race QUIC + TCP
+/// in parallel so 1-RTT QUIC wins whenever UDP is forwarded, while seamlessly falling back to TCP.
+pub fn sibling_transport_addr(addr: &Multiaddr) -> Option<Multiaddr> {
+    if !is_routable_external_addr(addr) {
+        return None;
+    }
+    let ip_proto = addr.iter().find_map(|p| match p {
+        Protocol::Ip4(v4) if is_global_unicast_ip(IpAddr::V4(v4)) => Some(Protocol::Ip4(v4)),
+        Protocol::Ip6(v6) if is_global_unicast_ip(IpAddr::V6(v6)) => Some(Protocol::Ip6(v6)),
+        _ => None,
+    })?;
+    let mut tcp_port = None;
+    let mut udp_port = None;
+    let mut has_quic = false;
+    for proto in addr.iter() {
+        match proto {
+            Protocol::Tcp(p) if p > 0 => tcp_port = Some(p),
+            Protocol::Udp(p) if p > 0 => udp_port = Some(p),
+            Protocol::QuicV1 => has_quic = true,
+            _ => {}
+        }
+    }
+    if let Some(port) = tcp_port {
+        let mut quic = Multiaddr::empty();
+        quic.push(ip_proto);
+        quic.push(Protocol::Udp(port));
+        quic.push(Protocol::QuicV1);
+        Some(quic)
+    } else if let Some(port) = udp_port
+        && has_quic
+    {
+        let mut tcp = Multiaddr::empty();
+        tcp.push(ip_proto);
+        tcp.push(Protocol::Tcp(port));
+        Some(tcp)
+    } else {
+        None
+    }
 }
 
 /// Coarse network prefix derived from observed remote connection endpoints (`/24` IPv4, `/48` IPv6, or relayed).
@@ -743,9 +786,11 @@ mod tests {
 
         // RecoveryRootBody validation rejects > MAX_PEER_ADDRESS_HINTS hints cleanly.
         let header = RecoveryCapsuleHeader {
-            magic: *b"SYMCAP02",
-            version: 2,
+            magic: *b"BKDTCAP1",
+            version: 1,
+            subtype: crate::recovery::capsule::CAPSULE_SUBTYPE_ROOT,
             owner_account_id: acc,
+            locator: [9u8; 32],
             sequence: 1,
             created_at: 1_000,
             nonce: [1u8; 24],
@@ -757,6 +802,7 @@ mod tests {
             host_idx: 0,
             placement_id: PlacementId::random(),
             sealed_root: [6u8; 32],
+            source_hash: [7u8; 32],
         }; crate::config::TOTAL_SHARDS];
         let mut host_directory = Vec::with_capacity(crate::config::TOTAL_SHARDS);
         for (idx, slot) in dummy_placements.iter_mut().enumerate() {
@@ -778,6 +824,7 @@ mod tests {
                 host_idx: idx as u32,
                 placement_id: PlacementId::random(),
                 sealed_root: [6u8; 32],
+                source_hash: [7u8; 32],
             };
         }
         let dummy_seg = CapsuleSegmentRef {

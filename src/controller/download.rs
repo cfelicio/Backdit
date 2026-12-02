@@ -386,6 +386,12 @@ impl Controller {
         };
         let key = self.encryption_key;
         let nonce = manifest.nonce;
+        let stripe_ctx = vault::StripeContext::new(
+            backup.owner_account_id,
+            backup.file_id,
+            backup.file_version_id,
+            chunk,
+        );
         Ok(PlacementCpu::with_workers(self.workers.clone())
             .run(move || {
                 let bytes = vault::reconstruct_chunk_bounded(
@@ -393,6 +399,7 @@ impl Controller {
                     &chunk_manifest,
                     &key,
                     &nonce,
+                    &stripe_ctx,
                     expected_length,
                 )?;
                 if bytes.len() != expected_length {

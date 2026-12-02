@@ -472,6 +472,11 @@ pub(super) fn handle_autonat_event(
                 let is_bootnode = ctx.bootnode_peers.contains(&peer);
                 let promoted = ctx.nat_hysteresis.on_probe_success();
                 swarm.add_external_address(address.clone());
+                if let Some(sibling) =
+                    crate::network::address_hygiene::sibling_transport_addr(&address)
+                {
+                    swarm.add_external_address(sibling);
+                }
                 swarm
                     .behaviour_mut()
                     .kademlia

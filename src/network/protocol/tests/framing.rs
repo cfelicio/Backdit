@@ -234,7 +234,9 @@ fn historical_receipt_survives_host_device_replacement_and_checks_revocation_at_
         f.now + 1,
     )
     .unwrap();
-    let response = Response::signed(
+    // v0.1.6: ResponseOperation::Stored must reject a receipt signed by a different device PeerId
+    // or with a stale stored_at (< now - REQUEST_TTL).
+    let stored_response = Response::signed(
         &replacement,
         &request.control,
         token,
@@ -245,9 +247,110 @@ fn historical_receipt_survives_host_device_replacement_and_checks_revocation_at_
         f.now + 2,
     )
     .unwrap();
-    response
+    assert!(
+        stored_response
+            .verify_for(
+                &request.control,
+                replacement.device_keypair().public().to_peer_id(),
+                Some(f.host.account().account_id()),
+                std::slice::from_ref(&later_revocation),
+                f.now + 2,
+            )
+            .is_err(),
+        "Stored must reject receipt whose host_device_peer_id != actual_peer"
+    );
+
+    // Same-peer Stored with stale stored_at (< now - REQUEST_TTL) must also be rejected.
+    let stale_now = f.now + 200;
+    let mut stale_payload = UnsealedPayload::allocate(b"durable receipt".len()).unwrap();
+    stale_payload
+        .as_mut_slice()
+        .copy_from_slice(b"durable receipt");
+    let stale_req = Request::signed(
+        &f.owner,
+        Some(f.host.account().account_id()),
+        token,
+        RequestOperation::Store {
+            placement: receipt.placement_id,
+            length: receipt.source_size,
+            digest: Sha256::digest(b"durable receipt").into(),
+        },
+        Some(stale_payload),
+        stale_now,
+    )
+    .unwrap();
+    let stale_stored = Response::signed(
+        &f.host,
+        &stale_req.control,
+        token,
+        ResponseOperation::Stored {
+            receipt: receipt.clone(),
+        },
+        vec![],
+        stale_now,
+    )
+    .unwrap();
+    assert!(
+        stale_stored
+            .verify_for(
+                &stale_req.control,
+                f.host.device_keypair().public().to_peer_id(),
+                Some(f.host.account().account_id()),
+                &[],
+                stale_now,
+            )
+            .is_err(),
+        "Stored must reject receipt with stale stored_at < now - REQUEST_TTL"
+    );
+
+    // Historical receipts still survive host device replacement on Get (ResponseOperation::Found)
+    // as long as the original signer was not revoked at stored_at.
+    let sealed_bytes = vec![0xABu8; receipt.sealed_size as usize];
+    let sealed_root: [u8; 32] = Sha256::digest(&sealed_bytes).into();
+    let sealed_audit_root = crate::storage::audit::SealedAuditTree::new(&sealed_bytes)
+        .unwrap()
+        .root();
+    let get_receipt = StorageReceipt::sign(
+        ReceiptBinding {
+            placement_id: receipt.placement_id,
+            owner_account_id: f.owner.account().account_id(),
+            storage_recipient_public_key: f.owner.account().storage_recipient_public(),
+            source_size: receipt.source_size,
+            sealed_size: receipt.sealed_size,
+            sealed_root,
+            sealed_audit_root,
+            store_fingerprint: receipt.store_fingerprint,
+        },
+        f.now,
+        f.host.certificate(),
+        f.host.device_keypair(),
+    )
+    .unwrap();
+    let get_request = Request::signed(
+        &f.owner,
+        Some(f.host.account().account_id()),
+        token,
+        RequestOperation::Get {
+            placement: get_receipt.placement_id,
+        },
+        None,
+        f.now + 2,
+    )
+    .unwrap();
+    let found_response = Response::signed(
+        &replacement,
+        &get_request.control,
+        token,
+        ResponseOperation::Found {
+            receipt: get_receipt,
+        },
+        sealed_bytes,
+        f.now + 2,
+    )
+    .unwrap();
+    found_response
         .verify_for(
-            &request.control,
+            &get_request.control,
             replacement.device_keypair().public().to_peer_id(),
             Some(f.host.account().account_id()),
             &[later_revocation],

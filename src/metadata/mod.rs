@@ -58,7 +58,11 @@ pub use capsule_ops::{
 pub use db::*;
 pub use host_placement::*;
 pub use pack_ops::PackDeleteAction;
-pub use peer_ops::OutboundAuditOutcome;
+pub use peer_ops::{
+    DRAINING_DEADLINE_MAX_FUTURE_SECS, DRAINING_DEADLINE_PAST_SLACK_SECS,
+    DRAINING_PLACEMENT_COOLDOWN_SECS, DrainingDeadlineStatus,
+    MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY, OutboundAuditOutcome, classify_draining_deadline,
+};
 pub use placement::*;
 pub use profile::{DEFAULT_STRIPE_MIB, StripeProfile};
 pub use reliable_peers::{

@@ -10,7 +10,11 @@ pub(super) const OFFLINE_RETRY_INTERVAL_SECS: u64 = 10 * 60;
 
 mod audit_ops;
 
-pub use audit_ops::OutboundAuditOutcome;
+pub use audit_ops::{
+    DRAINING_DEADLINE_MAX_FUTURE_SECS, DRAINING_DEADLINE_PAST_SLACK_SECS,
+    DRAINING_PLACEMENT_COOLDOWN_SECS, DrainingDeadlineStatus,
+    MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY, OutboundAuditOutcome, classify_draining_deadline,
+};
 
 impl MetadataDb {
     // ========================================================================

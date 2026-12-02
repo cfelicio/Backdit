@@ -18,7 +18,7 @@ use std::{io, sync::Arc};
 
 /// Length-delimited exchanges on a reusable stream.
 pub const STREAM_PROTOCOL: libp2p::StreamProtocol =
-    libp2p::StreamProtocol::new("/backdit/placement-stream/1.1.0");
+    libp2p::StreamProtocol::new("/backdit/placement-stream/1.2.0");
 pub const WIRE_VERSION: u16 = 1;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024;
 const MAX_SEALED_BYTES: usize = 64 * 1024 * 1024;
@@ -77,15 +77,15 @@ impl PacketAuth {
         // Public fixed-type structs have no unordered maps. Unknown/duplicate fields
         // are rejected on input; signatures cover canonical typed serialization.
         let body = serde_json::to_vec(body).map_err(|_| invalid())?;
-        let certificate = serde_json::to_vec(&self.certificate).map_err(|_| invalid())?;
-        if body.len() > MAX_CONTROL_BYTES || certificate.len() > 8 * 1024 {
+        let cert_hash = self.certificate.canonical_hash().map_err(|_| invalid())?;
+        if body.len() > MAX_CONTROL_BYTES {
             return Err(invalid());
         }
         let mut bytes = b"backdit/placement-packet/signature".to_vec();
         bytes.extend_from_slice(&WIRE_VERSION.to_be_bytes());
         bytes.extend_from_slice(&self.version.to_be_bytes());
         bytes.push(u8::from(response));
-        bytes.extend_from_slice(&Sha256::digest(certificate));
+        bytes.extend_from_slice(&cert_hash);
         bytes.push(u8::from(self.target.is_some()));
         bytes.extend_from_slice(
             self.target

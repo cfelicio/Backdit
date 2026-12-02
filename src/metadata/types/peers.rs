@@ -165,6 +165,17 @@ pub struct PeerStats {
     /// True while the peer's latest audit attempt timed out unreachable (freezes positive
     /// prepaid credit accrual until the peer responds again).
     pub is_currently_unreachable: bool,
+
+    // ========================================================================
+    // Draining Cooldown & Anti-Churn Rate Limiting (v0.1.6)
+    // ========================================================================
+    /// Unix timestamp until which new upload/repair placements should skip this host
+    /// because it recently advertised graceful draining notices.
+    pub draining_cooldown_until: u64,
+    /// Number of client-side draining migrations triggered by this host on `last_draining_migration_day`.
+    pub draining_migrations_today: u32,
+    /// UTC epoch day (`now / 86400`) corresponding to `draining_migrations_today`.
+    pub last_draining_migration_day: u64,
 }
 
 impl Default for PeerStats {
@@ -221,7 +232,17 @@ impl Default for PeerStats {
             audit_availability_window: 0,
             audit_availability_samples: 0,
             is_currently_unreachable: false,
+            draining_cooldown_until: 0,
+            draining_migrations_today: 0,
+            last_draining_migration_day: 0,
         }
+    }
+}
+
+impl PeerStats {
+    /// Returns true while this host is on a draining placement cooldown.
+    pub fn is_draining_cooldown(&self, now: u64) -> bool {
+        self.draining_cooldown_until > now
     }
 }
 

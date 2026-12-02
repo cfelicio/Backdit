@@ -4,6 +4,38 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-01
+
+### Breaking (Pre-Launch Alpha Schema, Wire & Crypto Format Bump)
+- **`redb` metadata schema bumped (`METADATA_SCHEMA_VERSION = 2 -> 3`):** Added `draining_cooldown_until`, `draining_migrations_today`, and `last_draining_migration_day` to `PeerStats`, plus `source_hash: [u8; 32]` on `SegmentPlacementRef`. Opening an older `v0.1.5` (`schema 2`) database fails fast with an actionable `v0.1.6` alpha-reset error.
+- **Wire protocol bumped (`1.1.0 -> 1.2.0`):** Bumped Kademlia/Identify `PROTOCOL_ID` to `"/backdit/1.2.0"`, Identify `AGENT_VERSION_PREFIX` to `"backdit/1.2.0"`, and `PlacementStreams` `STREAM_PROTOCOL` to `"/backdit/placement-stream/1.2.0"`.
+- **`RecoveryCapsuleHeader` expanded (`188 -> 221` bytes):** Bound `subtype: u8` (`CAPSULE_SUBTYPE_MONOLITHIC = 0`, `CAPSULE_SUBTYPE_ROOT = 1`) and `locator: [u8; 32]` directly into the fixed binary header, Ed25519 signing transcript, and AEAD AAD.
+- **Per-object vault stripe subkeys & explicit AEAD AAD (`StripeContext`):** Replaced raw account-wide `file_root` / empty AAD stripe encryption with per-object/per-version HKDF-SHA256 subkeys (`backdit/vault-stripe-key/v1`) and explicit XChaCha20-Poly1305 AAD (`backdit/vault-stripe-aad/v1\0 || owner_account_id || object_id || version_id || chunk_index`) across normal uploads, `PackData`, full & HTTP `Range` downloads, Zero-WAN local-source repair, and 8-of-14 P2P repair.
+- **Canonical binary certificate hashing:** Added `DeviceCertificate::canonical_hash()` (`SHA256(signing_bytes() || signature)`) and replaced `serde_json::to_vec` certificate hashing in `StorageReceipt` and `PacketAuth`.
+
+### Security
+- **Eliminated capsule segment store-time poisoning & silent repair corruption amplification:**
+  - Pinned unsealed per-shard `source_hash: [u8; 32]` in `SegmentPlacementRef` and enforced `Sha256(unsealed) == expected_source_hash` in `PlacementClient::get_recovered`.
+  - Always run full `client.get_verified` (HPKE unseal + `source_hash`) on Recovery Capsule segment shard uploads and repairs.
+  - `recover_single_segment` and `repair_degraded_capsule_segments` now discard poisoned shards, penalize the host (`FullFetchFail` + prepaid credit slash), and continue fetching from remaining hosts instead of aborting at the first 8 responses.
+  - `repair_degraded_capsule_segments` now authenticates `rs_decode_raw` output via `unseal_segment` (AEAD + `plaintext_blake3`) before re-encoding or republishing.
+- **Eliminated silent capsule rollback & hardened discovery:**
+  - `restore_clean_machine` now fails closed if all replicas matching the highest verified `(sequence, created_at, ciphertext_hash)` fail `GetCapsule`, and enforces the local `MetadataDb` monotonic sequence floor (`winner.sequence >= local_seq`) unless explicitly overridden via `restore_clean_machine_with_options(..., allow_stale: true)`.
+  - `discover.rs` raises the provider cap to `64` (prioritizing `known_hosts`, sticky bilateral partners, reliable cached peers, and subnet-diversified DHT providers), verifies `header.locator` and `CAPSULE_SUBTYPE_ROOT`, deduplicates `confirming_hosts` by `AccountId` per exact `ciphertext_hash`, breaks ties deterministically, and surfaces `equivocation_detected` warnings.
+  - `RecoveryRootBody::validate` now asserts `self.timestamp == header.created_at`.
+- **Selective upload `get_verified` & elastic `FullFetch` gate:**
+  - `distribute_shards` spot-checks 1 random shard per bulk stripe plus shards placed on unproven Interns (`full_fetch_audits_pass < 5`) via serialized `get_verified` (crediting `record_upload_full_verify_pass` without skewing Sentinel's audit schedule).
+  - `PeerStats::elastic_multiplier` now requires `full_fetch_audits_pass >= 1` before unlocking multipliers `> 1.0x`.
+- **Hardened `draining_deadline` & `ResponseOperation::Stored` receipts:**
+  - Validated `draining_deadline` within `[now - 5m, now + 8d]` (`classify_draining_deadline`), suppressed `+1` reputation score rewards on draining audit responses, added a `24h` placement cooldown (`is_draining_cooldown`), and capped client-side draining migrations at `32`/host/day (`record_draining_notice`).
+  - `ResponseOperation::Stored` now enforces `receipt.stored_at >= now.saturating_sub(REQUEST_TTL)` and `receipt.host_device_peer_id == actual_peer` (while `ResponseOperation::Found` continues to accept historical receipts across host device rotation).
+
+### Added
+- **Dual QUIC + TCP external address advertisement:** Prioritized `/udp/<port>/quic-v1` ahead of `/tcp/<port>` during AutoNAT port-forward probing and added `sibling_transport_addr` so confirming either transport advertises both QUIC and TCP (IPv4 and IPv6), allowing peers to race both in parallel and prefer 1-RTT QUIC automatically.
+
+### Fixed
+- **Recovery Capsule publishing under degraded alpha/private modes:** Added `allow_degraded_hosts` to `RecoveryPublishConfig` and enabled it when `allow_degraded_open_mesh` (Open mode) or `allow_degraded_backups` (Friends-Only mode) is active, wrapping recovery segment shards round-robin across `< 14` available hosts instead of failing with `Insufficient storage credit or eligible hosts for recovery metadata (1/14 hosts)`.
+
 ## [0.1.5] - 2026-12-01
 
 ### Fixed

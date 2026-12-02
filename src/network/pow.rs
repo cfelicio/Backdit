@@ -4,7 +4,7 @@ use libp2p::PeerId;
 use sha2::{Digest, Sha256};
 
 /// Agent version prefix for Identify protocol.
-pub const AGENT_VERSION_PREFIX: &str = "backdit/1.1.0";
+pub const AGENT_VERSION_PREFIX: &str = "backdit/1.2.0";
 
 /// Coarse storage capacity band advertised in Identify (`;tier=S|M|L|XL`) for 50/50 tier sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -1,27 +1,45 @@
 use super::*;
 
+fn test_ctx(chunk_index: u32) -> StripeContext {
+    StripeContext {
+        owner_account_id: [0x11; 32],
+        object_id: [0x22; 16],
+        version_id: [0x33; 16],
+        chunk_index,
+    }
+}
+
 #[test]
 fn reconstruction_rejects_oversized_output_and_malformed_lengths() {
     let source = vec![0; 1024 * 1024];
-    let (manifest, shards) = process_chunk(&source, &[7; 32], &[8; 24], 0).unwrap();
+    let ctx = test_ctx(0);
+    let (manifest, shards) = process_chunk(&source, &[7; 32], &[8; 24], &ctx).unwrap();
     let mut available: Vec<_> = shards.into_iter().map(Some).collect();
     for index in [0, 1, 3, 5, 7, 13] {
         available[index] = None;
     }
     assert!(matches!(
-        reconstruct_chunk_bounded(&available, &manifest, &[7; 32], &[8; 24], 1024),
+        reconstruct_chunk_bounded(&available, &manifest, &[7; 32], &[8; 24], &ctx, 1024),
         Err(VaultError::Decompression(_))
     ));
     assert_eq!(
-        reconstruct_chunk_bounded(&available, &manifest, &[7; 32], &[8; 24], source.len()).unwrap(),
+        reconstruct_chunk_bounded(
+            &available,
+            &manifest,
+            &[7; 32],
+            &[8; 24],
+            &ctx,
+            source.len()
+        )
+        .unwrap(),
         source
     );
     let mut malformed = manifest.clone();
     malformed.shard_hashes.pop();
-    assert!(reconstruct_chunk(&available, &malformed, &[7; 32], &[8; 24]).is_err());
+    assert!(reconstruct_chunk(&available, &malformed, &[7; 32], &[8; 24], &ctx).is_err());
     malformed = manifest;
     malformed.data_len += ERASURE_K;
-    assert!(reconstruct_chunk(&available, &malformed, &[7; 32], &[8; 24]).is_err());
+    assert!(reconstruct_chunk(&available, &malformed, &[7; 32], &[8; 24], &ctx).is_err());
 }
 use rand::Rng;
 
@@ -36,10 +54,11 @@ fn test_vault_chunk_processing() {
     let mut nonce = [0u8; 24];
     rand::rng().fill_bytes(&mut key);
     rand::rng().fill_bytes(&mut nonce);
+    let ctx = test_ctx(0);
 
     // Process the chunk
     let (manifest, shards) =
-        process_chunk(&original_data, &key, &nonce, 0).expect("process_chunk should succeed");
+        process_chunk(&original_data, &key, &nonce, &ctx).expect("process_chunk should succeed");
 
     // Verify we got 14 shards
     assert_eq!(shards.len(), TOTAL_SHARDS);
@@ -58,7 +77,7 @@ fn test_vault_chunk_processing() {
     assert_eq!(remaining, 8);
 
     // Reconstruct from remaining shards
-    let reconstructed = reconstruct_chunk(&available_shards, &manifest, &key, &nonce)
+    let reconstructed = reconstruct_chunk(&available_shards, &manifest, &key, &nonce, &ctx)
         .expect("reconstruct_chunk should succeed");
 
     // Verify reconstruction matches original
@@ -75,15 +94,16 @@ fn test_small_data_processing() {
     let mut nonce = [0u8; 24];
     rand::rng().fill_bytes(&mut key);
     rand::rng().fill_bytes(&mut nonce);
+    let ctx = test_ctx(0);
 
     let (manifest, shards) =
-        process_chunk(original_data, &key, &nonce, 0).expect("process_chunk should succeed");
+        process_chunk(original_data, &key, &nonce, &ctx).expect("process_chunk should succeed");
 
     assert_eq!(shards.len(), TOTAL_SHARDS);
 
     // Reconstruct with all shards
     let available_shards: Vec<Option<Shard>> = shards.into_iter().map(Some).collect();
-    let reconstructed = reconstruct_chunk(&available_shards, &manifest, &key, &nonce)
+    let reconstructed = reconstruct_chunk(&available_shards, &manifest, &key, &nonce, &ctx)
         .expect("reconstruct_chunk should succeed");
 
     assert_eq!(reconstructed, original_data);
@@ -97,9 +117,10 @@ fn test_insufficient_shards_error() {
     let mut nonce = [0u8; 24];
     rand::rng().fill_bytes(&mut key);
     rand::rng().fill_bytes(&mut nonce);
+    let ctx = test_ctx(0);
 
     let (manifest, shards) =
-        process_chunk(original_data, &key, &nonce, 0).expect("process_chunk should succeed");
+        process_chunk(original_data, &key, &nonce, &ctx).expect("process_chunk should succeed");
 
     // Only keep 7 shards (below threshold)
     let mut available_shards: Vec<Option<Shard>> = shards.into_iter().map(Some).collect();
@@ -108,7 +129,7 @@ fn test_insufficient_shards_error() {
     }
 
     // This should fail
-    let result = reconstruct_chunk(&available_shards, &manifest, &key, &nonce);
+    let result = reconstruct_chunk(&available_shards, &manifest, &key, &nonce, &ctx);
     assert!(matches!(result, Err(VaultError::InsufficientShards { .. })));
 }
 
@@ -123,10 +144,11 @@ fn test_download_survives_corrupted_host_shard_via_fallback() {
     let mut nonce = [0u8; 24];
     rand::rng().fill_bytes(&mut key);
     rand::rng().fill_bytes(&mut nonce);
+    let ctx = test_ctx(0);
 
     // Encode 8 data + 6 parity = 14 Reed-Solomon shards
     let (manifest, shards) =
-        process_chunk(&original_data, &key, &nonce, 0).expect("process_chunk must succeed");
+        process_chunk(&original_data, &key, &nonce, &ctx).expect("process_chunk must succeed");
     assert_eq!(shards.len(), TOTAL_SHARDS);
 
     // Simulate Host 0 suffering silent bit-rot (flip bits in shard 0 ciphertext)
@@ -139,7 +161,7 @@ fn test_download_survives_corrupted_host_shard_via_fallback() {
     for i in 1..8 {
         attempt_with_corrupt[i] = Some(shards[i].clone());
     }
-    let corrupt_result = reconstruct_chunk(&attempt_with_corrupt, &manifest, &key, &nonce);
+    let corrupt_result = reconstruct_chunk(&attempt_with_corrupt, &manifest, &key, &nonce, &ctx);
     assert!(
         matches!(corrupt_result, Err(VaultError::HashMismatch { .. })),
         "Corrupted shard from malicious or bit-rotting host must fail hash verification"
@@ -157,7 +179,7 @@ fn test_download_survives_corrupted_host_shard_via_fallback() {
     assert_eq!(resilient_shards.iter().filter(|s| s.is_some()).count(), 8);
 
     // Reconstruct chunk with parity fallback
-    let reconstructed = reconstruct_chunk(&resilient_shards, &manifest, &key, &nonce)
+    let reconstructed = reconstruct_chunk(&resilient_shards, &manifest, &key, &nonce, &ctx)
         .expect("Reconstruction must succeed using parity fallback");
 
     // Verify 100% byte-for-byte SHA-256 match
@@ -167,6 +189,44 @@ fn test_download_survives_corrupted_host_shard_via_fallback() {
         "Reconstructed data must match original SHA-256 exactly"
     );
     assert_eq!(reconstructed, original_data);
+}
+
+#[test]
+fn test_stripe_context_rejects_cross_object_version_owner_or_chunk_swap() {
+    let original_data = b"Confidential stripe payload for AAD & HKDF subkey binding test.";
+    let key = [0x5Au8; 32];
+    let nonce = [0xA5u8; 24];
+    let ctx = test_ctx(0);
+
+    let (manifest, shards) = process_chunk(original_data, &key, &nonce, &ctx).unwrap();
+    let available: Vec<Option<Shard>> = shards.into_iter().map(Some).collect();
+
+    let mut wrong_owner = ctx;
+    wrong_owner.owner_account_id[0] ^= 0x01;
+    assert!(matches!(
+        reconstruct_chunk(&available, &manifest, &key, &nonce, &wrong_owner),
+        Err(VaultError::Decryption(_))
+    ));
+
+    let mut wrong_object = ctx;
+    wrong_object.object_id[0] ^= 0x01;
+    assert!(matches!(
+        reconstruct_chunk(&available, &manifest, &key, &nonce, &wrong_object),
+        Err(VaultError::Decryption(_))
+    ));
+
+    let mut wrong_version = ctx;
+    wrong_version.version_id[0] ^= 0x01;
+    assert!(matches!(
+        reconstruct_chunk(&available, &manifest, &key, &nonce, &wrong_version),
+        Err(VaultError::Decryption(_))
+    ));
+
+    let wrong_chunk = test_ctx(1);
+    assert!(matches!(
+        reconstruct_chunk(&available, &manifest, &key, &nonce, &wrong_chunk),
+        Err(VaultError::Reconstruction(_))
+    ));
 }
 
 #[test]

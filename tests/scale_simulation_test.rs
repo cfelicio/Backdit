@@ -206,7 +206,7 @@ fn test_real_schema14_redb_scaling_and_batch_commit_optimization() {
     let db = MetadataDb::open(&db_path, &Default::default()).unwrap();
 
     assert_eq!(
-        METADATA_SCHEMA_VERSION, 2,
+        METADATA_SCHEMA_VERSION, 3,
         "Database must operate on v0.1.3 schema 2"
     );
 

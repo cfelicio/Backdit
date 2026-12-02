@@ -467,6 +467,7 @@ impl PeerStats {
     /// - `bytes_stored_by_peer > 0`
     /// - `score >= 0`
     /// - `total_crypto_failures() == 0`
+    /// - `full_fetch_audits_pass >= 1`
     /// - `rolling_availability() >= 0.80`
     ///
     /// Stepped trust ramp by `successful_audits`:
@@ -479,6 +480,7 @@ impl PeerStats {
         if bytes_stored_by_peer == 0
             || self.score < 0
             || self.total_crypto_failures() > 0
+            || self.full_fetch_audits_pass == 0
             || self.rolling_availability() < 0.80
         {
             return 1.0;

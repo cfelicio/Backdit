@@ -48,18 +48,26 @@ pub const MAX_CAPSULE_CIPHERTEXT_BYTES: usize = 1024 * 1024;
 /// Maximum allowed serialized plaintext size for a Recovery Capsule (32 MiB).
 pub const MAX_CAPSULE_PLAINTEXT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Fixed byte size of the pre-body authenticated header (188 bytes).
-pub const HEADER_SIZE: usize = 8 + 4 + 32 + 8 + 8 + 24 + 8 + 32 + 64;
+/// Fixed byte size of the pre-body authenticated header (221 bytes).
+pub const HEADER_SIZE: usize = 8 + 4 + 1 + 32 + 32 + 8 + 8 + 24 + 8 + 32 + 64;
+
+/// Capsule subtype discriminator for monolithic offline exports.
+pub const CAPSULE_SUBTYPE_MONOLITHIC: u8 = 0;
+
+/// Capsule subtype discriminator for live segmented `RecoveryRootCapsule`s.
+pub const CAPSULE_SUBTYPE_ROOT: u8 = 1;
 
 /// Fixed-size authenticated Recovery Capsule header.
 ///
-/// Enables zero-copy, sub-188-byte authentication of owner identity and ciphertext digest
-/// before buffering or allocating memory for up to 16 MiB of encrypted body.
+/// Enables zero-copy, 221-byte authentication of owner identity, DHT locator,
+/// capsule subtype, and ciphertext digest before buffering up to 1 MiB of encrypted body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryCapsuleHeader {
     pub magic: [u8; 8],
     pub version: u32,
+    pub subtype: u8,
     pub owner_account_id: AccountId,
+    pub locator: [u8; 32],
     pub sequence: u64,
     pub created_at: u64,
     pub nonce: [u8; 24],
@@ -125,12 +133,15 @@ pub(super) mod serde_arr64 {
 impl RecoveryCapsuleHeader {
     /// Generates the transcript bytes signed by the owner's master Ed25519 account key.
     pub fn signing_message(&self) -> Vec<u8> {
-        let mut msg =
-            Vec::with_capacity(CAPSULE_HEADER_DOMAIN.len() + 8 + 4 + 32 + 8 + 8 + 24 + 8 + 32);
+        let mut msg = Vec::with_capacity(
+            CAPSULE_HEADER_DOMAIN.len() + 8 + 4 + 1 + 32 + 32 + 8 + 8 + 24 + 8 + 32,
+        );
         msg.extend_from_slice(CAPSULE_HEADER_DOMAIN);
         msg.extend_from_slice(&self.magic);
         msg.extend_from_slice(&self.version.to_be_bytes());
+        msg.push(self.subtype);
         msg.extend_from_slice(self.owner_account_id.as_bytes());
+        msg.extend_from_slice(&self.locator);
         msg.extend_from_slice(&self.sequence.to_be_bytes());
         msg.extend_from_slice(&self.created_at.to_be_bytes());
         msg.extend_from_slice(&self.nonce);
@@ -149,9 +160,14 @@ impl RecoveryCapsuleHeader {
                 "Unsupported capsule version".into(),
             ));
         }
+        if self.subtype != CAPSULE_SUBTYPE_MONOLITHIC && self.subtype != CAPSULE_SUBTYPE_ROOT {
+            return Err(RecoveryError::InvalidBackup(
+                "Unsupported capsule subtype".into(),
+            ));
+        }
         if self.ciphertext_len > MAX_CAPSULE_CIPHERTEXT_BYTES as u64 {
             return Err(RecoveryError::InvalidBackup(
-                "Capsule ciphertext exceeds 16 MiB ceiling".into(),
+                "Capsule ciphertext exceeds 1 MiB ceiling".into(),
             ));
         }
         let msg = self.signing_message();
@@ -163,22 +179,24 @@ impl RecoveryCapsuleHeader {
         Ok(())
     }
 
-    /// Serializes the header into its exact 188-byte representation.
+    /// Serializes the header into its exact 221-byte representation.
     pub fn encode(&self) -> [u8; HEADER_SIZE] {
         let mut buf = [0u8; HEADER_SIZE];
         buf[0..8].copy_from_slice(&self.magic);
         buf[8..12].copy_from_slice(&self.version.to_be_bytes());
-        buf[12..44].copy_from_slice(self.owner_account_id.as_bytes());
-        buf[44..52].copy_from_slice(&self.sequence.to_be_bytes());
-        buf[52..60].copy_from_slice(&self.created_at.to_be_bytes());
-        buf[60..84].copy_from_slice(&self.nonce);
-        buf[84..92].copy_from_slice(&self.ciphertext_len.to_be_bytes());
-        buf[92..124].copy_from_slice(&self.ciphertext_hash);
-        buf[124..188].copy_from_slice(&self.signature);
+        buf[12] = self.subtype;
+        buf[13..45].copy_from_slice(self.owner_account_id.as_bytes());
+        buf[45..77].copy_from_slice(&self.locator);
+        buf[77..85].copy_from_slice(&self.sequence.to_be_bytes());
+        buf[85..93].copy_from_slice(&self.created_at.to_be_bytes());
+        buf[93..117].copy_from_slice(&self.nonce);
+        buf[117..125].copy_from_slice(&self.ciphertext_len.to_be_bytes());
+        buf[125..157].copy_from_slice(&self.ciphertext_hash);
+        buf[157..221].copy_from_slice(&self.signature);
         buf
     }
 
-    /// Decodes and validates a 188-byte header from wire/disk bytes.
+    /// Decodes and validates a 221-byte header from wire/disk bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, RecoveryError> {
         if bytes.len() != HEADER_SIZE {
             return Err(RecoveryError::InvalidBackup(format!(
@@ -199,38 +217,51 @@ impl RecoveryCapsuleHeader {
                 "Unsupported capsule version".into(),
             ));
         }
-        let Some(account_bytes) = crate::common::bytes::read_array::<32>(bytes, 12) else {
+        let subtype = bytes[12];
+        if subtype != CAPSULE_SUBTYPE_MONOLITHIC && subtype != CAPSULE_SUBTYPE_ROOT {
+            return Err(RecoveryError::InvalidBackup(
+                "Unsupported capsule subtype".into(),
+            ));
+        }
+        let Some(account_bytes) = crate::common::bytes::read_array::<32>(bytes, 13) else {
             return Err(RecoveryError::InvalidBackup(
                 "Truncated capsule account".into(),
             ));
         };
         let owner_account_id =
             AccountId::from_public_key(account_bytes).map_err(RecoveryError::Identity)?;
-        let sequence = crate::common::bytes::read_u64_be(bytes, 44)
+        let Some(locator) = crate::common::bytes::read_array::<32>(bytes, 45) else {
+            return Err(RecoveryError::InvalidBackup(
+                "Truncated capsule locator".into(),
+            ));
+        };
+        let sequence = crate::common::bytes::read_u64_be(bytes, 77)
             .ok_or_else(|| RecoveryError::InvalidBackup("Truncated capsule header".into()))?;
-        let created_at = crate::common::bytes::read_u64_be(bytes, 52)
+        let created_at = crate::common::bytes::read_u64_be(bytes, 85)
             .ok_or_else(|| RecoveryError::InvalidBackup("Truncated capsule header".into()))?;
-        let Some(nonce) = crate::common::bytes::read_array::<24>(bytes, 60) else {
+        let Some(nonce) = crate::common::bytes::read_array::<24>(bytes, 93) else {
             return Err(RecoveryError::InvalidBackup(
                 "Truncated capsule header".into(),
             ));
         };
-        let ciphertext_len = crate::common::bytes::read_u64_be(bytes, 84)
+        let ciphertext_len = crate::common::bytes::read_u64_be(bytes, 117)
             .ok_or_else(|| RecoveryError::InvalidBackup("Truncated capsule header".into()))?;
         if ciphertext_len > MAX_CAPSULE_CIPHERTEXT_BYTES as u64 {
             return Err(RecoveryError::InvalidBackup(
-                "Capsule ciphertext exceeds 16 MiB ceiling".into(),
+                "Capsule ciphertext exceeds 1 MiB ceiling".into(),
             ));
         }
         let mut ciphertext_hash = [0u8; 32];
-        ciphertext_hash.copy_from_slice(&bytes[92..124]);
+        ciphertext_hash.copy_from_slice(&bytes[125..157]);
         let mut signature = [0u8; 64];
-        signature.copy_from_slice(&bytes[124..188]);
+        signature.copy_from_slice(&bytes[157..221]);
 
         let header = Self {
             magic,
             version,
+            subtype,
             owner_account_id,
+            locator,
             sequence,
             created_at,
             nonce,
@@ -244,11 +275,13 @@ impl RecoveryCapsuleHeader {
 
     /// Computes Authenticated Additional Data (AAD) for XChaCha20Poly1305.
     pub fn aad(&self) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(CAPSULE_HEADER_DOMAIN.len() + 8 + 4 + 32 + 8 + 8);
+        let mut aad = Vec::with_capacity(CAPSULE_HEADER_DOMAIN.len() + 8 + 4 + 1 + 32 + 32 + 8 + 8);
         aad.extend_from_slice(CAPSULE_HEADER_DOMAIN);
         aad.extend_from_slice(&self.magic);
         aad.extend_from_slice(&self.version.to_be_bytes());
+        aad.push(self.subtype);
         aad.extend_from_slice(self.owner_account_id.as_bytes());
+        aad.extend_from_slice(&self.locator);
         aad.extend_from_slice(&self.sequence.to_be_bytes());
         aad.extend_from_slice(&self.created_at.to_be_bytes());
         aad

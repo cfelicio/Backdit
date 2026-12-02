@@ -14,6 +14,7 @@ async fn store_segment_erasure_coded_staged(
     pool: &PlacementClientPool,
     network: &NetworkHandle,
     segment_rotation: usize,
+    allow_degraded_hosts: bool,
 ) -> Result<LocalSegmentRecord, RecoveryError> {
     while cursor.distinct_hosts.len() < TOTAL_SHARDS {
         if cursor
@@ -24,7 +25,9 @@ async fn store_segment_erasure_coded_staged(
             break;
         }
     }
-    if cursor.distinct_hosts.len() < TOTAL_SHARDS {
+    if cursor.distinct_hosts.is_empty()
+        || (!allow_degraded_hosts && cursor.distinct_hosts.len() < TOTAL_SHARDS)
+    {
         return Err(RecoveryError::InsufficientCreditOrHosts {
             available: cursor.distinct_hosts.len(),
             needed: TOTAL_SHARDS,
@@ -40,12 +43,18 @@ async fn store_segment_erasure_coded_staged(
     let total_hosts = cursor.distinct_hosts.len();
     let mut primary_indices = Vec::with_capacity(TOTAL_SHARDS);
     let mut fallback_indices = Vec::with_capacity(total_hosts.saturating_sub(TOTAL_SHARDS));
-    for offset in 0..total_hosts {
-        let idx = (segment_rotation + offset) % total_hosts;
-        if offset < TOTAL_SHARDS {
-            primary_indices.push(idx);
-        } else {
-            fallback_indices.push(idx);
+    if total_hosts >= TOTAL_SHARDS {
+        for offset in 0..total_hosts {
+            let idx = (segment_rotation + offset) % total_hosts;
+            if offset < TOTAL_SHARDS {
+                primary_indices.push(idx);
+            } else {
+                fallback_indices.push(idx);
+            }
+        }
+    } else {
+        for offset in 0..TOTAL_SHARDS {
+            primary_indices.push((segment_rotation + offset) % total_hosts);
         }
     }
 
@@ -84,7 +93,10 @@ async fn store_segment_erasure_coded_staged(
     let mut saw_credit_or_pool_rejection = false;
     let upload_results: Vec<(
         usize,
-        Result<(PlacementId, PlacementHost, StorageReceipt), crate::network::NetworkError>,
+        Result<
+            (PlacementId, PlacementHost, StorageReceipt, [u8; 32]),
+            crate::network::NetworkError,
+        >,
     )> = stream::iter(primary_jobs.into_iter().map(
         |(shard_idx, placement_id, client, hints, data)| async move {
             let shard_hash: [u8; 32] = Sha256::digest(&data).into();
@@ -93,13 +105,30 @@ async fn store_segment_erasure_coded_staged(
                 .await
             {
                 Ok(receipt) => {
+                    // Always run full HPKE unseal + source_hash verification on capsule segment
+                    // shards (~2 MiB) to eliminate store-time capsule poisoning completely.
+                    if let Err(err) = client.get_verified(&receipt, shard_hash).await {
+                        if matches!(err, crate::network::NetworkError::CorruptedPlacement) {
+                            let ep = client.endpoint();
+                            let now = current_time().unwrap_or(0);
+                            let _ = metadata.record_outbound_audit(
+                                &ep.peer.to_bytes(),
+                                crate::metadata::OutboundAuditOutcome::FullFetchFail,
+                                now,
+                            );
+                            let _ = metadata.slash_partner_prepaid_credit(ep.account, now);
+                        }
+                        return (shard_idx, Err(err));
+                    }
                     let ep = client.endpoint();
+                    let now = current_time().unwrap_or(0);
+                    let _ = metadata.record_upload_full_verify_pass(&ep.peer.to_bytes(), now);
                     let host = PlacementHost {
                         account_id: ep.account,
                         device_peer_id: ep.peer.to_bytes(),
                         addresses: hints,
                     };
-                    (shard_idx, Ok((placement_id, host, receipt)))
+                    (shard_idx, Ok((placement_id, host, receipt, shard_hash)))
                 }
                 Err(err) => {
                     let peer = client.endpoint().peer;
@@ -127,7 +156,7 @@ async fn store_segment_erasure_coded_staged(
     .collect()
     .await;
 
-    let mut ordered_slots: Vec<Option<(PlacementId, PlacementHost, StorageReceipt)>> =
+    let mut ordered_slots: Vec<Option<(PlacementId, PlacementHost, StorageReceipt, [u8; 32])>> =
         vec![None; TOTAL_SHARDS];
     let mut failed_shards = Vec::new();
     for (shard_idx, res) in upload_results {
@@ -201,12 +230,26 @@ async fn store_segment_erasure_coded_staged(
                     .await
                 {
                     Ok(receipt) => {
+                        if let Err(err) = client.get_verified(&receipt, shard_hash).await {
+                            if matches!(err, crate::network::NetworkError::CorruptedPlacement) {
+                                let now = current_time().unwrap_or(0);
+                                let _ = metadata.record_outbound_audit(
+                                    &ep.peer.to_bytes(),
+                                    crate::metadata::OutboundAuditOutcome::FullFetchFail,
+                                    now,
+                                );
+                                let _ = metadata.slash_partner_prepaid_credit(ep.account, now);
+                            }
+                            continue;
+                        }
+                        let now = current_time().unwrap_or(0);
+                        let _ = metadata.record_upload_full_verify_pass(&ep.peer.to_bytes(), now);
                         let host = PlacementHost {
                             account_id: ep.account,
                             device_peer_id: ep.peer.to_bytes(),
                             addresses: hints,
                         };
-                        stored = Some((placement_id, host, receipt));
+                        stored = Some((placement_id, host, receipt, shard_hash));
                         break;
                     }
                     Err(err) => {
@@ -248,13 +291,15 @@ async fn store_segment_erasure_coded_staged(
     let mut succeeded_ids = HashSet::with_capacity(TOTAL_SHARDS);
     let mut shard_sealed_size = 0u64;
     for slot in ordered_slots {
-        let (placement_id, host, receipt) = slot.ok_or(RecoveryError::CapsuleResolutionFailed)?;
+        let (placement_id, host, receipt, source_hash) =
+            slot.ok_or(RecoveryError::CapsuleResolutionFailed)?;
         shard_sealed_size = receipt.sealed_size;
         succeeded_ids.insert(placement_id);
         placements_vec.push(SegmentPlacementRef {
             host_idx: 0,
             placement_id,
             sealed_root: receipt.sealed_root,
+            source_hash,
         });
         shard_receipts.push((host, receipt));
     }
@@ -504,6 +549,7 @@ pub(super) async fn publish_recovery_capsule_internal(
                 pool,
                 network,
                 idx,
+                publish_cfg.allow_degraded_hosts,
             )
             .await?;
         }
@@ -588,6 +634,7 @@ pub(super) async fn publish_recovery_capsule_internal(
                     pool,
                     network,
                     idx,
+                    publish_cfg.allow_degraded_hosts,
                 )
                 .await?;
             }
@@ -608,6 +655,7 @@ pub(super) async fn publish_recovery_capsule_internal(
                 pool,
                 network,
                 rotation,
+                publish_cfg.allow_degraded_hosts,
             )
             .await?;
             clear_dirty_gen = Some(dirty_gen);

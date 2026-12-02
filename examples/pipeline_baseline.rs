@@ -31,12 +31,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut nonce = [0; 24];
     rng.fill_bytes(&mut key);
     rng.fill_bytes(&mut nonce);
+    let warm_ctx = vault::StripeContext {
+        owner_account_id: [1u8; 32],
+        object_id: [2u8; 16],
+        version_id: [3u8; 16],
+        chunk_index: u32::MAX,
+    };
     // Warm caches and Rayon before collecting timings.
     black_box(vault::process_chunk(
         &vec![0; 1024 * 1024],
         &key,
         &nonce,
-        u32::MAX,
+        &warm_ctx,
     )?);
     println!(
         "input_mib,dataset,samples,source_bytes,shard_bytes,encode_ms,restore_8_ms,disk_put_14_ms,disk_get_8_ms"
@@ -62,9 +68,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut reads = Vec::new();
             let mut shard_bytes = 0;
             for _ in 0..repetitions {
+                let ctx = vault::StripeContext {
+                    owner_account_id: [1u8; 32],
+                    object_id: [2u8; 16],
+                    version_id: [3u8; 16],
+                    chunk_index,
+                };
                 let start = Instant::now();
                 let (manifest, shards) =
-                    vault::process_chunk(black_box(&input), &key, &nonce, chunk_index)?;
+                    vault::process_chunk(black_box(&input), &key, &nonce, &ctx)?;
                 enc.push(start.elapsed().as_secs_f64() * 1000.0);
                 chunk_index += 1;
                 shard_bytes = shards.iter().map(|s| s.data.len()).sum::<usize>();
@@ -107,7 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reads.push(start.elapsed().as_secs_f64() * 1000.0);
                 let start = Instant::now();
                 let recovered =
-                    vault::reconstruct_chunk(black_box(&available), &manifest, &key, &nonce)?;
+                    vault::reconstruct_chunk(black_box(&available), &manifest, &key, &nonce, &ctx)?;
                 restore.push(start.elapsed().as_secs_f64() * 1000.0);
                 if recovered != input {
                     return Err("pipeline roundtrip verification failed".into());

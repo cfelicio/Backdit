@@ -284,13 +284,22 @@ impl Controller {
             return Err(crate::recovery::RecoveryError::NoBackupFound);
         }
         let _guard = self.capsule_publish_lock.lock().await;
-        crate::recovery::engine::publish_recovery_capsule_with_pool(
+        let cfg = self.config.active();
+        let allow_degraded_hosts = (cfg.network.mode == crate::config::NetworkMode::Open
+            && cfg.network.allow_degraded_open_mesh)
+            || (cfg.network.mode == crate::config::NetworkMode::FriendsOnly
+                && cfg.network.allow_degraded_backups);
+        crate::recovery::engine::publish_recovery_capsule_with_config(
             &self.identity,
             &self.db,
             &self.network,
             Some(self.owner_transfers.clients()),
             &connected_peers,
             0,
+            crate::recovery::segment::RecoveryPublishConfig {
+                allow_degraded_hosts,
+                ..crate::recovery::segment::RecoveryPublishConfig::default()
+            },
         )
         .await
     }

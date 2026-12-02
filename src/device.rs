@@ -9,6 +9,7 @@ use libp2p::{
     identity::{Keypair, ed25519},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const CERTIFICATE_VERSION: u16 = 1;
 pub const DEFAULT_CERTIFICATE_LIFETIME: u64 = 365 * 24 * 60 * 60;
@@ -84,6 +85,16 @@ impl DeviceCertificate {
         bytes.extend_from_slice(&self.issued_at.to_be_bytes());
         bytes.extend_from_slice(&self.expires_at.to_be_bytes());
         Ok(bytes)
+    }
+
+    /// Computes a canonical binary SHA-256 hash over `signing_bytes() || signature`.
+    pub fn canonical_hash(&self) -> Result<[u8; 32], IdentityError> {
+        if self.signature.len() != 64 {
+            return Err(IdentityError::InvalidCertificate);
+        }
+        let mut bytes = self.signing_bytes()?;
+        bytes.extend_from_slice(&self.signature);
+        Ok(Sha256::digest(&bytes).into())
     }
 
     /// Validate cryptographic binding against a separately trusted account and

@@ -270,6 +270,22 @@ impl OwnerTransfers {
         journal_id: Uuid,
         source: Arc<[u8]>,
     ) -> Result<(JournalEntry, PlacementRecord), ControllerError> {
+        self.store_and_verify_with_mode(journal_id, source, false)
+            .await
+    }
+
+    /// Performs network store and verification for a prepared placement without committing final state.
+    ///
+    /// Runs full HPKE unseal + `source_hash` verification (`get_verified`) whenever
+    /// `force_full_verify` is set (e.g. per-stripe random spot-check) OR the target host
+    /// is an unproven Intern (`full_fetch_audits_pass < 5`). Tenured hosts with `>= 5`
+    /// verified full checks use the lightweight 64 KiB Merkle block audit (~1.75x WAN).
+    pub async fn store_and_verify_with_mode(
+        &self,
+        journal_id: Uuid,
+        source: Arc<[u8]>,
+        force_full_verify: bool,
+    ) -> Result<(JournalEntry, PlacementRecord), ControllerError> {
         self.check_running()?;
         let _slot = self.admit()?;
         let (mut journal, mut placement) = self.load(journal_id).await?;
@@ -375,7 +391,19 @@ impl OwnerTransfers {
             .as_ref()
             .ok_or_else(|| invalid("Stored receipt is missing"))?;
         self.verify_binding(&placement, receipt)?;
-        let audited_bytes = (crate::storage::audit::BLOCK_BYTES as u64).min(receipt.sealed_size);
+        let peer_bytes = client.endpoint().peer.to_bytes();
+        let peer_full_passes = self
+            .db
+            .get_peer(&peer_bytes)
+            .ok()
+            .flatten()
+            .map_or(0, |s| s.full_fetch_audits_pass);
+        let do_full_verify = force_full_verify || peer_full_passes < 5;
+        let audited_bytes = if do_full_verify {
+            receipt.sealed_size
+        } else {
+            (crate::storage::audit::BLOCK_BYTES as u64).min(receipt.sealed_size)
+        };
         if let Some(bw) = &self.bandwidth {
             let now = crate::common::time::unix_timestamp().unwrap_or(0);
             let bw_cfg = self
@@ -387,9 +415,36 @@ impl OwnerTransfers {
                 .acquire_download(audited_bytes as usize, &bw_cfg, now)
                 .await;
         }
-        // Verify upload via signed StorageReceipt binding + a single random 64 KiB Merkle block
-        // audit challenge instead of reading back 100% of every uploaded shard.
-        client.audit(receipt).await?;
+        if do_full_verify {
+            // Serialize concurrent upload-time full HPKE read-backs so parallel 8 MiB shard
+            // waves cannot exhaust the process-wide LockedBuffer memory budget.
+            static UPLOAD_FULL_VERIFY_GATE: std::sync::LazyLock<tokio::sync::Semaphore> =
+                std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
+            let _full_verify_permit = UPLOAD_FULL_VERIFY_GATE
+                .acquire()
+                .await
+                .map_err(|_| crate::network::NetworkError::ResourceUnavailable)?;
+            if let Err(err) = client.get_verified(receipt, placement.source_hash).await {
+                if matches!(err, crate::network::NetworkError::CorruptedPlacement) {
+                    let now = crate::common::time::unix_timestamp().unwrap_or(0);
+                    let _ = self.db.record_outbound_audit(
+                        &peer_bytes,
+                        crate::metadata::OutboundAuditOutcome::FullFetchFail,
+                        now,
+                    );
+                    let _ = self
+                        .db
+                        .slash_partner_prepaid_credit(client.endpoint().account, now);
+                }
+                return Err(err.into());
+            }
+            let now = crate::common::time::unix_timestamp().unwrap_or(0);
+            let _ = self.db.record_upload_full_verify_pass(&peer_bytes, now);
+        } else {
+            // Verify upload via signed StorageReceipt binding + a single random 64 KiB Merkle block
+            // audit challenge instead of reading back 100% of every uploaded shard.
+            client.audit(receipt).await?;
+        }
         self.db
             .record_bilateral_traffic(client.endpoint().account, 128, audited_bytes);
         placement.state = PlacementState::Committed;

@@ -236,10 +236,13 @@ impl Response {
                 ResponseOperation::CapsuleStored { locator: reply },
             ) => locator == reply,
             (
-                RequestOperation::GetCapsuleHeader { .. },
-                ResponseOperation::CapsuleHeaderFound { .. },
-            ) => true,
-            (RequestOperation::GetCapsule { .. }, ResponseOperation::CapsuleFound { .. }) => true,
+                RequestOperation::GetCapsuleHeader { locator },
+                ResponseOperation::CapsuleHeaderFound { header },
+            ) => header.locator == *locator,
+            (
+                RequestOperation::GetCapsule { locator },
+                ResponseOperation::CapsuleFound { header },
+            ) => header.locator == *locator,
             _ => false,
         };
         if !correlated {
@@ -252,6 +255,12 @@ impl Response {
                 .verify_account(host, revocations)
                 .map_err(|_| denied())?;
             if receipt.stored_at > now.saturating_add(MAX_FUTURE_SKEW) {
+                return Err(denied());
+            }
+            if matches!(self.control.body, ResponseOperation::Stored { .. })
+                && (receipt.stored_at < now.saturating_sub(REQUEST_TTL)
+                    || receipt.host_device_peer_id != actual_peer.to_bytes())
+            {
                 return Err(denied());
             }
             if receipt.owner_account_id != request.auth.certificate.account_id

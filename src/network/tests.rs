@@ -49,7 +49,7 @@ fn test_format_parse_agent_version() {
     let agent_version = format_agent_version(nonce, Some("deadbeef"), None, None);
     assert_eq!(
         agent_version,
-        "backdit/1.1.0;pow=987654321;build=deadbeef;pool=open"
+        "backdit/1.2.0;pow=987654321;build=deadbeef;pool=open"
     );
 
     let parsed = parse_pow_nonce(&agent_version);

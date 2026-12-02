@@ -28,6 +28,12 @@ impl Controller {
         let expected = expected_hashes.to_vec();
         let key_bytes = self.encryption_key;
         let nonce = backup.nonce;
+        let stripe_ctx = vault::StripeContext::new(
+            backup.owner_account_id,
+            backup.file_id,
+            backup.file_version_id,
+            stripe_idx,
+        );
 
         self.workers
             .spawn_blocking(move || {
@@ -88,7 +94,7 @@ impl Controller {
                 drop(file);
 
                 let (chunk_manifest, shards) =
-                    match vault::process_chunk(&buf, &key_bytes, &nonce, stripe_idx) {
+                    match vault::process_chunk(&buf, &key_bytes, &nonce, &stripe_ctx) {
                         Ok(res) => res,
                         Err(error) => {
                             tracing::debug!(

@@ -190,12 +190,15 @@ impl RecoveryCapsule {
 
         let created_at = crate::common::time::unix_timestamp()?;
         let owner_account_id = account.account_id();
+        let locator = compute_capsule_locator(account);
 
         // Prepare temporary header to construct exact AAD
         let temp_header = RecoveryCapsuleHeader {
             magic: CAPSULE_MAGIC,
             version: CAPSULE_VERSION,
+            subtype: CAPSULE_SUBTYPE_MONOLITHIC,
             owner_account_id,
+            locator,
             sequence,
             created_at,
             nonce,
@@ -233,7 +236,9 @@ impl RecoveryCapsule {
         let mut header = RecoveryCapsuleHeader {
             magic: CAPSULE_MAGIC,
             version: CAPSULE_VERSION,
+            subtype: CAPSULE_SUBTYPE_MONOLITHIC,
             owner_account_id,
+            locator,
             sequence,
             created_at,
             nonce,
@@ -257,9 +262,19 @@ impl RecoveryCapsule {
         account: &AccountKeys,
     ) -> Result<RecoveryCapsulePayload, RecoveryError> {
         header.verify_signature()?;
+        if header.subtype != CAPSULE_SUBTYPE_MONOLITHIC {
+            return Err(RecoveryError::InvalidBackup(
+                "Capsule subtype mismatch (expected monolithic)".into(),
+            ));
+        }
         if header.owner_account_id != account.account_id() {
             return Err(RecoveryError::InvalidBackup(
                 "Capsule account does not match expected account".into(),
+            ));
+        }
+        if header.locator != compute_capsule_locator(account) {
+            return Err(RecoveryError::InvalidBackup(
+                "Capsule locator does not match expected account locator".into(),
             ));
         }
         if header.ciphertext_len != ciphertext.len() as u64 {

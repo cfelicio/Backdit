@@ -633,6 +633,7 @@ fn test_v013_flaky_peer_locked_at_1x_and_elastic_disk_taper() {
     // tapers smoothly from 40% -> 75%, and fixes at 1.0x above 75%.
     let mut reliable = PeerStats {
         successful_audits: 25,
+        full_fetch_audits_pass: 1,
         score: 25,
         ..Default::default()
     };
@@ -775,7 +776,7 @@ fn test_v013_alpha_schema_mismatch_fails_fast() {
     match err {
         MetadataError::UnsupportedSchema(msg) => {
             assert!(
-                msg.contains("Alpha database schema changed in v0.1.3"),
+                msg.contains("Alpha database schema changed in v0.1.6"),
                 "unexpected message: {msg}"
             );
         }

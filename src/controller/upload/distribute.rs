@@ -234,6 +234,7 @@ impl Controller {
         // Convert only the active wave's owned Vecs to retryable shared sources
         // on CPU workers, retaining stripe admission through output handoff.
         const MAX_CREDIT_FAILOVERS_PER_STRIPE: usize = 16;
+        let spot_check_slot: u16 = rand::random_range(0..TOTAL_SHARDS as u16);
         let mut successful = 0;
         let mut credit_failovers = 0usize;
         let cpu = PlacementCpu::with_workers(self.workers.clone());
@@ -291,12 +292,16 @@ impl Controller {
             if active_wave.is_empty() {
                 break;
             }
-            let results =
-                futures::future::join_all(active_wave.iter().map(|(_, _, source, jid)| {
-                    self.owner_transfers
-                        .store_and_verify(*jid, Arc::clone(source))
-                }))
-                .await;
+            let results = futures::future::join_all(active_wave.iter().map(
+                |(shard_index, _, source, jid)| {
+                    self.owner_transfers.store_and_verify_with_mode(
+                        *jid,
+                        Arc::clone(source),
+                        *shard_index == spot_check_slot,
+                    )
+                },
+            ))
+            .await;
             let mut wave_verified = Vec::new();
             let mut failure = None;
             let mut credit_rejections = Vec::new();

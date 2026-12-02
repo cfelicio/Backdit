@@ -499,8 +499,14 @@ impl Controller {
 
             let key = self.encryption_key;
             let nonce = backup.nonce;
+            let stripe_ctx = vault::StripeContext::new(
+                backup.owner_account_id,
+                backup.file_id,
+                backup.file_version_id,
+                chunk,
+            );
             let (manifest, shards) = cpu
-                .run(move || vault::process_chunk(&buffer[..length], &key, &nonce, chunk))
+                .run(move || vault::process_chunk(&buffer[..length], &key, &nonce, &stripe_ctx))
                 .await??;
 
             let id = backup.file_id;

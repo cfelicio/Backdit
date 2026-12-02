@@ -653,7 +653,8 @@ impl Controller {
                         if matches!(
                             stats.ban_state(now),
                             BanReason::SoftBan { .. } | BanReason::HardBan { .. }
-                        ) {
+                        ) || stats.is_draining_cooldown(now)
+                        {
                             flagged.push(peer);
                         }
                         if stats.successful_audits > 0 {

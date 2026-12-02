@@ -82,13 +82,22 @@ impl Sentinel {
         }
         self.last_cloud_header_publish = now;
         let _guard = self.capsule_publish_lock.lock().await;
-        match crate::recovery::engine::publish_recovery_capsule_with_pool(
+        let active_cfg = self.config.active();
+        let allow_degraded_hosts = (active_cfg.network.mode == crate::config::NetworkMode::Open
+            && active_cfg.network.allow_degraded_open_mesh)
+            || (active_cfg.network.mode == crate::config::NetworkMode::FriendsOnly
+                && active_cfg.network.allow_degraded_backups);
+        match crate::recovery::engine::publish_recovery_capsule_with_config(
             &bundle,
             db.as_ref(),
             &network,
             self.placement_pool.as_deref(),
             &connected_peers,
             self.last_capsule_sequence,
+            crate::recovery::segment::RecoveryPublishConfig {
+                allow_degraded_hosts,
+                ..crate::recovery::segment::RecoveryPublishConfig::default()
+            },
         )
         .await
         {

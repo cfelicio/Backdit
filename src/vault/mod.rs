@@ -36,8 +36,9 @@ use crate::config::{ERASURE_K, ERASURE_M, TOTAL_SHARDS};
 
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
 };
+use hkdf::Hkdf;
 use rayon::prelude::*;
 use reed_solomon_erasure::galois_8::ReedSolomon;
 use rs_merkle::{Hasher, MerkleProof, MerkleTree};
@@ -47,6 +48,65 @@ use std::sync::LazyLock;
 use thiserror::Error;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+/// HKDF-SHA256 salt for deriving per-file/per-pack stripe encryption subkeys from `file_root`.
+pub const VAULT_STRIPE_KEY_SALT: &[u8] = b"backdit/vault-stripe-key/v1";
+
+/// Domain-separation prefix for vault stripe XChaCha20-Poly1305 AEAD associated data.
+pub const VAULT_STRIPE_AAD_DOMAIN: &[u8] = b"backdit/vault-stripe-aad/v1\0";
+
+/// Cryptographic binding context for a single encrypted vault stripe.
+///
+/// Binds every stripe's HKDF-SHA256 subkey and AEAD associated data to the exact
+/// owner account, file/pack object ID, version ID, and chunk index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripeContext {
+    pub owner_account_id: [u8; 32],
+    pub object_id: [u8; 16],
+    pub version_id: [u8; 16],
+    pub chunk_index: u32,
+}
+
+impl StripeContext {
+    pub fn new(
+        owner_account_id: crate::account::AccountId,
+        object_id: Uuid,
+        version_id: Uuid,
+        chunk_index: u32,
+    ) -> Self {
+        Self {
+            owner_account_id: *owner_account_id.as_bytes(),
+            object_id: *object_id.as_bytes(),
+            version_id: *version_id.as_bytes(),
+            chunk_index,
+        }
+    }
+
+    /// Derives a per-object/per-version 32-byte HKDF-SHA256 subkey from the account `file_root`.
+    pub fn derive_subkey(&self, file_root: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let hk = Hkdf::<Sha256>::new(Some(VAULT_STRIPE_KEY_SALT), file_root);
+        let mut info = Vec::with_capacity(32 + 16 + 16);
+        info.extend_from_slice(&self.owner_account_id);
+        info.extend_from_slice(&self.object_id);
+        info.extend_from_slice(&self.version_id);
+        let mut out = Zeroizing::new([0u8; 32]);
+        hk.expand(&info, &mut *out)
+            .map_err(|_| VaultError::Encryption("HKDF stripe subkey expansion failed".into()))?;
+        Ok(out)
+    }
+
+    /// Computes explicit AEAD associated data binding owner, object, version, and chunk index.
+    pub fn aad(&self) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(VAULT_STRIPE_AAD_DOMAIN.len() + 32 + 16 + 16 + 4);
+        aad.extend_from_slice(VAULT_STRIPE_AAD_DOMAIN);
+        aad.extend_from_slice(&self.owner_account_id);
+        aad.extend_from_slice(&self.object_id);
+        aad.extend_from_slice(&self.version_id);
+        aad.extend_from_slice(&self.chunk_index.to_be_bytes());
+        aad
+    }
+}
 
 const MAX_STRIPE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) fn encoded_length_bound(source_length: usize) -> usize {
@@ -246,10 +306,11 @@ pub struct Shard {
 #[must_use = "processed chunk and shards should not be discarded"]
 pub fn process_chunk(
     data: &[u8],
-    key: &[u8; 32],
+    file_root: &[u8; 32],
     nonce: &[u8; 24],
-    chunk_index: u32,
+    ctx: &StripeContext,
 ) -> Result<(ChunkManifest, Vec<Shard>), VaultError> {
+    let chunk_index = ctx.chunk_index;
     if data.len() > MAX_STRIPE_BYTES {
         return Err(VaultError::Compression(
             "Stripe exceeds the supported bound".into(),
@@ -265,12 +326,20 @@ pub fn process_chunk(
     let compressed =
         zstd::encode_all(data, 3).map_err(|e| VaultError::Compression(e.to_string()))?;
 
-    // Step B: Encrypt with XChaCha20Poly1305 (derive unique nonce per chunk)
-    let cipher = XChaCha20Poly1305::new(key.into());
+    // Step B: Encrypt with XChaCha20Poly1305 using per-object HKDF subkey and explicit AEAD AAD
+    let subkey = ctx.derive_subkey(file_root)?;
+    let aad = ctx.aad();
+    let cipher = XChaCha20Poly1305::new((&*subkey).into());
     let chunk_nonce = derive_chunk_nonce(nonce, chunk_index);
     let xnonce = XNonce::from(chunk_nonce);
     let encrypted = cipher
-        .encrypt(&xnonce, compressed.as_ref())
+        .encrypt(
+            &xnonce,
+            Payload {
+                msg: compressed.as_ref(),
+                aad: &aad,
+            },
+        )
         .map_err(|e| VaultError::Encryption(e.to_string()))?;
     drop(compressed);
 
@@ -328,22 +397,25 @@ pub fn process_chunk(
 pub fn reconstruct_chunk(
     shards: &[Option<Shard>],
     manifest: &ChunkManifest,
-    key: &[u8; 32],
+    file_root: &[u8; 32],
     nonce: &[u8; 24],
+    ctx: &StripeContext,
 ) -> Result<Vec<u8>, VaultError> {
-    reconstruct_chunk_bounded(shards, manifest, key, nonce, MAX_STRIPE_BYTES)
+    reconstruct_chunk_bounded(shards, manifest, file_root, nonce, ctx, MAX_STRIPE_BYTES)
 }
 
 /// Bound decompression by the recorded source stripe length, including the tail.
 pub fn reconstruct_chunk_bounded(
     shards: &[Option<Shard>],
     manifest: &ChunkManifest,
-    key: &[u8; 32],
+    file_root: &[u8; 32],
     nonce: &[u8; 24],
+    ctx: &StripeContext,
     maximum_original_length: usize,
 ) -> Result<Vec<u8>, VaultError> {
     use std::io::Read;
-    if maximum_original_length > MAX_STRIPE_BYTES
+    if ctx.chunk_index != manifest.chunk_index
+        || maximum_original_length > MAX_STRIPE_BYTES
         || shards.len() != TOTAL_SHARDS
         || manifest.shard_hashes.len() != TOTAL_SHARDS
         || manifest.data_len > encoded_length_bound(maximum_original_length)
@@ -416,13 +488,21 @@ pub fn reconstruct_chunk_bounded(
     // is unspecified (`0`), `pad_to_multiple(..., 8)` means the unpadded XChaCha20-Poly1305
     // ciphertext length is uniquely authenticated within `[padded_len - 7, padded_len]`.
     let mut shards_for_reconstruction: Vec<Option<Vec<u8>>> = shard_data;
-    let cipher = XChaCha20Poly1305::new(key.into());
+    let subkey = ctx.derive_subkey(file_root)?;
+    let aad = ctx.aad();
+    let cipher = XChaCha20Poly1305::new((&*subkey).into());
     let chunk_nonce = derive_chunk_nonce(nonce, manifest.chunk_index);
     let xnonce = XNonce::from(chunk_nonce);
     let compressed = if manifest.data_len > 0 {
         let encrypted = rs_decode_raw(&mut shards_for_reconstruction, manifest.data_len)?;
         cipher
-            .decrypt(&xnonce, encrypted.as_ref())
+            .decrypt(
+                &xnonce,
+                Payload {
+                    msg: encrypted.as_ref(),
+                    aad: &aad,
+                },
+            )
             .map_err(|e| VaultError::Decryption(e.to_string()))?
     } else {
         let padded = rs_decode_raw(&mut shards_for_reconstruction, shard_size * ERASURE_K)?;
@@ -432,7 +512,13 @@ pub fn reconstruct_chunk_bounded(
             if padded.len() <= pad {
                 break;
             }
-            match cipher.decrypt(&xnonce, &padded[..padded.len() - pad]) {
+            match cipher.decrypt(
+                &xnonce,
+                Payload {
+                    msg: &padded[..padded.len() - pad],
+                    aad: &aad,
+                },
+            ) {
                 Ok(plain) => {
                     decrypted = Some(plain);
                     break;

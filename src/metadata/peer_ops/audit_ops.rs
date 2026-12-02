@@ -60,6 +60,40 @@ fn compute_next_offline_check_due(stats: &PeerStats, now: u64) -> u64 {
     }
 }
 
+/// Placement cooldown applied to a host actively advertising draining notices (24h).
+pub const DRAINING_PLACEMENT_COOLDOWN_SECS: u64 = 24 * 60 * 60;
+
+/// Maximum client-side draining migrations a single host may trigger per UTC day.
+pub const MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY: u32 = 32;
+
+/// Minimum allowed draining deadline offset relative to `now` (-5 minutes).
+pub const DRAINING_DEADLINE_PAST_SLACK_SECS: u64 = 5 * 60;
+
+/// Maximum allowed draining deadline horizon relative to `now` (+8 days).
+pub const DRAINING_DEADLINE_MAX_FUTURE_SECS: u64 = 8 * 24 * 60 * 60;
+
+/// Classification of a host-advertised `draining_deadline` timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainingDeadlineStatus {
+    /// Within `[now - 5m, now + 8d]` — valid graceful draining notice.
+    Valid(u64),
+    /// Strictly older than `now - 5m` — treat as ungraceful eviction notice.
+    Expired,
+    /// Strictly beyond `now + 8d` — bogus/out-of-bounds value; ignore migration trigger.
+    OutOfBounds,
+}
+
+/// Validates a host-advertised `draining_deadline` against `[now - 5m, now + 8d]`.
+pub fn classify_draining_deadline(deadline: u64, now: u64) -> DrainingDeadlineStatus {
+    if deadline < now.saturating_sub(DRAINING_DEADLINE_PAST_SLACK_SECS) {
+        DrainingDeadlineStatus::Expired
+    } else if deadline > now.saturating_add(DRAINING_DEADLINE_MAX_FUTURE_SECS) {
+        DrainingDeadlineStatus::OutOfBounds
+    } else {
+        DrainingDeadlineStatus::Valid(deadline)
+    }
+}
+
 /// Outcome of an active outbound placement audit against a remote peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundAuditOutcome {
@@ -221,6 +255,86 @@ impl MetadataDb {
             OutboundAuditOutcome::Unreachable => (0, 0, 0, 0, 1),
         };
         self.record_outbound_audit_batch(peer_id, mp, mf, fp, ff, unreach, now)
+    }
+
+    /// Records a host's draining notice without awarding any reputation score (`+0`),
+    /// places the host on a 24h upload/repair placement cooldown, and enforces the
+    /// per-host daily draining migration cap (`MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY`).
+    ///
+    /// Returns `Ok(true)` if the client should queue a draining migration for this notice,
+    /// or `Ok(false)` if this host has already exhausted its daily draining migration budget.
+    pub fn record_draining_notice(
+        &self,
+        peer_id: &[u8],
+        now: u64,
+        count_migration: bool,
+    ) -> Result<bool, MetadataError> {
+        let write_txn = self.begin_write_critical()?;
+        let allowed = {
+            let mut table = write_txn.open_table(TABLE_PEERS)?;
+            let mut stats = match table.get(peer_id)? {
+                Some(value) => crate::metadata::envelope::deserialize(value.value())?,
+                None => PeerStats {
+                    first_seen: now,
+                    last_seen: now,
+                    ..PeerStats::default()
+                },
+            };
+            let today = now / 86_400;
+            if stats.last_draining_migration_day != today {
+                stats.last_draining_migration_day = today;
+                stats.draining_migrations_today = 0;
+            }
+            stats.draining_cooldown_until = stats
+                .draining_cooldown_until
+                .max(now.saturating_add(DRAINING_PLACEMENT_COOLDOWN_SECS));
+            stats.last_seen = stats.last_seen.max(now);
+            stats.record_availability_sample(true);
+            let allowed = if !count_migration {
+                false
+            } else if stats.draining_migrations_today < MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY {
+                stats.draining_migrations_today = stats.draining_migrations_today.saturating_add(1);
+                true
+            } else {
+                false
+            };
+            let value = crate::metadata::envelope::serialize(&stats)?;
+            table.insert(peer_id, value.as_slice())?;
+            self.update_peer_schedules_in_txn(&write_txn, peer_id, &stats)?;
+            allowed
+        };
+        write_txn.commit()?;
+        self.bump_summary_epoch();
+        Ok(allowed)
+    }
+
+    /// Credits an upload-time full HPKE unseal + `source_hash` verification (`get_verified`)
+    /// toward the partner's `full_fetch_audits_pass` count without inflating reputation score
+    /// or pushing Sentinel's periodic audit schedule forward.
+    pub fn record_upload_full_verify_pass(
+        &self,
+        peer_id: &[u8],
+        now: u64,
+    ) -> Result<(), MetadataError> {
+        let write_txn = self.begin_write_critical()?;
+        {
+            let mut table = write_txn.open_table(TABLE_PEERS)?;
+            let mut stats = match table.get(peer_id)? {
+                Some(value) => crate::metadata::envelope::deserialize(value.value())?,
+                None => PeerStats {
+                    first_seen: now,
+                    last_seen: now,
+                    ..PeerStats::default()
+                },
+            };
+            stats.full_fetch_audits_pass = stats.full_fetch_audits_pass.saturating_add(1);
+            stats.last_seen = stats.last_seen.max(now);
+            let value = crate::metadata::envelope::serialize(&stats)?;
+            table.insert(peer_id, value.as_slice())?;
+        }
+        write_txn.commit()?;
+        self.bump_summary_epoch();
+        Ok(())
     }
 
     /// Atomically apply outbound audit results for a peer to `PeerStats` (`TABLE_PEERS`)

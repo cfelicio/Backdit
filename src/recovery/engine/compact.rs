@@ -234,6 +234,7 @@ pub async fn repair_degraded_capsule_segments(
         let mut fetches = stream::iter(healthy_slots)
             .map(|slot| {
                 let (host, receipt) = seg.shard_receipts[slot].clone();
+                let expected_source_hash = seg.segment_ref.placements[slot].source_hash;
                 async move {
                     let peer = PeerId::from_bytes(&host.device_peer_id).ok()?;
                     let client = connect_or_fallback(
@@ -246,11 +247,33 @@ pub async fn repair_degraded_capsule_segments(
                     )
                     .await
                     .ok()?;
-                    let (_, buf) = client
-                        .get_recovered(receipt.placement_id, receipt.sealed_root)
+                    match client
+                        .get_recovered(
+                            receipt.placement_id,
+                            receipt.sealed_root,
+                            expected_source_hash,
+                        )
                         .await
-                        .ok()?;
-                    Some((slot, buf.as_slice().to_vec()))
+                    {
+                        Ok((_, buf)) => Some((slot, buf.as_slice().to_vec())),
+                        Err(err) => {
+                            if matches!(err, crate::network::NetworkError::CorruptedPlacement) {
+                                warn!(
+                                    peer = %peer,
+                                    slot,
+                                    "Capsule segment repair: host returned corrupted/poisoned shard; penalizing and skipping"
+                                );
+                                let now = current_time().unwrap_or(0);
+                                let _ = metadata.record_outbound_audit(
+                                    &peer.to_bytes(),
+                                    crate::metadata::OutboundAuditOutcome::FullFetchFail,
+                                    now,
+                                );
+                                let _ = metadata.slash_partner_prepaid_credit(host.account_id, now);
+                            }
+                            None
+                        }
+                    }
                 }
             })
             .buffer_unordered(CAPSULE_PUBLISH_CONCURRENCY);
@@ -269,10 +292,24 @@ pub async fn repair_degraded_capsule_segments(
         if recovered_count < ERASURE_K {
             continue;
         }
+        let seg_ref_owned = seg.segment_ref.clone();
+        let account_owned = identity.account().clone();
         let compressed_len = seg.segment_ref.compressed_len as usize;
         let full_shards = tokio::task::spawn_blocking(move || {
             let reconstructed =
                 crate::vault::rs_decode_raw(&mut recovered_shards, compressed_len).ok()?;
+            // Always authenticate the reconstructed segment (AEAD + plaintext BLAKE3)
+            // before re-encoding or republishing replacement shards.
+            if let Err(err) =
+                crate::recovery::segment::unseal_segment(&seg_ref_owned, &reconstructed, &account_owned)
+            {
+                warn!(
+                    segment = %seg_ref_owned.segment_id,
+                    %err,
+                    "Capsule segment repair aborted: reconstructed ciphertext failed AEAD/BLAKE3 verification"
+                );
+                return None;
+            }
             crate::vault::rs_encode_raw(&reconstructed).ok()
         })
         .await
@@ -325,6 +362,20 @@ pub async fn repair_degraded_capsule_segments(
                     .await
                 {
                     Ok(new_receipt) => {
+                        if let Err(err) = client.get_verified(&new_receipt, shard_hash).await {
+                            if matches!(err, crate::network::NetworkError::CorruptedPlacement) {
+                                let now = current_time().unwrap_or(0);
+                                let _ = metadata.record_outbound_audit(
+                                    &ep.peer.to_bytes(),
+                                    crate::metadata::OutboundAuditOutcome::FullFetchFail,
+                                    now,
+                                );
+                                let _ = metadata.slash_partner_prepaid_credit(ep.account, now);
+                            }
+                            continue;
+                        }
+                        let now = current_time().unwrap_or(0);
+                        let _ = metadata.record_upload_full_verify_pass(&ep.peer.to_bytes(), now);
                         repaired_host = Some((client, hints, new_receipt));
                         break;
                     }
@@ -368,6 +419,7 @@ pub async fn repair_degraded_capsule_segments(
                 );
                 seg.segment_ref.placements[slot].placement_id = new_receipt.placement_id;
                 seg.segment_ref.placements[slot].sealed_root = new_receipt.sealed_root;
+                seg.segment_ref.placements[slot].source_hash = shard_hash;
                 seg.segment_ref.shard_sealed_size = new_receipt.sealed_size;
                 seg.repair_needed = true;
                 total_shards_repaired += 1;

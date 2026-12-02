@@ -589,7 +589,7 @@ impl HostService {
                 }
                 let capsule = crate::recovery::capsule::RecoveryCapsule::decode(payload.as_slice())
                     .map_err(|_| invalid())?;
-                if capsule.header.owner_account_id != owner {
+                if capsule.header.owner_account_id != owner || capsule.header.locator != locator {
                     return Err(denied());
                 }
 

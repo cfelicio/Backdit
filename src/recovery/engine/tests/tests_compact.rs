@@ -135,6 +135,7 @@ async fn test_phase_d_segment_accounting_zero_sum_and_mid_compaction_crash_clean
     let cfg = RecoveryPublishConfig {
         target_segment_compressed_bytes: 64 * 1024,
         compact_delta_count: 2,
+        ..RecoveryPublishConfig::default()
     };
 
     let mut files = Vec::new();
@@ -457,6 +458,7 @@ async fn test_phase_d_recovery_survives_stale_host_directory_ip_via_dht_fallback
         let cfg = RecoveryPublishConfig {
             target_segment_compressed_bytes: 64 * 1024,
             compact_delta_count: 16,
+            ..RecoveryPublishConfig::default()
         };
         let seq = publish_recovery_capsule_with_config(
             &owner,

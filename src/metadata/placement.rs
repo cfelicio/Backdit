@@ -220,11 +220,10 @@ impl StorageReceipt {
                 &[],
             )
             .map_err(|_| invalid("receipt certificate does not authorize historical signer"))?;
-        let certificate = serde_json::to_vec(&self.host_certificate)
+        let cert_hash = self
+            .host_certificate
+            .canonical_hash()
             .map_err(|_| invalid("invalid receipt certificate"))?;
-        if certificate.len() > 8 * 1024 {
-            return Err(invalid("receipt certificate exceeds limits"));
-        }
         let mut bytes = b"backdit/storage-receipt/v1".to_vec();
         bytes.extend_from_slice(&self.format_version.to_be_bytes());
         bytes.extend_from_slice(self.placement_id.as_bytes());
@@ -237,7 +236,7 @@ impl StorageReceipt {
         bytes.extend_from_slice(&self.sealed_audit_root);
         bytes.extend_from_slice(&self.stored_at.to_be_bytes());
         bytes.extend_from_slice(self.host_account_id.as_bytes());
-        bytes.extend_from_slice(&sha2::Sha256::digest(&certificate));
+        bytes.extend_from_slice(&cert_hash);
         bytes.extend_from_slice(&(self.host_device_peer_id.len() as u16).to_be_bytes());
         bytes.extend_from_slice(&self.host_device_peer_id);
         bytes.extend_from_slice(&self.host_device_public_key);

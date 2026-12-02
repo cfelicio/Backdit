@@ -818,15 +818,15 @@ mod tests {
         let bootnode = PeerId::random();
         let observed: Multiaddr = "/ip4/203.0.113.42/udp/51832/quic-v1".parse().unwrap();
 
-        // Bootnode report immediately yields both TCP and QUIC candidates on listen port 9010.
+        // Bootnode report immediately yields both QUIC (preferred) and TCP candidates on listen port 9010.
         let candidates = h.candidates_for_observed_addr(bootnode, &observed, true);
         assert_eq!(
             candidates,
             vec![
-                "/ip4/203.0.113.42/tcp/9010".parse::<Multiaddr>().unwrap(),
                 "/ip4/203.0.113.42/udp/9010/quic-v1"
                     .parse::<Multiaddr>()
                     .unwrap(),
+                "/ip4/203.0.113.42/tcp/9010".parse::<Multiaddr>().unwrap(),
             ]
         );
         // Repeat report for the same IP is deduplicated.
@@ -859,7 +859,20 @@ mod tests {
         assert_eq!(voted.len(), 2);
         assert_eq!(
             voted[0],
-            "/ip4/198.51.100.7/tcp/9010".parse::<Multiaddr>().unwrap()
+            "/ip4/198.51.100.7/udp/9010/quic-v1"
+                .parse::<Multiaddr>()
+                .unwrap()
+        );
+        // Sibling transport synthesis works symmetrically for both IPv4 and IPv6.
+        let tcp_confirmed: Multiaddr = "/ip4/203.0.113.42/tcp/9010".parse().unwrap();
+        assert_eq!(
+            crate::network::address_hygiene::sibling_transport_addr(&tcp_confirmed),
+            Some("/ip4/203.0.113.42/udp/9010/quic-v1".parse().unwrap())
+        );
+        let quic_v6: Multiaddr = "/ip6/2001:db8::1/udp/9010/quic-v1".parse().unwrap();
+        assert_eq!(
+            crate::network::address_hygiene::sibling_transport_addr(&quic_v6),
+            Some("/ip6/2001:db8::1/tcp/9010".parse().unwrap())
         );
     }
 
