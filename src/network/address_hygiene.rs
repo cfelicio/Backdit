@@ -234,6 +234,51 @@ pub fn allow_local_network(config: &NetworkConfig) -> bool {
         })
 }
 
+/// Extracts the global unicast IP from a non-relayed multiaddr, if present.
+pub fn extract_global_ip(addr: &Multiaddr) -> Option<IpAddr> {
+    if !is_routable_external_addr(addr) {
+        return None;
+    }
+    addr.iter().find_map(|proto| match proto {
+        Protocol::Ip4(v4) if is_global_unicast_ip(IpAddr::V4(v4)) => Some(IpAddr::V4(v4)),
+        Protocol::Ip6(v6) if is_global_unicast_ip(IpAddr::V6(v6)) => Some(IpAddr::V6(v6)),
+        _ => None,
+    })
+}
+
+/// Synthesizes TCP and QUIC-v1 dial-back candidate multiaddrs on `listen_port` from a
+/// globally routable `observed_addr` reported by Identify.
+///
+/// Routers such as OPNsense/pfSense randomize outbound NAT source ports by default, so
+/// Identify reports `/ip4/<WAN_IP>/udp/<random_port>/quic-v1` even when the operator
+/// forwarded `<listen_port>` TCP/UDP. Probing `<WAN_IP>:<listen_port>` lets AutoNAT
+/// verify port-forwarded nodes automatically without Static Port or manual `external_addresses`.
+pub fn port_mapped_external_candidates(
+    observed_addr: &Multiaddr,
+    listen_port: u16,
+) -> Vec<Multiaddr> {
+    if listen_port == 0 {
+        return Vec::new();
+    }
+    let Some(ip) = extract_global_ip(observed_addr) else {
+        return Vec::new();
+    };
+    let ip_proto = match ip {
+        IpAddr::V4(v4) => Protocol::Ip4(v4),
+        IpAddr::V6(v6) => Protocol::Ip6(v6),
+    };
+    let mut tcp = Multiaddr::empty();
+    tcp.push(ip_proto.clone());
+    tcp.push(Protocol::Tcp(listen_port));
+
+    let mut quic = Multiaddr::empty();
+    quic.push(ip_proto);
+    quic.push(Protocol::Udp(listen_port));
+    quic.push(Protocol::QuicV1);
+
+    vec![tcp, quic]
+}
+
 /// Coarse network prefix derived from observed remote connection endpoints (`/24` IPv4, `/48` IPv6, or relayed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SubnetPrefix {

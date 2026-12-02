@@ -4,6 +4,16 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-01
+
+### Added
+- **Zero-config AutoNAT port-forward probing:** When Identify reports a globally routable `observed_addr` with a randomized router source port (common on OPNsense, pfSense, and similar firewalls without Static Port), Backdit automatically synthesizes `/ip4/<observed_ip>/tcp/<port>` and `/ip4/<observed_ip>/udp/<port>/quic-v1` (or IPv6 equivalents) and submits them to `autonat.probe_address(...)` (immediate from bootnodes/trusted peers, 2-peer quorum from arbitrary open-mesh peers, bounded at 8 candidates) with a faster 5s initial AutoNAT boot delay.
+- **Cross-version bootnode update notifications:** Extracts `crate_version` from bootnode Identify provenance (`backdit/*`) before rejecting incompatible wire-protocol prefixes so `v0.1.4+` clients still surface the "new version available" banner when bootnodes upgrade across future breaking protocol bumps.
+
+### Fixed
+- **CI test isolation:** Isolated `real_node_shutdown_cancels_delays_releases_ports_and_reopens_metadata` from `DEFAULT_BOOTNODES` and UPnP (`allow_local_peers = Some(true)`, `enable_upnp = Some(false)`) and added a bounded UDP bind check for Quinn async endpoint teardown on Linux.
+- **Docker CI smoke test:** Added `--ulimit memlock=-1:-1` and `workflow_dispatch` trigger to `.github/workflows/ci.yml`.
+
 ## [0.1.3] - 2026-12-01
 
 ### Breaking (Pre-Launch Alpha Schema & Wire Bump)

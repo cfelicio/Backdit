@@ -288,6 +288,21 @@ pub fn parse_provenance_hex(agent_version: &str) -> Option<String> {
     parse_agent_field(agent_version, "prov").map(|s| s.to_string())
 }
 
+/// Parse the provenance hex blob from *any* Backdit agent version string (`backdit/<proto>;...`),
+/// regardless of wire protocol version. Used solely to extract bootnode `crate_version` for
+/// cross-version update notifications before disconnecting incompatible wire versions.
+pub fn parse_any_backdit_provenance_hex(agent_version: &str) -> Option<String> {
+    if !agent_version.starts_with("backdit/") {
+        return None;
+    }
+    agent_version.split(';').skip(1).find_map(|segment| {
+        segment
+            .split_once('=')
+            .filter(|(k, _)| *k == "prov")
+            .map(|(_, v)| v.to_string())
+    })
+}
+
 /// Parse the provenance sha256 from an agent version string.
 pub fn parse_provenance_sha256(agent_version: &str) -> Option<String> {
     parse_agent_field(agent_version, "provsha").map(|s| s.to_string())

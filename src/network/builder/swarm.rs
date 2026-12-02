@@ -82,8 +82,12 @@ pub(in crate::network) fn build_swarm_with_options(
                 .with_agent_version(agent_version);
             let identify = identify::Behaviour::new(identify_config);
 
-            // AutoNAT for NAT detection
-            let autonat = autonat::Behaviour::new(peer_id, autonat::Config::default());
+            // AutoNAT for NAT detection (5s initial boot delay so port-forwarded nodes confirm quickly)
+            let autonat_config = autonat::Config {
+                boot_delay: std::time::Duration::from_secs(5),
+                ..autonat::Config::default()
+            };
+            let autonat = autonat::Behaviour::new(peer_id, autonat_config);
 
             // DCUtR for hole punching
             let dcutr = libp2p::dcutr::Behaviour::new(peer_id);

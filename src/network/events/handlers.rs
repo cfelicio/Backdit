@@ -179,6 +179,26 @@ pub(super) fn handle_identify_event(
             false
         };
 
+        // Record bootnode version across wire-protocol boundaries BEFORE rejecting incompatible
+        // wire/PoW prefixes so older clients still receive the "new version available" banner
+        // when bootnodes upgrade to a newer protocol version.
+        if ctx.bootnode_peers.contains(&peer_id)
+            && let Some(any_prov_hex) = parse_any_backdit_provenance_hex(&info.agent_version)
+            && let Some(json) = decode_provenance_hex(&any_prov_hex)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&json)
+            && let Some(crate_version) = value.get("crate_version").and_then(|v| v.as_str())
+        {
+            ctx.build_hash_state.record_bootnode_version(crate_version);
+            if !puzzle_valid {
+                info!(
+                    peer_id = %peer_id,
+                    bootnode_version = crate_version,
+                    agent_version = %info.agent_version,
+                    "Bootnode advertises a different Backdit wire/release version"
+                );
+            }
+        }
+
         if !puzzle_valid {
             warn!(
                 peer_id = %peer_id,
@@ -367,6 +387,27 @@ pub(super) fn handle_identify_event(
         }
         ctx.pow_verified_peers.insert(peer_id);
 
+        // Synthesize `<observed_ip>:<listen_port>` TCP + QUIC candidates for AutoNAT dial-back so
+        // port-forwarded nodes behind source-port-randomizing routers (e.g., OPNsense/pfSense)
+        // confirm PUBLIC reachability without requiring Static Port or manual external_addresses.
+        let is_trusted_or_bootnode =
+            ctx.bootnode_peers.contains(&peer_id) || ctx.trusted_peers.contains(&peer_id);
+        for candidate in ctx.nat_hysteresis.candidates_for_observed_addr(
+            peer_id,
+            &info.observed_addr,
+            is_trusted_or_bootnode,
+        ) {
+            if !swarm.external_addresses().any(|a| a == &candidate) {
+                debug!(
+                    peer_id = %peer_id,
+                    observed_addr = %info.observed_addr,
+                    candidate = %candidate,
+                    "Submitting port-mapped external address candidate for AutoNAT dial-back"
+                );
+                swarm.behaviour_mut().autonat.probe_address(candidate);
+            }
+        }
+
         let friend_allowed =
             ctx.network_mode != NetworkMode::FriendsOnly || ctx.trusted_peers.contains(&peer_id);
         if friend_allowed && !ctx.banned_peers.contains(&peer_id) {
@@ -447,8 +488,14 @@ pub(super) fn handle_autonat_event(
         }
         autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Error {
             peer: Some(peer),
+            error,
             ..
         }) => {
+            debug!(
+                peer = %peer,
+                error = ?error,
+                "AutoNAT outbound dial-back probe failed"
+            );
             ctx.nat_hysteresis.on_probe_failure(peer);
         }
         autonat::Event::StatusChanged { new, .. } => {

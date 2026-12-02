@@ -20,8 +20,8 @@ use crate::network::behaviour::{BackditBehaviour, BackditBehaviourEvent};
 use crate::network::command::NetworkCommand;
 use crate::network::error::NetworkError;
 use crate::network::pow::{
-    decode_provenance_hex, parse_build_hash, parse_pow_nonce, parse_provenance_hex,
-    parse_provenance_sha256, verify_puzzle_detailed,
+    decode_provenance_hex, parse_any_backdit_provenance_hex, parse_build_hash, parse_pow_nonce,
+    parse_provenance_hex, parse_provenance_sha256, verify_puzzle_detailed,
 };
 
 use crate::metrics;
@@ -71,8 +71,11 @@ pub enum EffectiveNatStatus {
 pub struct NatHysteresis {
     profile: NetworkProfile,
     has_explicit_external: bool,
+    listen_port: u16,
     effective: EffectiveNatStatus,
     private_failure_peers: HashSet<PeerId>,
+    observed_ip_voters: HashMap<std::net::IpAddr, HashSet<PeerId>>,
+    probed_port_candidates: HashSet<Multiaddr>,
 }
 
 impl NatHysteresis {
@@ -85,9 +88,65 @@ impl NatHysteresis {
         Self {
             profile,
             has_explicit_external,
+            listen_port: 0,
             effective,
             private_failure_peers: HashSet::new(),
+            observed_ip_voters: HashMap::new(),
+            probed_port_candidates: HashSet::new(),
         }
+    }
+
+    pub fn with_listen_port(mut self, port: u16) -> Self {
+        self.listen_port = port;
+        self
+    }
+
+    /// Synthesize port-mapped external candidates (`<observed_ip>:<listen_port>` TCP + QUIC)
+    /// for AutoNAT dial-back probing.
+    ///
+    /// Bootnodes and trusted peers trigger probing immediately; arbitrary open-mesh peers must
+    /// reach 2 distinct peer votes on the same public IP to prevent candidate-set poisoning.
+    pub fn candidates_for_observed_addr(
+        &mut self,
+        peer: PeerId,
+        observed_addr: &Multiaddr,
+        is_trusted_or_bootnode: bool,
+    ) -> Vec<Multiaddr> {
+        const MAX_TRACKED_OBSERVED_IPS: usize = 16;
+        const MAX_PROBED_CANDIDATES: usize = 8;
+
+        if self.is_bootstrap() || self.listen_port == 0 {
+            return Vec::new();
+        }
+        let Some(ip) = crate::network::address_hygiene::extract_global_ip(observed_addr) else {
+            return Vec::new();
+        };
+        if !is_trusted_or_bootnode {
+            if !self.observed_ip_voters.contains_key(&ip)
+                && self.observed_ip_voters.len() >= MAX_TRACKED_OBSERVED_IPS
+            {
+                return Vec::new();
+            }
+            let voters = self.observed_ip_voters.entry(ip).or_default();
+            voters.insert(peer);
+            if voters.len() < 2 {
+                return Vec::new();
+            }
+        }
+
+        let mut fresh = Vec::new();
+        for candidate in crate::network::address_hygiene::port_mapped_external_candidates(
+            observed_addr,
+            self.listen_port,
+        ) {
+            if self.probed_port_candidates.len() >= MAX_PROBED_CANDIDATES {
+                break;
+            }
+            if self.probed_port_candidates.insert(candidate.clone()) {
+                fresh.push(candidate);
+            }
+        }
+        fresh
     }
 
     pub fn is_bootstrap(&self) -> bool {
@@ -751,5 +810,74 @@ mod tests {
         // A dial-back probe success immediately promotes back to Public and resets failure count.
         assert!(h.on_probe_success());
         assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+    }
+
+    #[test]
+    fn nat_hysteresis_synthesizes_port_mapped_candidates_for_randomized_router_ports() {
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+        let bootnode = PeerId::random();
+        let observed: Multiaddr = "/ip4/203.0.113.42/udp/51832/quic-v1".parse().unwrap();
+
+        // Bootnode report immediately yields both TCP and QUIC candidates on listen port 9010.
+        let candidates = h.candidates_for_observed_addr(bootnode, &observed, true);
+        assert_eq!(
+            candidates,
+            vec![
+                "/ip4/203.0.113.42/tcp/9010".parse::<Multiaddr>().unwrap(),
+                "/ip4/203.0.113.42/udp/9010/quic-v1"
+                    .parse::<Multiaddr>()
+                    .unwrap(),
+            ]
+        );
+        // Repeat report for the same IP is deduplicated.
+        assert!(
+            h.candidates_for_observed_addr(bootnode, &observed, true)
+                .is_empty()
+        );
+
+        // Private/CGNAT/relayed addresses are ignored.
+        let private_obs: Multiaddr = "/ip4/192.168.30.96/tcp/54321".parse().unwrap();
+        assert!(
+            h.candidates_for_observed_addr(bootnode, &private_obs, true)
+                .is_empty()
+        );
+        let cgnat_obs: Multiaddr = "/ip4/100.64.1.10/udp/54321/quic-v1".parse().unwrap();
+        assert!(
+            h.candidates_for_observed_addr(bootnode, &cgnat_obs, true)
+                .is_empty()
+        );
+
+        // Untrusted open-mesh peers require 2 distinct peer votes on the same public IP.
+        let other_obs: Multiaddr = "/ip4/198.51.100.7/tcp/44444".parse().unwrap();
+        let p1 = PeerId::random();
+        let p2 = PeerId::random();
+        assert!(
+            h.candidates_for_observed_addr(p1, &other_obs, false)
+                .is_empty()
+        );
+        let voted = h.candidates_for_observed_addr(p2, &other_obs, false);
+        assert_eq!(voted.len(), 2);
+        assert_eq!(
+            voted[0],
+            "/ip4/198.51.100.7/tcp/9010".parse::<Multiaddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn cross_version_bootnode_provenance_extracts_crate_version_on_protocol_mismatch() {
+        let prov_json = r#"{"crate_version":"0.2.0","git_commit":"abc123"}"#;
+        let prov_hex = hex::encode(prov_json);
+        let future_agent = format!("backdit/2.0.0;pow=99999;prov={prov_hex};storage=0;pool=closed");
+
+        // Strict current-protocol parsers reject the incompatible wire version.
+        assert!(parse_pow_nonce(&future_agent).is_none());
+        assert!(parse_provenance_hex(&future_agent).is_none());
+
+        // Cross-version bootnode provenance parser still extracts the newer crate_version.
+        let extracted_hex =
+            parse_any_backdit_provenance_hex(&future_agent).expect("must extract future prov");
+        let decoded = decode_provenance_hex(&extracted_hex).expect("valid utf8 json");
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(parsed["crate_version"].as_str(), Some("0.2.0"));
     }
 }

@@ -172,7 +172,8 @@ pub(in crate::network) async fn run_network_loop_with_options(
         .filter_map(|s| s.parse::<Multiaddr>().ok())
         .any(|a| crate::network::address_hygiene::is_routable_external_addr(&a));
     let mut nat_hysteresis =
-        crate::network::events::NatHysteresis::new(config.profile, has_explicit_routable_external);
+        crate::network::events::NatHysteresis::new(config.profile, has_explicit_routable_external)
+            .with_listen_port(config.port);
     let mut loopback_conns: std::collections::HashMap<
         PeerId,
         HashSet<libp2p::swarm::ConnectionId>,
