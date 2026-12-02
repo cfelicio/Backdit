@@ -4,6 +4,13 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-01
+
+### Fixed
+- **AutoNAT with `/dns/` bootnodes:** Explicitly register routable bootnodes via `autonat.add_server(peer_id, Some(addr))` on startup because `libp2p-autonat`'s `is_global_ip()` rejects `/dns/...` connection endpoints under `use_connected`, which previously prevented AutoNAT from sending dial-back probes when connected only to DNS bootnodes.
+- **Immediate external & relay address propagation:** Enabled `.with_push_listen_addr_updates(true)` on `identify::Config` so newly confirmed public external addresses and `/p2p-circuit` relay reservations are pushed to bootnodes and connected peers immediately instead of waiting for Identify's 5-minute periodic refresh.
+- **Faster CGNAT/small-swarm convergence:** Tuned `autonat::Config` to `confidence_max: 2` and `throttle_server_period: 30s` (so NATted nodes behind dual bootnodes confirm `private` and reserve a relay in ~10s instead of ~100s+) and capped `KAD_RECOVERY_MAX_BACKOFF` at `300s` (5m instead of 30m) so small alpha swarms discover newly joined peers promptly.
+
 ## [0.1.4] - 2026-12-01
 
 ### Added

@@ -181,11 +181,20 @@ pub(super) fn bind_listeners_and_bootnodes(
     // Connect to bootnodes
     for bootnode in effective_bootnodes {
         if let Ok(addr) = bootnode.parse::<Multiaddr>() {
-            if let Some(peer_id) = peer_id_from_multiaddr(&addr)
-                && banned_peers.contains(&peer_id)
-            {
-                warn!(peer_id = %peer_id, addr = %addr, "Skipping dial to banned bootnode");
-                continue;
+            if let Some(peer_id) = peer_id_from_multiaddr(&addr) {
+                if banned_peers.contains(&peer_id) {
+                    warn!(peer_id = %peer_id, addr = %addr, "Skipping dial to banned bootnode");
+                    continue;
+                }
+                // libp2p-autonat's `is_global_ip()` rejects `/dns/...` connection endpoints under
+                // `use_connected`; explicitly registering routable bootnodes ensures AutoNAT
+                // dial-back probes actually execute against DNS bootnodes.
+                if address_hygiene::is_routable_external_addr(&addr) {
+                    swarm
+                        .behaviour_mut()
+                        .autonat
+                        .add_server(peer_id, Some(addr.clone()));
+                }
             }
             info!("Dialing bootnode: {}", addr);
             let _ = swarm.dial(addr);

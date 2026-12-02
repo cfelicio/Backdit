@@ -79,12 +79,17 @@ pub(in crate::network) fn build_swarm_with_options(
                     capacity_tier,
                 );
             let identify_config = identify::Config::new(PROTOCOL_ID.to_string(), id_keys.public())
-                .with_agent_version(agent_version);
+                .with_agent_version(agent_version)
+                .with_push_listen_addr_updates(true);
             let identify = identify::Behaviour::new(identify_config);
 
-            // AutoNAT for NAT detection (5s initial boot delay so port-forwarded nodes confirm quickly)
+            // AutoNAT for NAT detection: fast 5s boot delay, 2-peer confidence (matches dual
+            // bootnodes), and 30s server throttle so both port-forwarded and CGNAT nodes converge
+            // within ~5-15s instead of waiting 2+ minutes.
             let autonat_config = autonat::Config {
                 boot_delay: std::time::Duration::from_secs(5),
+                confidence_max: 2,
+                throttle_server_period: std::time::Duration::from_secs(30),
                 ..autonat::Config::default()
             };
             let autonat = autonat::Behaviour::new(peer_id, autonat_config);

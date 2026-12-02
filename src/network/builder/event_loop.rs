@@ -39,13 +39,13 @@ const KAD_HEALTHY_PEERS_THRESHOLD: usize = 20;
 pub(super) const KAD_INITIAL_DISCOVERY_DELAY: Duration = Duration::from_secs(2);
 pub(super) const KAD_RECOVERY_MIN_BACKOFF: Duration = Duration::from_secs(15);
 const KAD_ISOLATED_MAX_BACKOFF: Duration = Duration::from_secs(60);
-const KAD_RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(1800);
+const KAD_RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(300);
 const KAD_HEALTHY_RECHECK: Duration = Duration::from_secs(300);
 
 /// Compute the next Kademlia discovery backoff and timer delay.
 /// Completely isolated nodes (`connected_peers == 0`) stay capped at 60s so they
 /// reconnect promptly when a bootnode comes back online, while partially connected
-/// nodes back off up to 30m.
+/// nodes back off up to 5m so small alpha swarms discover newly joined peers promptly.
 pub(in crate::network) fn advance_kad_recovery_backoff(
     current: Duration,
     connected_peers: usize,

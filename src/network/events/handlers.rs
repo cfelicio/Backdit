@@ -487,16 +487,16 @@ pub(super) fn handle_autonat_event(
             }
         }
         autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Error {
-            peer: Some(peer),
-            error,
-            ..
+            peer, error, ..
         }) => {
             debug!(
-                peer = %peer,
+                peer = ?peer,
                 error = ?error,
                 "AutoNAT outbound dial-back probe failed"
             );
-            ctx.nat_hysteresis.on_probe_failure(peer);
+            if let Some(peer) = peer {
+                ctx.nat_hysteresis.on_probe_failure(peer);
+            }
         }
         autonat::Event::StatusChanged { new, .. } => {
             if ctx.nat_hysteresis.is_bootstrap() {
