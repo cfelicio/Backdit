@@ -13,7 +13,8 @@ use backdit::metadata::MetadataDb;
 use backdit::network::start_network_runtime;
 use backdit::paths;
 use backdit::recovery::{
-    RecoveryCapsule, discover_recovery_capsule, next_capsule_sequence, restore_clean_machine,
+    RecoveryCapsule, discover_recovery_capsule, next_capsule_sequence,
+    restore_clean_machine_with_options,
 };
 use backdit::runtime_config::RuntimeConfig;
 
@@ -47,6 +48,11 @@ pub enum RecoveryAction {
         /// Optional bootstrap peers to dial (multiaddr format)
         #[arg(long)]
         peer: Vec<String>,
+
+        /// Explicitly allow hydrating an older/stale capsule if the newest replicas are unreachable
+        /// or behind the local metadata monotonic sequence floor
+        #[arg(long, default_value_t = false)]
+        allow_stale_capsule: bool,
     },
 }
 
@@ -58,7 +64,8 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
             mnemonic_file,
             data_dir,
             peer,
-        } => run_restore(mnemonic, mnemonic_file, data_dir, peer),
+            allow_stale_capsule,
+        } => run_restore(mnemonic, mnemonic_file, data_dir, peer, allow_stale_capsule),
     }
 }
 
@@ -127,6 +134,7 @@ fn run_restore(
     mnemonic_file: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     peers: Vec<String>,
+    allow_stale_capsule: bool,
 ) -> Result<()> {
     let words = Zeroizing::new(if let Some(m) = mnemonic {
         let m = Zeroizing::new(m);
@@ -205,9 +213,22 @@ fn run_restore(
                 "Discovered Recovery Capsule #{} · Published {} · Confirmed across {} hosts",
                 summary.capsule_sequence, summary.capsule_published_unix, summary.confirming_hosts
             );
+            if summary.equivocation_detected {
+                eprintln!(
+                    "WARNING: Capsule equivocation detected — multiple valid signed capsules share sequence #{} (timestamp {}).",
+                    summary.capsule_sequence, summary.capsule_published_unix
+                );
+            }
         }
 
-        let res = restore_clean_machine(&identity, &db, &network.handle, None).await;
+        let res = restore_clean_machine_with_options(
+            &identity,
+            &db,
+            &network.handle,
+            None,
+            allow_stale_capsule,
+        )
+        .await;
 
         cancel.cancel();
         let _ = network.task.await;

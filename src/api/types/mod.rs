@@ -541,6 +541,8 @@ pub struct DiscoverRecoveryResponse {
     pub capsule_sequence: Option<u64>,
     pub capsule_published_unix: Option<u64>,
     pub confirming_hosts: usize,
+    #[serde(default)]
+    pub equivocation_detected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

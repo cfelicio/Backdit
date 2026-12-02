@@ -180,6 +180,7 @@ impl Sentinel {
                     let mut rng: rand::rngs::StdRng = rand::make_rng();
 
                     // Reservoir-sample up to `intensity` placements owned on this peer.
+                    let active_shards_on_host = peer_placements.len() as u64;
                     let mut sampled: Vec<PlacementRecord> =
                         Vec::with_capacity(intensity.min(peer_placements.len()));
                     for (idx, row) in peer_placements.into_iter().enumerate() {
@@ -364,7 +365,12 @@ impl Sentinel {
                                     match crate::metadata::classify_draining_deadline(deadline, now) {
                                         crate::metadata::DrainingDeadlineStatus::Valid(valid_dl) => {
                                             let allow_migration = db
-                                                .record_draining_notice(&peer_id, now, true)
+                                                .record_draining_notice(
+                                                    &peer_id,
+                                                    now,
+                                                    true,
+                                                    active_shards_on_host,
+                                                )
                                                 .unwrap_or(false);
                                             if allow_migration {
                                                 info!(
@@ -388,7 +394,12 @@ impl Sentinel {
                                         }
                                         crate::metadata::DrainingDeadlineStatus::Expired => {
                                             let allow_migration = db
-                                                .record_draining_notice(&peer_id, now, true)
+                                                .record_draining_notice(
+                                                    &peer_id,
+                                                    now,
+                                                    true,
+                                                    active_shards_on_host,
+                                                )
                                                 .unwrap_or(false);
                                             warn!(
                                                 placement = %placement.id,
@@ -405,7 +416,12 @@ impl Sentinel {
                                             }
                                         }
                                         crate::metadata::DrainingDeadlineStatus::OutOfBounds => {
-                                            let _ = db.record_draining_notice(&peer_id, now, false);
+                                            let _ = db.record_draining_notice(
+                                                &peer_id,
+                                                now,
+                                                false,
+                                                active_shards_on_host,
+                                            );
                                             warn!(
                                                 placement = %placement.id,
                                                 peer = ?hex::encode(&peer_id),

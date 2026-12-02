@@ -319,6 +319,7 @@ pub async fn discover_recovery_handler(
             capsule_sequence: Some(summary.capsule_sequence),
             capsule_published_unix: Some(summary.capsule_published_unix),
             confirming_hosts: summary.confirming_hosts,
+            equivocation_detected: summary.equivocation_detected,
             reason: None,
         })),
         Err(err) => Ok(Json(crate::api::DiscoverRecoveryResponse {
@@ -326,6 +327,7 @@ pub async fn discover_recovery_handler(
             capsule_sequence: None,
             capsule_published_unix: None,
             confirming_hosts: 0,
+            equivocation_detected: false,
             reason: Some(err.to_string()),
         })),
     }

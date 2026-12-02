@@ -1,6 +1,6 @@
-# Backdit Architecture (`v0.1.2`)
+# Backdit Architecture (`v0.1.7`)
 
-Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.2` architecture directly against `src/`.
+Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.7` architecture directly against `src/`.
 
 ---
 
@@ -49,7 +49,7 @@ To avoid per-file `8+6` placement overhead for thousands of small files, batch u
 - Up to `MAX_PACK_MEMBERS = 256` files per pack (`48`-byte header + contiguous member slices + encrypted `PackIndex`).
 - Packs are uploaded as a single physical `FileStorage::PackData` object (`8+6`), while individual files retain logical `FileManifest` entries (`FileStorage::Packed`) referencing their byte range inside the pack.
 
-### 2.3 Explicit Storage Semantics (`v0.1.2`)
+### 2.3 Explicit Storage Semantics (`v0.1.7`)
 Backdit is an explicit offsite object store:
 - No filesystem watcher or live background folder sync.
 - No built-in snapshot history, soft-delete trash, or cross-file deduplication.
@@ -115,7 +115,7 @@ Backdit uses direct account-to-account ledgers (`BilateralAccountLedger`) integr
 1. **Uncommitted / Deleted Placements:** Cleans expired `Prepared` reservations (`> 2h`) and completes `DeletePending` owner deletions.
 2. **Unconditional Cryptographic-Ban Eviction:** Immediately evicts hosted shards owned by cryptographically banned peers (`SoftBan` / `HardBan`, never transient offline) independent of starter-pool fullness, setting `evicted_for_non_recip = true`.
 3. **Two-Tier Starter-Pool Reclaim:** (a) Pressure-gated fast reclaim: when aggregate unbacked starter debt exceeds `50%` (`5000` bps) of the pool, oldest placements from zero-reciprocity accounts (`bytes_stored_by_peer == 0`) with `>= 30 days` of accumulated debt and `!is_trusted_gc_exempt` are reclaimed down to `30%` (`3000` bps); (b) Long-horizon unconditional expiry: unconditionally expires strictly zero-reciprocity starter shards after `60 days` without progress. Both set `evicted_for_non_recip = true`.
-4. **Two-Phase Graceful Surplus Draining:** Enters disk-draining mode at `>= 85%` usable host disk (exiting `< 78%`), and independently triggers draining for any reciprocating partner whose rolling availability drops `< 0.70` (with `>= 5` probes). Phase 1 marks oldest surplus shards strictly above `1:1 + prepaid` with a `72h` `draining_deadline` advertised in `1.2.0` `Audit` responses (validated by clients within `[now - 5m, now + 8d]` with a `24h` placement cooldown, zero score reward, and a `32`/host/day migration cap); Phase 2 forcefully trims expired `Draining` surplus shards (or at `>= 90%` disk emergency) at max `2%/day` (min `1` shard) while strictly protecting `1:1` symmetric shards, net creditors (`balance_byte_seconds < 0`), `gc_exempt` trusted accounts, and Recovery Capsules.
+4. **Two-Phase Graceful Surplus Draining:** Enters disk-draining mode at `>= 85%` usable host disk (exiting `< 78%`), and independently triggers draining for any reciprocating partner whose rolling availability drops `< 0.70` (with `>= 5` probes). Phase 1 marks oldest surplus shards strictly above `1:1 + prepaid` with a `72h` `draining_deadline` advertised in `1.2.0` `Audit` responses (validated by clients within `[now - 5m, now + 8d]` with a `24h` placement cooldown, zero score reward, and a dynamic `max(32, ceil(3% * active_shards))`/host/day migration cap); Phase 2 forcefully trims expired `Draining` surplus shards (or at `>= 90%` disk emergency) at max `2%/day` (min `1` shard) while strictly protecting `1:1` symmetric shards, net creditors (`balance_byte_seconds < 0`), `gc_exempt` trusted accounts, and Recovery Capsules.
 5. **Stale-Partner Disk-Pressure Valve:** Fires when committed hosted disk usage exceeds `90%` (`STALE_PARTNER_PRESSURE_THRESHOLD_PCT`) of **usable quota** (reclaiming down to `<= 80%` of usable quota) or when physical free space drops below a conservative floor above `DISK_FLOOR`. Evicts oldest placements belonging to non-creditor (`balance_byte_seconds >= 0`), non-`gc_exempt` partners continuously unreachable/inactive for `>= 60 days` (`STALE_PARTNER_INACTIVE_DAYS`). Recovery Capsules and creditors are never evicted.
 
 ---

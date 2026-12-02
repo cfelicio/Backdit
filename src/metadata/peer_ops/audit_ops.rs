@@ -63,8 +63,21 @@ fn compute_next_offline_check_due(stats: &PeerStats, now: u64) -> u64 {
 /// Placement cooldown applied to a host actively advertising draining notices (24h).
 pub const DRAINING_PLACEMENT_COOLDOWN_SECS: u64 = 24 * 60 * 60;
 
-/// Maximum client-side draining migrations a single host may trigger per UTC day.
+/// Minimum client-side draining migrations a single host may trigger per UTC day.
+/// Scales dynamically above this floor via [`draining_migration_daily_cap`] (`ceil(3% * active_shards)`).
 pub const MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY: u32 = 32;
+
+/// Computes the dynamic per-host daily draining migration cap:
+/// `max(32, ceil(0.03 * active_shards_on_host))`.
+///
+/// Always stays ahead of a legitimate host's `2%/day` forced-trim rate on large backups
+/// while still capping small-shard churn at `32/day`.
+pub fn draining_migration_daily_cap(active_shards_on_host: u64) -> u32 {
+    let pct_cap = active_shards_on_host.saturating_mul(3).div_ceil(100);
+    u32::try_from(pct_cap)
+        .unwrap_or(u32::MAX)
+        .max(MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY)
+}
 
 /// Minimum allowed draining deadline offset relative to `now` (-5 minutes).
 pub const DRAINING_DEADLINE_PAST_SLACK_SECS: u64 = 5 * 60;
@@ -259,7 +272,7 @@ impl MetadataDb {
 
     /// Records a host's draining notice without awarding any reputation score (`+0`),
     /// places the host on a 24h upload/repair placement cooldown, and enforces the
-    /// per-host daily draining migration cap (`MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY`).
+    /// dynamic per-host daily draining migration cap (`draining_migration_daily_cap`).
     ///
     /// Returns `Ok(true)` if the client should queue a draining migration for this notice,
     /// or `Ok(false)` if this host has already exhausted its daily draining migration budget.
@@ -268,7 +281,9 @@ impl MetadataDb {
         peer_id: &[u8],
         now: u64,
         count_migration: bool,
+        active_shards_on_host: u64,
     ) -> Result<bool, MetadataError> {
+        let daily_cap = draining_migration_daily_cap(active_shards_on_host);
         let write_txn = self.begin_write_critical()?;
         let allowed = {
             let mut table = write_txn.open_table(TABLE_PEERS)?;
@@ -292,7 +307,7 @@ impl MetadataDb {
             stats.record_availability_sample(true);
             let allowed = if !count_migration {
                 false
-            } else if stats.draining_migrations_today < MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY {
+            } else if stats.draining_migrations_today < daily_cap {
                 stats.draining_migrations_today = stats.draining_migrations_today.saturating_add(1);
                 true
             } else {

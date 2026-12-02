@@ -349,6 +349,7 @@ export interface DiscoverRecoveryResponse {
     capsule_sequence: number | null;
     capsule_published_unix: number | null;
     confirming_hosts: number;
+    equivocation_detected?: boolean;
     reason?: string | null;
 }
 

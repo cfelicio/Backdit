@@ -62,6 +62,7 @@ pub use peer_ops::{
     DRAINING_DEADLINE_MAX_FUTURE_SECS, DRAINING_DEADLINE_PAST_SLACK_SECS,
     DRAINING_PLACEMENT_COOLDOWN_SECS, DrainingDeadlineStatus,
     MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY, OutboundAuditOutcome, classify_draining_deadline,
+    draining_migration_daily_cap,
 };
 pub use placement::*;
 pub use profile::{DEFAULT_STRIPE_MIB, StripeProfile};

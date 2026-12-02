@@ -93,4 +93,14 @@ test('formatDiscoveredCapsuleBanner formats sequence, UTC date, and confirming h
     }),
     'Discovered Recovery Capsule #1 · Published 2023-11-14 22:13:20 UTC · Confirmed across 1 host'
   );
+  assert.equal(
+    formatDiscoveredCapsuleBanner({
+      found: true,
+      capsule_sequence: 9,
+      capsule_published_unix: 1700000000,
+      confirming_hosts: 3,
+      equivocation_detected: true,
+    }),
+    'Discovered Recovery Capsule #9 · Published 2023-11-14 22:13:20 UTC · Confirmed across 3 hosts · Warning: conflicting signed capsules detected at this sequence'
+  );
 });

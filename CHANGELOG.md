@@ -4,6 +4,16 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-01
+
+### Added
+- **CLI stale-capsule recovery opt-in (`--allow-stale-capsule`):** Added `--allow-stale-capsule` (default `false`) to `backdit recover restore` for explicit user-confirmed hydration of an older capsule when the newest replicas are permanently unreachable, plus CLI equivocation warnings on discovery.
+- **Web UI capsule equivocation warning:** Exposed `equivocation_detected` on `DiscoverRecoveryResponse` (`/api/v1/recovery/discover` and `/api/v1/init/discover-recovery`) and surfaced an explicit warning in `formatDiscoveredCapsuleBanner` when multiple valid signed capsules share the winning `(sequence, created_at)`.
+
+### Changed
+- **Dynamic per-host daily draining migration cap:** Replaced the flat `32` shards/day draining migration cap with `draining_migration_daily_cap(active_shards_on_host) = max(32, ceil(0.03 * active_shards_on_host))` so large backups (`> 12.8 GiB` on a single partner) always migrate politely faster than a legitimate host's `2%/day` forced-trim rate while still capping small-shard churn at `32/day`.
+- **Documentation sync:** Updated version headers and `/healthz` examples across `docs/ARCHITECTURE.md`, `docs/BOOTNODE_HOSTING.md`, `docs/QUICKSTART.md`, `docs/TESTING.md`, and `docs/THREAT_MODEL.md` to `v0.1.7`.
+
 ## [0.1.6] - 2026-12-01
 
 ### Breaking (Pre-Launch Alpha Schema, Wire & Crypto Format Bump)

@@ -452,6 +452,7 @@ async fn discover_recovery(
             capsule_sequence: None,
             capsule_published_unix: None,
             confirming_hosts: 0,
+            equivocation_detected: false,
             reason: Some(
                 "No bootnodes configured yet. Enter a bootnode multiaddress above and click Re-check, or finalize setup and connect later."
                     .into(),
@@ -515,6 +516,7 @@ async fn discover_recovery(
             capsule_sequence: Some(summary.capsule_sequence),
             capsule_published_unix: Some(summary.capsule_published_unix),
             confirming_hosts: summary.confirming_hosts,
+            equivocation_detected: summary.equivocation_detected,
             reason: None,
         },
         Ok(Err(err)) => crate::api::DiscoverRecoveryResponse {
@@ -522,6 +524,7 @@ async fn discover_recovery(
             capsule_sequence: None,
             capsule_published_unix: None,
             confirming_hosts: 0,
+            equivocation_detected: false,
             reason: Some(err.to_string()),
         },
         Err(_) => crate::api::DiscoverRecoveryResponse {
@@ -529,6 +532,7 @@ async fn discover_recovery(
             capsule_sequence: None,
             capsule_published_unix: None,
             confirming_hosts: 0,
+            equivocation_detected: false,
             reason: Some("Timed out searching peers for recovery capsule".into()),
         },
     };

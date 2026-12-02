@@ -9,7 +9,7 @@ use backdit::metadata::{
     DRAINING_DEADLINE_MAX_FUTURE_SECS, DRAINING_DEADLINE_PAST_SLACK_SECS,
     DRAINING_PLACEMENT_COOLDOWN_SECS, DrainingDeadlineStatus,
     MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY, METADATA_SCHEMA_VERSION, MetadataDb, MetadataError,
-    OutboundAuditOutcome, PeerStats, classify_draining_deadline,
+    OutboundAuditOutcome, PeerStats, classify_draining_deadline, draining_migration_daily_cap,
 };
 use backdit::recovery::capsule::{
     CAPSULE_SUBTYPE_MONOLITHIC, CAPSULE_SUBTYPE_ROOT, HEADER_SIZE, RecoveryCapsule,
@@ -169,15 +169,27 @@ fn draining_deadline_bounds_zero_score_reward_cooldown_and_daily_cap() {
         .to_peer_id()
         .to_bytes();
 
+    // Dynamic daily draining cap: max(32, ceil(0.03 * active_shards_on_host)).
+    assert_eq!(draining_migration_daily_cap(0), 32);
+    assert_eq!(draining_migration_daily_cap(1_000), 32);
+    assert_eq!(draining_migration_daily_cap(10_000), 300);
+    assert_eq!(draining_migration_daily_cap(100_000), 3_000);
+
     // Draining notices must NOT award +1 reputation score, must set 24h placement cooldown,
-    // and must cap migrations at MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY.
+    // and must cap migrations at MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY for small hosts.
     for i in 0..MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY {
-        let allowed = db.record_draining_notice(&peer, now, true).unwrap();
+        let allowed = db.record_draining_notice(&peer, now, true, 100).unwrap();
         assert!(allowed, "migration #{i} should be allowed under daily cap");
     }
     assert!(
-        !db.record_draining_notice(&peer, now, true).unwrap(),
+        !db.record_draining_notice(&peer, now, true, 100).unwrap(),
         "migration beyond MAX_DRAINING_MIGRATIONS_PER_HOST_PER_DAY must be throttled"
+    );
+    // Larger partner (10,000 active shards -> 300/day cap) continues past 32/day so graceful
+    // migration outpaces the host's 2%/day forced-trim rate.
+    assert!(
+        db.record_draining_notice(&peer, now, true, 10_000).unwrap(),
+        "large partner should scale dynamically to ceil(3% * active_shards)"
     );
 
     let stats = db.get_peer(&peer).unwrap().unwrap();
@@ -189,7 +201,10 @@ fn draining_deadline_bounds_zero_score_reward_cooldown_and_daily_cap() {
 
     // Next UTC day resets daily migration counter.
     let next_day = now + 86_400;
-    assert!(db.record_draining_notice(&peer, next_day, true).unwrap());
+    assert!(
+        db.record_draining_notice(&peer, next_day, true, 100)
+            .unwrap()
+    );
 }
 
 #[test]

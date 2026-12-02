@@ -329,7 +329,7 @@ impl Controller {
                         let ts = obs.observed_at.max(assessment_now);
                         if draining_for_db.contains(&obs.placement.shard_index) {
                             // Do NOT award +1 reputation score on draining responses; apply cooldown.
-                            let _ = db.record_draining_notice(&host.device_peer_id, ts, false);
+                            let _ = db.record_draining_notice(&host.device_peer_id, ts, false, 0);
                             continue;
                         }
                         let outcome = match obs.outcome {

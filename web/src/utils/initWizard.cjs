@@ -114,7 +114,11 @@ function formatDiscoveredCapsuleBanner(summary) {
           .slice(0, 19) + ' UTC'
       : 'Unknown timestamp';
   const hosts = typeof summary.confirming_hosts === 'number' ? summary.confirming_hosts : 0;
-  return `Discovered Recovery Capsule #${summary.capsule_sequence} · Published ${dateText} · Confirmed across ${hosts} ${hosts === 1 ? 'host' : 'hosts'}`;
+  const base = `Discovered Recovery Capsule #${summary.capsule_sequence} · Published ${dateText} · Confirmed across ${hosts} ${hosts === 1 ? 'host' : 'hosts'}`;
+  if (summary.equivocation_detected) {
+    return `${base} · Warning: conflicting signed capsules detected at this sequence`;
+  }
+  return base;
 }
 
 module.exports = {
