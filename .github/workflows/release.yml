@@ -62,7 +62,7 @@ jobs:
         shell: bash
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends jq=1.6-2.1
+          apt-get install -y --no-install-recommends jq=1.6-2.1 libjq1=1.6-2.1
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
