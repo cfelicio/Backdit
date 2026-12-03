@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: "Backdit: A Tokenless Peer-to-Peer Encrypted Offsite Backup System"
+message: "If you use Backdit, its bilateral storage economy, or its simulation benchmarks in your work, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: "Felicio"
+    given-names: "Carlos"
+    orcid: "https://orcid.org/0009-0002-9501-0799"
+repository-code: "https://github.com/cfelicio/backdit"
+url: "https://backdit.org"
+license: "AGPL-3.0-only"
+version: "0.1.8"
+date-released: "2026-12-02"
+doi: "10.5281/zenodo.24768014"
+abstract: >-
+  Backdit is a tokenless, open-source peer-to-peer encrypted offsite backup
+  daemon written in Rust. It combines client-side 256-bit XChaCha20-Poly1305
+  encryption, Reed-Solomon (8+6) erasure coding, receiver-enforced RFC 9180
+  HPKE sealing in locked RAM, 64 KiB Merkle Proof-of-Storage audits, Zero-WAN
+  local-source repair, deterministic 24-word blind-DHT cold recovery, and a
+  strictly pairwise zero-sum GiB-hour bilateral economy with uptime-gated
+  elastic surplus and two-phase graceful draining.
+keywords:
+  - peer-to-peer backup
+  - decentralized storage
+  - tokenless storage economy
+  - bilateral reciprocity
+  - erasure coding
+  - encrypted offsite backup
+  - proof of storage
+  - rust
+  - libp2p
