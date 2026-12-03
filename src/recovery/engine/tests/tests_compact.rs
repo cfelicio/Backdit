@@ -407,10 +407,13 @@ async fn test_phase_d_recovery_survives_stale_host_directory_ip_via_dht_fallback
         );
         let orig_cancel = CancellationToken::new();
         let orig_workers = WorkerSet::new(orig_cancel.clone());
-        let orig_obj =
-            HostedObjectStore::open(orig_dir.join("hosted"), orig_rc.clone(), orig_workers)
-                .await
-                .unwrap();
+        let orig_obj = HostedObjectStore::open(
+            orig_dir.join("hosted"),
+            orig_rc.clone(),
+            orig_workers.clone(),
+        )
+        .await
+        .unwrap();
         let orig_rt = crate::network::start_placement_network_runtime(
             owner.clone(),
             orig_rc,
@@ -438,6 +441,35 @@ async fn test_phase_d_recovery_survives_stale_host_directory_ip_via_dht_fallback
         })
         .await
         .unwrap();
+        let orig_pool =
+            PlacementClientPool::new(owner.clone(), orig_rt.handle.clone(), orig_workers);
+        let mut discovered_accounts = HashSet::new();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    discovered_accounts = join_all(
+                        host_peers
+                            .iter()
+                            .copied()
+                            .map(|peer| orig_pool.discover(peer)),
+                    )
+                    .await
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .map(|client| client.endpoint().account)
+                    .collect();
+                    if discovered_accounts.len() == host_peers.len() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .is_ok(),
+            "only discovered {} of {} distinct placement hosts",
+            discovered_accounts.len(),
+            host_peers.len()
+        );
 
         let file_id = Uuid::new_v4();
         orig_db
@@ -464,7 +496,7 @@ async fn test_phase_d_recovery_survives_stale_host_directory_ip_via_dht_fallback
             &owner,
             &orig_db,
             &orig_rt.handle,
-            None,
+            Some(&orig_pool),
             &host_peers,
             0,
             cfg,
