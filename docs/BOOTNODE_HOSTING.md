@@ -1,4 +1,4 @@
-# Bootnode Hosting Guide (`v0.1.7`)
+# Bootnode Hosting Guide (`v0.1.8`)
 
 A Backdit **Bootstrap node** (`BACKDIT_NODE_PROFILE=bootstrap`, `BACKDIT_OFFERED_STORAGE_GB=0`) provides Kademlia DHT routing, `Identify`, `AutoNAT` reachability probing, and signaling-only `libp2p` Circuit Relay v2 (`256 KiB` / `120s` per circuit) while **refusing all incoming shard and capsule placements**. Zero user backup data ever touches a pure bootstrap node's disk, and the embedded Web UI is disabled automatically.
 
@@ -140,5 +140,5 @@ Clients pin bootnodes by `<PeerId>` (for example `/dns/boot1.example.com/tcp/901
 
 ## 3. Monitoring
 
-- **Health probe:** `GET http://127.0.0.1:9011/healthz` -> `{"profile":"bootstrap","status":"ok","version":"0.1.7"}`
+- **Health probe:** `GET http://127.0.0.1:9011/healthz` -> `{"profile":"bootstrap","status":"ok","version":"0.1.8"}`
 - **Prometheus:** Scrape `http://127.0.0.1:9011/metrics/prometheus` using the Bearer token in `<config_dir>/api_token` (or opt in to `BACKDIT_PUBLIC_PROMETHEUS=true` on trusted loopback/private networks). Key bootnode metrics include `backdit_up`, `backdit_connected_peers`, `backdit_connections_in`, `backdit_connections_out`, `backdit_peer_upload_bytes_total`, and `backdit_peer_download_bytes_total`.

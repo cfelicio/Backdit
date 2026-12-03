@@ -29,8 +29,6 @@ export function BrandMark({ className = 'w-7 h-7', size }: BrandMarkProps) {
         </clipPath>
       </defs>
       <g clipPath={`url(#${clipId})`}>
-        <rect x="8" y="4" width="48" height="56" fill="#111317" />
-
         <rect x="8" y="4" width="10.5" height="12.5" fill="#4F8FF7" />
         <rect x="20.5" y="4" width="10.5" height="12.5" fill="#67A1F9" />
         <rect x="33" y="4" width="10.5" height="12.5" fill="#4F8FF7" />

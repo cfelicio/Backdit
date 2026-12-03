@@ -299,14 +299,25 @@ pub fn handle_swarm_event(
             num_established,
             ..
         } => {
-            info!(
-                peer_id = %peer_id,
-                event = "peer_disconnected",
-                cause = ?cause,
-                connection_id = ?connection_id,
-                num_established = num_established,
-                "Peer disconnected"
-            );
+            if num_established == 0 {
+                info!(
+                    peer_id = %peer_id,
+                    event = "peer_disconnected",
+                    cause = ?cause,
+                    connection_id = ?connection_id,
+                    num_established = num_established,
+                    "Peer disconnected"
+                );
+            } else {
+                debug!(
+                    peer_id = %peer_id,
+                    event = "peer_auxiliary_connection_closed",
+                    cause = ?cause,
+                    connection_id = ?connection_id,
+                    num_established = num_established,
+                    "Peer auxiliary connection closed"
+                );
+            }
 
             if num_established == 0 {
                 ctx.build_hash_state.remove_peer(&peer_id);

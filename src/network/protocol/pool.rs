@@ -448,7 +448,22 @@ impl PlacementClientPool {
                     return Err(err);
                 }
             };
+            if let ResponseOperation::Error { code } = reply.control.body {
+                tracing::warn!(
+                    peer = %peer,
+                    code = ?code,
+                    "Placement Hello discovery rejected by host"
+                );
+                if code == RemoteError::BootstrapOnly {
+                    self.mark_bootstrap_only(peer);
+                }
+                return Err(NetworkError::PlacementRejected(code));
+            }
             if !matches!(reply.control.body, ResponseOperation::Challenge { .. }) {
+                tracing::warn!(
+                    peer = %peer,
+                    "Placement Hello discovery returned unexpected response body"
+                );
                 return Err(NetworkError::PlacementAuthenticationFailed);
             }
             let account = reply.control.auth.certificate.account_id;

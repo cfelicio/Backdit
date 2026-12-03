@@ -347,27 +347,24 @@ fn point_in_shield(x: f32, y: f32) -> bool {
     dx <= (x_right - 32.0)
 }
 
-/// Render the Backdit Shard-Shield icon directly into 32x32 straight-alpha RGBA bytes
-/// matching `web/public/favicon.svg` (`4x4` grid with cutouts at `(2, 2)` and `(3, 3)`).
+/// Render an optically simplified, tray-optimized Backdit Shard-Shield icon into 32x32
+/// straight-alpha RGBA bytes.
+///
+/// Uses a vibrant blue shield silhouette with a crisp 2x2 inner shard mosaic (two bright
+/// white signature shards and two sky-blue companion shards) and zero dark `#111317` lines
+/// so the icon remains razor-sharp at 16x16 on both light and dark Windows taskbars.
 pub fn render_shard_shield_rgba_32x32() -> Vec<u8> {
     const SIZE: usize = 32;
     const SUB: usize = 4;
-    const DARK_GAP: [u8; 3] = [0x11, 0x13, 0x17];
-    const TILES: &[(f32, f32, f32, f32, [u8; 3])] = &[
-        (8.0, 4.0, 10.5, 12.5, [0x4F, 0x8F, 0xF7]),
-        (20.5, 4.0, 10.5, 12.5, [0x67, 0xA1, 0xF9]),
-        (33.0, 4.0, 10.5, 12.5, [0x4F, 0x8F, 0xF7]),
-        (45.5, 4.0, 10.5, 12.5, [0x3D, 0x75, 0xD6]),
-        (8.0, 18.5, 10.5, 12.5, [0x67, 0xA1, 0xF9]),
-        (33.0, 18.5, 10.5, 12.5, [0x67, 0xA1, 0xF9]),
-        (45.5, 18.5, 10.5, 12.5, [0x4F, 0x8F, 0xF7]),
-        (8.0, 33.0, 10.5, 12.5, [0x3D, 0x75, 0xD6]),
-        (20.5, 33.0, 10.5, 12.5, [0x4F, 0x8F, 0xF7]),
-        (45.5, 33.0, 10.5, 12.5, [0x67, 0xA1, 0xF9]),
-        (8.0, 47.5, 10.5, 12.5, [0x4F, 0x8F, 0xF7]),
-        (20.5, 47.5, 10.5, 12.5, [0x3D, 0x75, 0xD6]),
-        (33.0, 47.5, 10.5, 12.5, [0x4F, 0x8F, 0xF7]),
-        (45.5, 47.5, 10.5, 12.5, [0x3D, 0x75, 0xD6]),
+    const WHITE_SHARD: [u8; 3] = [0xF8, 0xFA, 0xFC];
+    const SKY_SHARD: [u8; 3] = [0x89, 0xBA, 0xFF];
+    const SHARDS: &[(f32, f32, f32, f32, [u8; 3])] = &[
+        // Upper-left & lower-right signature diagonal shards (bright white for 16px contrast)
+        (18.0, 17.0, 12.0, 12.0, WHITE_SHARD),
+        (34.0, 33.0, 12.0, 12.0, WHITE_SHARD),
+        // Opposite diagonal companion shards (soft sky-blue)
+        (34.0, 17.0, 12.0, 12.0, SKY_SHARD),
+        (18.0, 33.0, 12.0, 12.0, SKY_SHARD),
     ];
 
     let mut out = vec![0u8; SIZE * SIZE * 4];
@@ -385,8 +382,14 @@ pub fn render_shard_shield_rgba_32x32() -> Vec<u8> {
                     if !point_in_shield(x, y) {
                         continue;
                     }
-                    let mut rgb = DARK_GAP;
-                    for &(tx, ty, tw, th, color) in TILES {
+                    // Smooth vertical steel-blue shield gradient (#5596FA -> #2F6BE0)
+                    let t = ((y - 4.0) / 56.0).clamp(0.0, 1.0);
+                    let mut rgb = [
+                        (85.0 + (47.0 - 85.0) * t).round() as u8,
+                        (150.0 + (107.0 - 150.0) * t).round() as u8,
+                        (250.0 + (224.0 - 250.0) * t).round() as u8,
+                    ];
+                    for &(tx, ty, tw, th, color) in SHARDS {
                         if x >= tx && x < tx + tw && y >= ty && y < ty + th {
                             rgb = color;
                             break;
@@ -422,17 +425,17 @@ mod tests {
         assert_eq!(rgba.len(), 32 * 32 * 4);
         // Top-left corner (0, 0) must be transparent outside the shield.
         assert_eq!(rgba[3], 0);
-        // Center of shield (row 16, col 16 -> svg 32, 32) is in a gap -> opaque dark #111317.
-        let center = (16 * 32 + 16) * 4;
+        // Center divider (row 15, col 16 -> svg 32, 31) is solid blue shield body (no black gap).
+        let center = (15 * 32 + 16) * 4;
         assert_eq!(rgba[center + 3], 255);
-        assert_eq!(&rgba[center..center + 3], &[0x11, 0x13, 0x17]);
-        // (row 2, col 2) cutout center -> svg (25.75, 24.75) -> pixel (12, 12) -> dark #111317.
-        let cutout = (12 * 32 + 12) * 4;
-        assert_eq!(rgba[cutout + 3], 255);
-        assert_eq!(&rgba[cutout..cutout + 3], &[0x11, 0x13, 0x17]);
-        // (row 1, col 2) interior tile center -> svg (25.75, 10.25) -> pixel (12, 5) -> steel blue #67A1F9.
-        let tile = (5 * 32 + 12) * 4;
-        assert_eq!(rgba[tile + 3], 255);
-        assert_eq!(&rgba[tile..tile + 3], &[0x67, 0xA1, 0xF9]);
+        assert!(rgba[center + 2] > 200, "shield body must be vibrant blue");
+        // Upper-left white signature shard center -> svg (24, 23) -> pixel (12, 11).
+        let white_shard = (11 * 32 + 12) * 4;
+        assert_eq!(rgba[white_shard + 3], 255);
+        assert_eq!(&rgba[white_shard..white_shard + 3], &[0xF8, 0xFA, 0xFC]);
+        // Upper-right sky-blue companion shard center -> svg (40, 23) -> pixel (20, 11).
+        let sky_shard = (11 * 32 + 20) * 4;
+        assert_eq!(rgba[sky_shard + 3], 255);
+        assert_eq!(&rgba[sky_shard..sky_shard + 3], &[0x89, 0xBA, 0xFF]);
     }
 }

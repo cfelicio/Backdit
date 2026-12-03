@@ -472,10 +472,14 @@ pub(super) fn handle_autonat_event(
                 let is_bootnode = ctx.bootnode_peers.contains(&peer);
                 let promoted = ctx.nat_hysteresis.on_probe_success();
                 swarm.add_external_address(address.clone());
+                // Probe the sibling transport (TCP <-> QUIC) rather than blindly advertising it,
+                // so an unforwarded transport cannot pollute `external_addresses` and trigger
+                // false `Public -> Private` AutoNAT demotions.
                 if let Some(sibling) =
                     crate::network::address_hygiene::sibling_transport_addr(&address)
+                    && !swarm.external_addresses().any(|a| a == &sibling)
                 {
-                    swarm.add_external_address(sibling);
+                    swarm.behaviour_mut().autonat.probe_address(sibling);
                 }
                 swarm
                     .behaviour_mut()
@@ -494,11 +498,19 @@ pub(super) fn handle_autonat_event(
         autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Error {
             peer, error, ..
         }) => {
-            debug!(
-                peer = ?peer,
-                error = ?error,
-                "AutoNAT outbound dial-back probe failed"
-            );
+            if ctx.nat_hysteresis.effective_status() == super::EffectiveNatStatus::Public {
+                warn!(
+                    peer = ?peer,
+                    error = ?error,
+                    "AutoNAT outbound dial-back probe failed while PUBLIC"
+                );
+            } else {
+                debug!(
+                    peer = ?peer,
+                    error = ?error,
+                    "AutoNAT outbound dial-back probe failed"
+                );
+            }
             if let Some(peer) = peer {
                 ctx.nat_hysteresis.on_probe_failure(peer);
             }

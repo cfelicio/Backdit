@@ -217,10 +217,18 @@ impl PlacementStreams {
                 codec.write_stream_request(&mut lease.stream, request).await.map_err(stream_error)?;
                 let response = codec.read_stream_response(&mut lease.stream).await.map_err(stream_error)?;
                 let response = cpu.run(move || {
-                    response.verify_for(&signed, peer, signed.auth.target, &revocations, protocol::wire::current_time()?)?;
+                    let now = protocol::wire::current_time()?;
+                    response.verify_for(&signed, peer, signed.auth.target, &revocations, now)?;
                     Ok::<_, io::Error>(response)
                 }).await.map_err(stream_error)?
-                    .map_err(|_| NetworkError::PlacementAuthenticationFailed)?;
+                    .map_err(|err| {
+                        tracing::warn!(
+                            peer = %peer,
+                            error = %err,
+                            "Placement response verify_for failed"
+                        );
+                        NetworkError::PlacementAuthenticationFailed
+                    })?;
                 counters.outbound_exchanges.fetch_add(1, Ordering::Relaxed);
                 lease.exchanges += 1;
                 lease.last_used = Instant::now();
@@ -294,10 +302,14 @@ impl PlacementStreams {
                 }
                 match result {
                     Ok(Outcome::Response(response, lease)) => {
-                        if protocol::wire::current_time()
+                        if let Err(err) = protocol::wire::current_time()
                             .and_then(|now| response.recheck_auth(now))
-                            .is_err()
                         {
+                            tracing::warn!(
+                                peer = %peer,
+                                error = %err,
+                                "Placement response recheck_auth failed"
+                            );
                             let _ = sender.send(Err(NetworkError::PlacementAuthenticationFailed));
                             return;
                         }
@@ -371,7 +383,10 @@ async fn serve(
 }
 fn stream_error(error: io::Error) -> NetworkError {
     match error.kind() {
-        io::ErrorKind::PermissionDenied => NetworkError::PlacementAuthenticationFailed,
+        io::ErrorKind::PermissionDenied => {
+            tracing::warn!(error = %error, "Placement stream PermissionDenied");
+            NetworkError::PlacementAuthenticationFailed
+        }
         io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
             NetworkError::CorruptedPlacement
         }

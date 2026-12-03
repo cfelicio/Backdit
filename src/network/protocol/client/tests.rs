@@ -5,12 +5,16 @@ use crate::network::protocol::wire::WireChallenge;
 #[test]
 fn discovery_challenge_is_fresh_enforces_ttl_margin_and_auth() {
     let now = 1_700_000_000;
-    let owner =
-        IdentityBundle::from_mnemonic(&bip39::Mnemonic::from_entropy(&[91; 32]).unwrap(), now - 10)
-            .unwrap();
-    let host =
-        IdentityBundle::from_mnemonic(&bip39::Mnemonic::from_entropy(&[92; 32]).unwrap(), now - 10)
-            .unwrap();
+    let owner = IdentityBundle::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[91; 32]).unwrap(),
+        now - 120,
+    )
+    .unwrap();
+    let host = IdentityBundle::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[92; 32]).unwrap(),
+        now - 120,
+    )
+    .unwrap();
     let hello = Request::signed(
         &owner,
         Some(host.account().account_id()),
@@ -56,7 +60,8 @@ fn discovery_challenge_is_fresh_enforces_ttl_margin_and_auth() {
     assert!(!discovery_challenge_is_fresh(&reply, expires_at - 10));
     assert!(!discovery_challenge_is_fresh(&reply, expires_at));
     assert!(!discovery_challenge_is_fresh(&reply, expires_at + 60));
-    assert!(!discovery_challenge_is_fresh(&reply, now - 1));
+    assert!(discovery_challenge_is_fresh(&reply, now - 60));
+    assert!(!discovery_challenge_is_fresh(&reply, now - 61));
 
     let ready = Response::signed(
         &host,

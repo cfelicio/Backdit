@@ -536,7 +536,7 @@ pub(super) fn discovery_challenge_is_fresh(reply: &Response, wall_time: u64) -> 
         return false;
     };
     reply.recheck_auth(wall_time).is_ok()
-        && wall_time >= challenge.issued_at
+        && challenge.issued_at <= wall_time.saturating_add(60)
         && wall_time.saturating_add(10) < challenge.expires_at
 }
 

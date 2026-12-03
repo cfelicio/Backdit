@@ -11,11 +11,27 @@ pub(super) fn prune_headroom(
     trusted_peers: &HashSet<libp2p::PeerId>,
     bootnode_peers: &HashSet<libp2p::PeerId>,
 ) {
+    let now = Instant::now();
+    let redundant = headroom.select_redundant_connections(
+        now,
+        crate::network::headroom::REDUNDANT_CONN_GRACE,
+        |peer| placements.is_peer_busy(peer) || routes.has_active_flight(&peer),
+    );
+    for (peer, conn_id) in redundant {
+        if swarm.close_connection(conn_id) {
+            tracing::debug!(
+                peer_id = %peer,
+                connection_id = ?conn_id,
+                "Pruned redundant auxiliary connection for peer"
+            );
+        }
+    }
+
     if !headroom.exceeds_watermarks(watermarks) {
         return;
     }
     let candidates = headroom.select_eviction_candidates(
-        Instant::now(),
+        now,
         watermarks,
         trusted_peers,
         bootnode_peers,

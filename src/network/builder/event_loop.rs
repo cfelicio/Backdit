@@ -589,10 +589,15 @@ pub(in crate::network) async fn run_network_loop_with_options(
                                 .insert(*connection_id);
                             loopback_peers.insert(*peer_id);
                         }
-                        headroom.on_established(
+                        let is_relayed = endpoint
+                            .get_remote_address()
+                            .iter()
+                            .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit));
+                        headroom.on_established_with_relay(
                             *peer_id,
                             *connection_id,
                             endpoint.is_listener(),
+                            is_relayed,
                             Instant::now(),
                         );
                         if !pow_verified_peers.contains(peer_id) {

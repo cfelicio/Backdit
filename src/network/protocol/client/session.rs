@@ -106,9 +106,11 @@ impl PlacementClient {
         };
         let identity = self.identity.clone();
         let host = self.endpoint.account;
+        let peer = self.endpoint.peer;
         let proof = self
             .workers
             .spawn_blocking(move || {
+                let local_now = now()?;
                 sealing::answer_challenge(
                     identity.account(),
                     identity.device_keypair(),
@@ -116,10 +118,20 @@ impl PlacementClient {
                     ProofRecipientContext {
                         host,
                         connection: &expected,
-                        now: now()?,
+                        now: local_now,
                     },
                 )
-                .map_err(sealing_error)
+                .map_err(|err| {
+                    tracing::warn!(
+                        peer = %peer,
+                        error = %err,
+                        local_now,
+                        challenge_issued_at = challenge.issued_at,
+                        challenge_expires_at = challenge.expires_at,
+                        "Placement answer_challenge failed"
+                    );
+                    sealing_error(err)
+                })
             })
             .await
             .map_err(|_| NetworkError::PlacementAuthenticationFailed)??;
@@ -133,7 +145,10 @@ impl PlacementClient {
             None,
             now()?,
         )
-        .map_err(|_| NetworkError::PlacementAuthenticationFailed)?;
+        .map_err(|err| {
+            tracing::warn!(peer = %self.endpoint.peer, error = %err, "Failed to sign Prove request");
+            NetworkError::PlacementAuthenticationFailed
+        })?;
         let reply = self
             .network
             .placement_request(self.endpoint.peer, prove, self.revocations())
@@ -225,7 +240,10 @@ impl PlacementClient {
                             payload,
                             now()?,
                         )
-                        .map_err(|_| NetworkError::PlacementAuthenticationFailed)
+                        .map_err(|err| {
+                            tracing::warn!(peer = %endpoint.peer, error = %err, "Failed to sign placement request");
+                            NetworkError::PlacementAuthenticationFailed
+                        })
                     })
                     .await
                     .map_err(cpu_error)??;

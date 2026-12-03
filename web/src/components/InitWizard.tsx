@@ -195,7 +195,7 @@ export function InitWizard({ onComplete, onChangeToken }: InitWizardProps) {
         try {
           const auto = await api.getAutostart();
           setAutostartSupported(Boolean(auto.supported));
-          setEnableAutoStart(Boolean(auto.supported));
+          setEnableAutoStart(Boolean(auto.enabled));
           setAutostartExecutablePath(auto.executable_path ?? '');
           setAutostartTempWarning(auto.temporary_location_warning ?? null);
         } catch {

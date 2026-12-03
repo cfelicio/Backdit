@@ -26,7 +26,7 @@ const MAGIC: &[u8; 8] = b"BKDTNET1";
 const HEADER_BYTES: usize = 24;
 const AUTH_VERSION: u16 = 1;
 pub(super) const REQUEST_TTL: u64 = 120;
-const MAX_FUTURE_SKEW: u64 = 30;
+const MAX_FUTURE_SKEW: u64 = 60;
 
 mod codec;
 mod messages;
@@ -116,18 +116,40 @@ impl PacketAuth {
             || self.issued_at > now.saturating_add(MAX_FUTURE_SKEW)
             || now >= self.expires_at
         {
-            return Err(denied());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "PacketAuth::verify header/time check failed (response={response}, version={}, issued_at={}, expires_at={}, now={now})",
+                    self.version, self.issued_at, self.expires_at
+                ),
+            ));
         }
-        let peer = self.certificate.peer_id().map_err(|_| denied())?;
+        let peer = self.certificate.peer_id().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("PacketAuth::verify peer_id parse failed: {e}"),
+            )
+        })?;
         self.certificate
             .authorize(self.certificate.account_id, peer, now, &[])
-            .map_err(|_| denied())?;
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "PacketAuth::verify cert authorize failed (response={response}, cert_issued_at={}, cert_expires_at={}, now={now}): {e}",
+                        self.certificate.issued_at, self.certificate.expires_at
+                    ),
+                )
+            })?;
         if !crate::signatures::verify_ed25519(
             &self.certificate.device_public_key,
             &self.transcript(body, response)?,
             &self.signature,
         ) {
-            return Err(denied());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("PacketAuth::verify ed25519 signature mismatch (response={response})"),
+            ));
         }
         Ok(())
     }

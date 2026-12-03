@@ -37,6 +37,7 @@ pub const MAX_REMOTE_BYTES: usize = MAX_SEALED_BYTES - HEADER - TAG;
 const OBJECT_INFO: &[u8] = b"backdit/hosted-object/hpke";
 const PROOF_INFO: &[u8] = b"backdit/storage-key-proof/hpke";
 const CHALLENGE_TTL: u64 = 120;
+const CHALLENGE_MAX_FUTURE_SKEW: u64 = 60;
 const SESSION_TTL: u64 = 900;
 const MAX_PENDING: usize = 128;
 
@@ -420,7 +421,8 @@ pub fn answer_challenge(
         || account.account_id() != challenge.connection.account
         || account.storage_recipient_public() != challenge.recipient
         || device.public().to_peer_id() != challenge.connection.peer
-        || expected.now < challenge.issued_at
+        || challenge.expires_at <= challenge.issued_at
+        || challenge.issued_at > expected.now.saturating_add(CHALLENGE_MAX_FUTURE_SKEW)
         || expected.now >= challenge.expires_at
         || challenge.ciphertext.len() != 32 + TAG
     {

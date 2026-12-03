@@ -165,18 +165,23 @@ impl Response {
         revocations: &[DeviceRevocation],
         now: u64,
     ) -> io::Result<()> {
-        self.validate(now)?;
+        self.validate(now)
+            .map_err(|e| io::Error::new(e.kind(), format!("response.validate: {e}")))?;
         let auth = &self.control.auth;
         let host = expected_host
             .or(request.auth.target)
             .unwrap_or(auth.certificate.account_id);
-        auth.verify_transport(host, actual_peer, revocations, now)?;
+        auth.verify_transport(host, actual_peer, revocations, now)
+            .map_err(|e| io::Error::new(e.kind(), format!("response.verify_transport: {e}")))?;
         if auth.target != Some(request.auth.certificate.account_id)
             || auth.nonce != request.auth.nonce
             || (!matches!(request.body, RequestOperation::Hello)
                 && auth.session != request.auth.session)
         {
-            return Err(denied());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "response target/nonce/session mismatch",
+            ));
         }
         // A host signature alone cannot turn a reply for another operation into success.
         let correlated = match (&request.body, &self.control.body) {
@@ -246,22 +251,37 @@ impl Response {
             _ => false,
         };
         if !correlated {
-            return Err(denied());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "response body not correlated with request",
+            ));
         }
         if let ResponseOperation::Stored { receipt } | ResponseOperation::Found { receipt } =
             &self.control.body
         {
-            receipt
-                .verify_account(host, revocations)
-                .map_err(|_| denied())?;
+            receipt.verify_account(host, revocations).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "receipt.verify_account failed",
+                )
+            })?;
             if receipt.stored_at > now.saturating_add(MAX_FUTURE_SKEW) {
-                return Err(denied());
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("receipt.stored_at {} > now+skew {}", receipt.stored_at, now),
+                ));
             }
             if matches!(self.control.body, ResponseOperation::Stored { .. })
                 && (receipt.stored_at < now.saturating_sub(REQUEST_TTL)
                     || receipt.host_device_peer_id != actual_peer.to_bytes())
             {
-                return Err(denied());
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "receipt.stored_at {} stale or host_device_peer_id mismatch (now={})",
+                        receipt.stored_at, now
+                    ),
+                ));
             }
             if receipt.owner_account_id != request.auth.certificate.account_id
                 || receipt.storage_recipient_public_key

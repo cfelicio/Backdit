@@ -78,8 +78,12 @@ pub(in crate::network) fn build_swarm_with_options(
                     pool_open,
                     capacity_tier,
                 );
+            // 4-minute Identify refresh (< 5-minute idle connection timeout on both v0.1.7+ and
+            // local nodes) keeps the single primary connection per peer alive without
+            // KeepAliveTimeout reconnect churn, while ConnectionHeadroom prunes redundant extras.
             let identify_config = identify::Config::new(PROTOCOL_ID.to_string(), id_keys.public())
                 .with_agent_version(agent_version)
+                .with_interval(Duration::from_secs(240))
                 .with_push_listen_addr_updates(true);
             let identify = identify::Behaviour::new(identify_config);
 

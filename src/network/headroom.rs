@@ -9,6 +9,9 @@ use crate::config::NetworkConfig;
 
 /// Minimum idle duration before a non-partner connection may be pruned under headroom pressure.
 pub const IDLE_PRUNE_GRACE: Duration = Duration::from_secs(30);
+/// Minimum coexistence duration before a redundant extra connection to the same peer (such as an
+/// AutoNAT dial-back socket or a superseded relayed circuit) is closed.
+pub const REDUNDANT_CONN_GRACE: Duration = Duration::from_secs(30);
 /// Maximum concurrent inbound connections allowed from any single public IPv4 `/24` or IPv6 `/48`.
 pub const MAX_INBOUND_CONNECTIONS_PER_PUBLIC_SUBNET: usize = 4;
 /// Maximum concurrent inbound connections allowed over `/p2p-circuit` relays combined.
@@ -54,10 +57,18 @@ pub struct HeadroomTelemetry {
     pub soft_watermark_total: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ConnMeta {
+    peer: PeerId,
+    is_inbound: bool,
+    is_relayed: bool,
+    established_at: Instant,
+}
+
 /// Tracks active peer connections, idle activity timestamps, and protected bilateral partners.
 #[derive(Default)]
 pub(crate) struct ConnectionHeadroom {
-    connections: HashMap<ConnectionId, (PeerId, bool)>,
+    connections: HashMap<ConnectionId, ConnMeta>,
     peer_conns: HashMap<PeerId, HashSet<ConnectionId>>,
     peer_last_active: HashMap<PeerId, Instant>,
     incoming_count: usize,
@@ -68,6 +79,7 @@ pub(crate) struct ConnectionHeadroom {
 }
 
 impl ConnectionHeadroom {
+    #[cfg(test)]
     pub fn on_established(
         &mut self,
         peer: PeerId,
@@ -75,10 +87,29 @@ impl ConnectionHeadroom {
         is_inbound: bool,
         now: Instant,
     ) {
+        self.on_established_with_relay(peer, conn_id, is_inbound, false, now);
+    }
+
+    pub fn on_established_with_relay(
+        &mut self,
+        peer: PeerId,
+        conn_id: ConnectionId,
+        is_inbound: bool,
+        is_relayed: bool,
+        now: Instant,
+    ) {
         if self.connections.contains_key(&conn_id) {
             return;
         }
-        self.connections.insert(conn_id, (peer, is_inbound));
+        self.connections.insert(
+            conn_id,
+            ConnMeta {
+                peer,
+                is_inbound,
+                is_relayed,
+                established_at: now,
+            },
+        );
         self.peer_conns.entry(peer).or_default().insert(conn_id);
         self.peer_last_active.entry(peer).or_insert(now);
         if is_inbound {
@@ -89,19 +120,19 @@ impl ConnectionHeadroom {
     }
 
     pub fn on_closed(&mut self, conn_id: ConnectionId) {
-        let Some((peer, is_inbound)) = self.connections.remove(&conn_id) else {
+        let Some(meta) = self.connections.remove(&conn_id) else {
             return;
         };
-        if is_inbound {
+        if meta.is_inbound {
             self.incoming_count = self.incoming_count.saturating_sub(1);
         } else {
             self.outgoing_count = self.outgoing_count.saturating_sub(1);
         }
-        if let Some(set) = self.peer_conns.get_mut(&peer) {
+        if let Some(set) = self.peer_conns.get_mut(&meta.peer) {
             set.remove(&conn_id);
             if set.is_empty() {
-                self.peer_conns.remove(&peer);
-                self.peer_last_active.remove(&peer);
+                self.peer_conns.remove(&meta.peer);
+                self.peer_last_active.remove(&meta.peer);
             }
         }
     }
@@ -203,8 +234,8 @@ impl ConnectionHeadroom {
             let mut peer_in = 0usize;
             let mut peer_out = 0usize;
             for cid in conn_ids {
-                if let Some((_, is_inbound)) = self.connections.get(cid) {
-                    if *is_inbound {
+                if let Some(meta) = self.connections.get(cid) {
+                    if meta.is_inbound {
                         peer_in += 1;
                     } else {
                         peer_out += 1;
@@ -245,6 +276,51 @@ impl ConnectionHeadroom {
         }
 
         evict
+    }
+
+    /// Selects redundant extra connections to peers that already have a primary connection,
+    /// keeping the oldest direct connection (preferring direct over relayed) and closing extras
+    /// once both connections have coexisted for at least `grace` and the peer has no active
+    /// placement flight.
+    ///
+    /// This prevents AutoNAT dial-back sockets, simultaneous-dial duplicates, and superseded
+    /// Circuit Relay connections from accumulating toward `max_established_per_peer` while
+    /// keeping the primary connection alive without `KeepAliveTimeout` churn.
+    pub fn select_redundant_connections(
+        &self,
+        now: Instant,
+        grace: Duration,
+        is_peer_busy: impl Fn(PeerId) -> bool,
+    ) -> Vec<(PeerId, ConnectionId)> {
+        let mut redundant = Vec::new();
+        for (peer, conn_ids) in &self.peer_conns {
+            if conn_ids.len() <= 1 || is_peer_busy(*peer) {
+                continue;
+            }
+            let mut conns: Vec<(ConnectionId, ConnMeta)> = conn_ids
+                .iter()
+                .filter_map(|cid| self.connections.get(cid).map(|meta| (*cid, *meta)))
+                .collect();
+            if conns.len() <= 1 {
+                continue;
+            }
+            // Prefer keeping the oldest direct connection as primary; relayed connections sort
+            // after direct ones so DCUtR upgrades cleanly drop the superseded relay circuit.
+            conns.sort_by(|(cid_a, a), (cid_b, b)| {
+                a.is_relayed
+                    .cmp(&b.is_relayed)
+                    .then_with(|| a.established_at.cmp(&b.established_at))
+                    .then_with(|| cid_a.cmp(cid_b))
+            });
+            let primary_established = conns[0].1.established_at;
+            for (cid, meta) in conns.into_iter().skip(1) {
+                let settled_since = primary_established.max(meta.established_at);
+                if now.saturating_duration_since(settled_since) >= grace {
+                    redundant.push((*peer, cid));
+                }
+            }
+        }
+        redundant
     }
 }
 
@@ -402,6 +478,73 @@ mod tests {
                 p == busy
             });
         assert_eq!(evicted, vec![stale_1, stale_2]);
+    }
+
+    #[test]
+    fn redundant_connection_pruner_keeps_primary_direct_and_prunes_settled_extras() {
+        let mut headroom = ConnectionHeadroom::default();
+        let t0 = Instant::now();
+        let peer_autonat = PeerId::random();
+        let peer_dcutr = PeerId::random();
+        let peer_busy = PeerId::random();
+
+        let cid_primary = ConnectionId::new_unchecked(1);
+        let cid_dialback = ConnectionId::new_unchecked(2);
+        let cid_relayed = ConnectionId::new_unchecked(3);
+        let cid_direct_upgrade = ConnectionId::new_unchecked(4);
+        let cid_busy_1 = ConnectionId::new_unchecked(5);
+        let cid_busy_2 = ConnectionId::new_unchecked(6);
+
+        // AutoNAT dial-back arrives 10s after primary outbound connection.
+        headroom.on_established_with_relay(peer_autonat, cid_primary, false, false, t0);
+        headroom.on_established_with_relay(
+            peer_autonat,
+            cid_dialback,
+            true,
+            false,
+            t0 + Duration::from_secs(10),
+        );
+
+        // DCUtR direct upgrade arrives 10s after an older relayed connection.
+        headroom.on_established_with_relay(peer_dcutr, cid_relayed, false, true, t0);
+        headroom.on_established_with_relay(
+            peer_dcutr,
+            cid_direct_upgrade,
+            false,
+            false,
+            t0 + Duration::from_secs(10),
+        );
+
+        // Busy peer with duplicate connections must be skipped while active.
+        headroom.on_established_with_relay(peer_busy, cid_busy_1, false, false, t0);
+        headroom.on_established_with_relay(
+            peer_busy,
+            cid_busy_2,
+            true,
+            false,
+            t0 + Duration::from_secs(10),
+        );
+
+        // Before 30s coexistence grace elapses (t0 + 35s -> only 25s coexistence), prune nothing.
+        let too_early = headroom.select_redundant_connections(
+            t0 + Duration::from_secs(35),
+            REDUNDANT_CONN_GRACE,
+            |p| p == peer_busy,
+        );
+        assert!(too_early.is_empty());
+
+        // After 30s coexistence grace (t0 + 40s), prune the AutoNAT dial-back and superseded
+        // relayed circuit, while keeping cid_primary, cid_direct_upgrade, and peer_busy intact.
+        let mut pruned = headroom.select_redundant_connections(
+            t0 + Duration::from_secs(40),
+            REDUNDANT_CONN_GRACE,
+            |p| p == peer_busy,
+        );
+        pruned.sort_by_key(|(_, cid)| *cid);
+        assert_eq!(
+            pruned,
+            vec![(peer_autonat, cid_dialback), (peer_dcutr, cid_relayed)]
+        );
     }
 
     #[test]

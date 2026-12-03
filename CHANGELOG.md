@@ -4,6 +4,19 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-02
+
+### Fixed
+- **P2P clock-skew resilience (`Placement authentication failed`):** Fixed a zero-skew check in `sealing::answer_challenge` (`expected.now < challenge.issued_at`) and `discovery_challenge_is_fresh` that rejected uploads whenever a remote host's clock was even 1 second ahead of the client, and raised `MAX_FUTURE_SKEW` from `30s` to `60s` across `PacketAuth::verify`, `sealing::answer_challenge`, and cached discovery challenges to tolerate normal desktop NTP drift while preserving nonce and session replay protection.
+- **AutoNAT `Public -> Private` demotion & `KeepAliveTimeout` churn:** Added redundant per-peer connection pruning (`ConnectionHeadroom::select_redundant_connections`, `30s` coexistence grace, preferring the oldest direct connection over superseded `/p2p-circuit` relays and skipping peers with active placement flights) so AutoNAT dial-back sockets cannot accumulate toward `max_established_per_peer`. Raised `DEFAULT_MAX_ESTABLISHED_PER_PEER` (`4 -> 8`), set `identify` refresh interval to `240s` (`< 300s` idle timeout) to keep primary peer connections steady without reconnect churn, switched sibling TCP/QUIC reachability verification to `autonat.probe_address`, and promoted `Public`-state AutoNAT probe errors to `WARN`.
+- **Placement auth observability:** Added actionable `WARN`-level diagnostics to `PacketAuth::verify`, `Response::verify_for`, `recheck_auth`, `answer_challenge`, and `Request::signed`, and surfaced host `Hello` `RemoteError` rejections directly in `PlacementClientPool` instead of masking them as generic authentication failures.
+
+### Changed
+- **Opt-in login autostart default:** `InitWizard` now defaults the first-run login autostart toggle to unchecked (unless already enabled on the system) rather than pre-checking it on supported platforms.
+- **Desktop tray & Web UI brand icon polish:** Simplified the Windows system tray icon (`src/tray.rs`) to a high-contrast 2x2 inner shard mosaic on a steel-blue gradient shield for crisp 16x16/32x32 legibility on both light and dark taskbars, and removed the hardcoded dark backing rectangle in `BrandMark.tsx` so light and dark Web UI themes render clean transparent cutouts.
+- **Cleaner connection logs:** Auxiliary per-peer socket closes (`num_established > 0`) now log at `DEBUG`, reserving `INFO "Peer disconnected"` for full peer disconnects (`num_established == 0`).
+- **Documentation sync:** Updated version headers and `/healthz` examples across `README.md`, `docs/ARCHITECTURE.md`, `docs/BOOTNODE_HOSTING.md`, `docs/QUICKSTART.md`, `docs/TESTING.md`, and `docs/THREAT_MODEL.md` to `v0.1.8`.
+
 ## [0.1.7] - 2026-12-01
 
 ### Added
