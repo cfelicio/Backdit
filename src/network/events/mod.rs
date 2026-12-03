@@ -76,6 +76,9 @@ pub struct NatHysteresis {
     private_failure_peers: HashSet<PeerId>,
     observed_ip_voters: HashMap<std::net::IpAddr, HashSet<PeerId>>,
     probed_port_candidates: HashSet<Multiaddr>,
+    /// Externally confirmed addresses (AutoNAT v1 probe responses and AutoNAT v2 per-address
+    /// confirmations). Tracked so IPv4 and IPv6 reachability are judged independently.
+    confirmed: HashSet<Multiaddr>,
 }
 
 impl NatHysteresis {
@@ -93,7 +96,29 @@ impl NatHysteresis {
             private_failure_peers: HashSet::new(),
             observed_ip_voters: HashMap::new(),
             probed_port_candidates: HashSet::new(),
+            confirmed: HashSet::new(),
         }
+    }
+
+    /// Record an externally confirmed (dial-back verified) address.
+    pub fn note_confirmed(&mut self, addr: &Multiaddr) {
+        const MAX_CONFIRMED: usize = 16;
+        if self.confirmed.len() < MAX_CONFIRMED {
+            self.confirmed.insert(addr.clone());
+        }
+    }
+
+    /// Forget an address whose confirmation expired (`ExternalAddrExpired`).
+    pub fn note_expired(&mut self, addr: &Multiaddr) {
+        self.confirmed.remove(addr);
+    }
+
+    /// IP families (IPv4 / IPv6) that currently have at least one confirmed external address.
+    pub fn confirmed_families(&self) -> HashSet<crate::network::ip_family::IpFamily> {
+        self.confirmed
+            .iter()
+            .filter_map(crate::network::ip_family::dial_family)
+            .collect()
     }
 
     pub fn with_listen_port(mut self, port: u16) -> Self {
@@ -234,6 +259,11 @@ impl NatHysteresis {
                 }
             }
             autonat::NatStatus::Private => {
+                // AutoNAT v1 reports one global verdict and is blind to families it did not test.
+                // An address independently confirmed by AutoNAT v2 (or a v1 dial-back) outranks it.
+                if !self.confirmed.is_empty() && self.effective == EffectiveNatStatus::Public {
+                    return self.effective;
+                }
                 let required_distinct_failures = if self.has_explicit_external {
                     3
                 } else if self.effective == EffectiveNatStatus::Public {
@@ -810,6 +840,41 @@ mod tests {
         // A dial-back probe success immediately promotes back to Public and resets failure count.
         assert!(h.on_probe_success());
         assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+    }
+
+    #[test]
+    fn confirmed_families_are_tracked_independently_and_outrank_v1_private_verdict() {
+        use crate::network::ip_family::IpFamily;
+        let mut hysteresis = NatHysteresis::new(NetworkProfile::Desktop, false);
+        let v6: Multiaddr = "/ip6/2600:1900::7/udp/9010/quic-v1".parse().unwrap();
+        let v4: Multiaddr = "/ip4/136.66.173.229/udp/9010/quic-v1".parse().unwrap();
+        hysteresis.on_probe_success();
+        hysteresis.note_confirmed(&v6);
+        assert_eq!(
+            hysteresis.confirmed_families(),
+            HashSet::from([IpFamily::V6])
+        );
+        hysteresis.note_confirmed(&v4);
+        assert_eq!(
+            hysteresis.confirmed_families(),
+            HashSet::from([IpFamily::V4, IpFamily::V6])
+        );
+
+        // AutoNAT v1 only tested one family and says Private even after 2 distinct peer failures:
+        // confirmed addresses win.
+        hysteresis.on_probe_failure(PeerId::random());
+        hysteresis.on_probe_failure(PeerId::random());
+        let after = hysteresis.on_status_changed(&autonat::NatStatus::Private, false);
+        assert_eq!(after, EffectiveNatStatus::Public);
+
+        // ExternalAddrExpired for both clears the guard so demotion works again.
+        hysteresis.note_expired(&v6);
+        hysteresis.note_expired(&v4);
+        assert!(hysteresis.confirmed_families().is_empty());
+        assert_eq!(
+            hysteresis.on_status_changed(&autonat::NatStatus::Private, false),
+            EffectiveNatStatus::Private
+        );
     }
 
     #[test]

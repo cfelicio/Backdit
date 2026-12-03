@@ -38,7 +38,14 @@ pub(in crate::network) fn build_swarm_with_options(
             yamux_config.clone()
         })
         .map_err(|e| NetworkError::Transport(format!("TCP: {:?}", e)))?
-        .with_quic()
+        .with_quic_config(|mut quic_config| {
+            // Keep NAT/UDP mappings and bootnode connections warm: probe every 20s (below the
+            // ~30s GCP / home-router UDP timeout) and tolerate a few missed probes before closing.
+            quic_config.keep_alive_interval =
+                Duration::from_secs(crate::config::QUIC_KEEP_ALIVE_INTERVAL_SECS);
+            quic_config.max_idle_timeout = crate::config::QUIC_MAX_IDLE_TIMEOUT_MILLIS;
+            quic_config
+        })
         .with_dns()
         .map_err(|e| NetworkError::Transport(format!("DNS: {e}")))?
         .with_relay_client(noise::Config::new, || yamux_config.clone())
@@ -87,16 +94,28 @@ pub(in crate::network) fn build_swarm_with_options(
                 .with_push_listen_addr_updates(true);
             let identify = identify::Behaviour::new(identify_config);
 
-            // AutoNAT for NAT detection: fast 5s boot delay, 2-peer confidence (matches dual
-            // bootnodes), and 30s server throttle so both port-forwarded and CGNAT nodes converge
-            // within ~5-15s instead of waiting 2+ minutes.
+            // AutoNAT v1 for NAT detection: fast 5s boot delay, 2-peer confidence (matches dual
+            // bootnodes), 30s server throttle, and a 30s retry interval (default 90s) so a
+            // PRIVATE node whose firewall was just opened converges to PUBLIC in ~1 minute
+            // instead of 4.5+ minutes. Global listen addresses (IPv4 and IPv6) are always part of
+            // every probe request by libp2p-autonat.
             let autonat_config = autonat::Config {
                 boot_delay: std::time::Duration::from_secs(5),
+                retry_interval: std::time::Duration::from_secs(30),
                 confidence_max: 2,
                 throttle_server_period: std::time::Duration::from_secs(30),
                 ..autonat::Config::default()
             };
             let autonat = autonat::Behaviour::new(peer_id, autonat_config);
+
+            // AutoNAT v2 probes every candidate address independently, so a dual-stack host
+            // confirms IPv4 and IPv6 separately (v1 stops at the first address that dials back).
+            let autonat_v2_client = autonat::v2::client::Behaviour::new(
+                rand::make_rng::<rand::rngs::StdRng>(),
+                autonat::v2::client::Config::default().with_probe_interval(Duration::from_secs(15)),
+            );
+            let autonat_v2_server =
+                autonat::v2::server::Behaviour::new(rand::make_rng::<rand::rngs::StdRng>());
 
             // DCUtR for hole punching
             let dcutr = libp2p::dcutr::Behaviour::new(peer_id);
@@ -122,6 +141,10 @@ pub(in crate::network) fn build_swarm_with_options(
                 placement_streams: libp2p_stream::Behaviour::new(),
                 identify,
                 autonat,
+                autonat_v2_client,
+                autonat_v2_server,
+                candidate_injector: Default::default(),
+                keep_alive: Default::default(),
                 dcutr,
                 relay_client,
                 relay_server,

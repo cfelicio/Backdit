@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.8`)
+# Backdit Quickstart & Backup Workflows (`v0.1.9`)
 
 Backdit is a single self-contained binary with an embedded Web UI.
 
@@ -7,7 +7,7 @@ Backdit is a single self-contained binary with an embedded Web UI.
 ## 1. Install, Build & Run
 
 ### Option A: Prebuilt Binary (Windows, Linux, macOS)
-Download the release archive for your platform from GitHub Releases and verify its checksum against `SHA256SUMS`.
+Download the release archive for your platform from GitHub Releases and verify its checksum against `SHA256SUMS`. Prebuilt Linux `gnu` binaries (`x86_64`, `aarch64`) target **glibc 2.31+** (Debian 11+, Ubuntu 20.04+, RHEL/Rocky/Alma 9+).
 
 ```bash
 # 1. Interactive first-time setup (generates your 24-word BIP-39 recovery phrase)
@@ -80,7 +80,7 @@ Backdit does **not** run a live folder watcher or snapshotter. Use either of the
 
 Verified CLI commands (`src/cli/mod.rs`):
 - `backdit status`: Show daemon status, peer count, NAT reachability, bilateral `GiB-hour` balance, and runway.
-- `backdit put <file>` (or `backdit put --direct <file>` when no local daemon is hosting): Stream a local file straight into `64 MiB` encrypted `8+6` stripes and print its `File ID` (UUID).
+- `backdit put <file>`: Ask the running daemon (local HTTP API, no database access from the CLI) to stream a local file straight into `64 MiB` encrypted `8+6` stripes, then follow the transfer and print its `File ID` (UUID). Use `backdit put --direct <file>` only when no daemon is running; the daemon holds the metadata database lock, so `--direct` fails with `Database already open` while it runs. `get`, `repair`, and `file delete` follow the same rule (`--direct` is optional and offline-only). If no daemon is reachable and `--direct` is not set, the command tells you to run `backdit daemon`.
 - `backdit get <file_id> <output>`: Reconstruct and verify a backed-up file to `<output>`.
 - `backdit repair <file_id>`: Inspect health and repair degraded stripes (`Local-Source` zero-WAN repair if untouched on disk, else `8`-of-`14` P2P).
 - `backdit file delete <file_id>`: Delete a file and destroy remote shards.
@@ -199,7 +199,7 @@ If your machine or drive fails completely, you can recover your backed-up files 
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.8"}
+  # {"profile":"desktop","status":"ok","version":"0.1.9"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash

@@ -143,11 +143,7 @@ async fn print_status() -> anyhow::Result<()> {
     println!();
     println!("BILATERAL ECONOMY & STORAGE RUNWAY");
     println!("------------------------------------------------------------------------------");
-    let gib_days = balance_gib_hours / 24.0;
-    let sign = if balance_gib_hours >= 0.0 { "+" } else { "" };
-    println!(
-        "Net Bilateral Credit:{sign}{balance_gib_hours:.2} GiB-hours ({sign}{gib_days:.2} GiB-days)"
-    );
+    println!("Net Bilateral Credit:{}", format_credit(balance_gib_hours));
     println!("Active Bootstrap Debt:{}", format_bytes(bootstrap_debt));
     match runway_days {
         Some(days) if days <= 0.0 => {
@@ -163,4 +159,34 @@ async fn print_status() -> anyhow::Result<()> {
     println!("==============================================================================");
 
     Ok(())
+}
+
+/// Round tiny and non-finite values to a clean `0.00` so `-0.0`/`-0.001` never prints as `+-0.00`.
+fn normalize_zero(value: f64) -> f64 {
+    if value.is_finite() && value.abs() >= 0.005 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn format_credit(balance_gib_hours: f64) -> String {
+    let hours = normalize_zero(balance_gib_hours);
+    let days = normalize_zero(balance_gib_hours / 24.0);
+    format!("{hours:+.2} GiB-hours ({days:+.2} GiB-days)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_credit;
+
+    #[test]
+    fn credit_never_prints_negative_zero() {
+        assert_eq!(format_credit(-0.0), "+0.00 GiB-hours (+0.00 GiB-days)");
+        assert_eq!(format_credit(-0.001), "+0.00 GiB-hours (+0.00 GiB-days)");
+        assert_eq!(format_credit(f64::NAN), "+0.00 GiB-hours (+0.00 GiB-days)");
+        // -0.06 h is a visible -0.06 but rounds to a clean zero day figure.
+        assert_eq!(format_credit(-0.06), "-0.06 GiB-hours (+0.00 GiB-days)");
+        assert_eq!(format_credit(48.0), "+48.00 GiB-hours (+2.00 GiB-days)");
+    }
 }

@@ -1,0 +1,466 @@
+//! Local IP-family capability detection and dynamic per-family dial-failure tracking.
+//!
+//! Dialing a global address of a family the host cannot route (an IPv6 peer from an IPv4-only
+//! Linux/Windows host, or an IPv4 peer from an IPv6-only host with a blackholed private IPv4
+//! route) never succeeds, but `libp2p-quic` still waits out its full 5s handshake timeout and the
+//! sequential `/dns/` resolver burns the whole TCP dial timeout on the dead family. [`IpFamilyGate`]
+//! lets dial sites drop those addresses up front.
+//!
+//! Only *global* unicast addresses are ever filtered: loopback, RFC1918, link-local and ULA
+//! addresses (LAN peers, tests) are passed through untouched, and `/p2p-circuit` addresses are
+//! judged solely by the family of their **relay hop**, never by the destination peer's family.
+
+use std::io;
+use std::net::{IpAddr, UdpSocket};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use libp2p::swarm::DialError;
+use libp2p::{Multiaddr, TransportError, multiaddr::Protocol};
+
+use super::address_hygiene::is_global_unicast_ip;
+
+/// Consecutive failures on a family (with the other family still healthy) before suppression.
+const SUPPRESS_AFTER_FAILURES: u32 = 3;
+/// First suppression window; doubles on each failed re-probe up to [`MAX_SUPPRESSION`].
+const MIN_SUPPRESSION: Duration = Duration::from_secs(15 * 60);
+const MAX_SUPPRESSION: Duration = Duration::from_secs(30 * 60);
+/// How often the OS routing table is re-inspected.
+pub const CAPABILITY_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    pub fn of_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(_) => Self::V4,
+            IpAddr::V6(_) => Self::V6,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::V4 => 0,
+            Self::V6 => 1,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::V4 => "IPv4",
+            Self::V6 => "IPv6",
+        }
+    }
+}
+
+/// The part of `addr` that is dialed directly: everything before `/p2p-circuit` (the relay hop),
+/// or the whole address for non-relayed multiaddrs.
+fn direct_hop(addr: &Multiaddr) -> impl Iterator<Item = Protocol<'_>> {
+    addr.iter().take_while(|p| *p != Protocol::P2pCircuit)
+}
+
+/// Family of the first IP/DNS component of the dialed hop. Family-agnostic `/dns/` is `None`.
+pub fn dial_family(addr: &Multiaddr) -> Option<IpFamily> {
+    direct_hop(addr).find_map(|p| match p {
+        Protocol::Ip4(_) | Protocol::Dns4(_) => Some(IpFamily::V4),
+        Protocol::Ip6(_) | Protocol::Dns6(_) => Some(IpFamily::V6),
+        _ => None,
+    })
+}
+
+/// Literal IP of the dialed hop, if it is addressed by IP (not by DNS name).
+fn dial_ip(addr: &Multiaddr) -> Option<IpAddr> {
+    direct_hop(addr).find_map(|p| match p {
+        Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+        Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Health {
+    consecutive_failures: u32,
+    /// A dial over this family has ever succeeded since the last suppression decision.
+    ever_succeeded: bool,
+    suppressed_until: Option<Instant>,
+    suppressions: u32,
+}
+
+#[derive(Debug)]
+struct State {
+    routable: [bool; 2],
+    health: [Health; 2],
+}
+
+/// Thread-safe local IP-family gate.
+#[derive(Debug)]
+pub struct IpFamilyGate {
+    state: Mutex<State>,
+}
+
+/// Result of [`IpFamilyGate::filter_dial_addrs`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct FilteredDialAddrs {
+    pub addrs: Vec<Multiaddr>,
+    /// Number of addresses dropped because the local host has no route for their family.
+    pub dropped_unroutable: usize,
+    /// Number of addresses dropped because their family is temporarily suppressed.
+    pub dropped_suppressed: usize,
+}
+
+impl IpFamilyGate {
+    pub fn with_capabilities(v4: bool, v6: bool) -> Self {
+        Self {
+            state: Mutex::new(State {
+                routable: [v4, v6],
+                health: [Health::default(); 2],
+            }),
+        }
+    }
+
+    /// Inspect the OS routing table (no packets are sent).
+    pub fn detect(enable_ipv6: bool) -> Self {
+        let (v4, v6) = detect_capabilities(enable_ipv6);
+        Self::with_capabilities(v4, v6)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Re-run capability detection (call on a timer to follow interface/route changes).
+    pub fn refresh(&self, enable_ipv6: bool) {
+        let (v4, v6) = detect_capabilities(enable_ipv6);
+        self.lock().routable = [v4, v6];
+    }
+
+    pub fn is_routable(&self, family: IpFamily) -> bool {
+        self.lock().routable[family.index()]
+    }
+
+    pub fn is_suppressed(&self, family: IpFamily, now: Instant) -> bool {
+        self.lock().health[family.index()]
+            .suppressed_until
+            .is_some_and(|until| until > now)
+    }
+
+    /// Whether direct dials for `family` are currently worthwhile.
+    pub fn allows(&self, family: IpFamily, now: Instant) -> bool {
+        let state = self.lock();
+        let idx = family.index();
+        state.routable[idx]
+            && !state.health[idx]
+                .suppressed_until
+                .is_some_and(|until| until > now)
+    }
+
+    /// Whether a single address is worth dialing. Non-global and family-agnostic addresses are
+    /// always allowed; relayed addresses are judged by their relay hop only.
+    pub fn allows_addr(&self, addr: &Multiaddr, now: Instant) -> bool {
+        self.classify(addr, now) == Verdict::Allow
+    }
+
+    fn classify(&self, addr: &Multiaddr, now: Instant) -> Verdict {
+        let Some(family) = dial_family(addr) else {
+            return Verdict::Allow;
+        };
+        if let Some(ip) = dial_ip(addr)
+            && !is_global_unicast_ip(ip)
+        {
+            return Verdict::Allow;
+        }
+        let state = self.lock();
+        let idx = family.index();
+        if !state.routable[idx] {
+            Verdict::Unroutable
+        } else if state.health[idx]
+            .suppressed_until
+            .is_some_and(|until| until > now)
+        {
+            Verdict::Suppressed
+        } else {
+            Verdict::Allow
+        }
+    }
+
+    /// Drop addresses of unroutable or suppressed families.
+    ///
+    /// When *every* address was dropped only because of temporary suppression, the original list
+    /// is returned unchanged: that dial doubles as the slow periodic re-probe of the dead family.
+    pub fn filter_dial_addrs(&self, addrs: Vec<Multiaddr>, now: Instant) -> FilteredDialAddrs {
+        let mut kept = Vec::with_capacity(addrs.len());
+        let mut dropped_unroutable = 0;
+        let mut suppressed = Vec::new();
+        for addr in addrs {
+            match self.classify(&addr, now) {
+                Verdict::Allow => kept.push(addr),
+                Verdict::Unroutable => dropped_unroutable += 1,
+                Verdict::Suppressed => suppressed.push(addr),
+            }
+        }
+        if kept.is_empty() && dropped_unroutable == 0 && !suppressed.is_empty() {
+            return FilteredDialAddrs {
+                addrs: suppressed,
+                dropped_unroutable: 0,
+                dropped_suppressed: 0,
+            };
+        }
+        let dropped_suppressed = suppressed.len();
+        FilteredDialAddrs {
+            addrs: kept,
+            dropped_unroutable,
+            dropped_suppressed,
+        }
+    }
+
+    /// Record the outcome of a direct dial to `addr`. Relayed, DNS-named, loopback/LAN and other
+    /// non-global addresses say nothing about WAN family health and are ignored. Returns the
+    /// family when this failure started a suppression window.
+    pub fn note_dial_result(
+        &self,
+        addr: &Multiaddr,
+        ok: bool,
+        hard: bool,
+        now: Instant,
+    ) -> Option<IpFamily> {
+        if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+            return None;
+        }
+        let ip = dial_ip(addr)?;
+        if !is_global_unicast_ip(ip) {
+            return None;
+        }
+        let family = IpFamily::of_ip(ip);
+        if ok {
+            self.record_success(family);
+            None
+        } else {
+            self.record_failure(family, hard, now).then_some(family)
+        }
+    }
+
+    /// A direct connection over `family` succeeded: clear failures and any suppression.
+    pub fn record_success(&self, family: IpFamily) {
+        let mut state = self.lock();
+        let health = &mut state.health[family.index()];
+        health.consecutive_failures = 0;
+        health.ever_succeeded = true;
+        health.suppressed_until = None;
+        health.suppressions = 0;
+    }
+
+    /// A direct dial over `family` failed. `hard` failures (`ENETUNREACH`/`EHOSTUNREACH`) count as
+    /// a full strike budget; soft ones (timeouts) need repeating. Suppression only starts while the
+    /// other family is demonstrably working, so a fully offline host never blackholes itself.
+    ///
+    /// Returns `true` when this call started (or extended) a suppression window.
+    pub fn record_failure(&self, family: IpFamily, hard: bool, now: Instant) -> bool {
+        let mut state = self.lock();
+        let other_ok = state.health[1 - family.index()].ever_succeeded
+            && state.health[1 - family.index()].consecutive_failures == 0;
+        let health = &mut state.health[family.index()];
+        if health.suppressed_until.is_some_and(|until| until > now) {
+            return false;
+        }
+        health.consecutive_failures = health.consecutive_failures.saturating_add(if hard {
+            SUPPRESS_AFTER_FAILURES
+        } else {
+            1
+        });
+        if health.consecutive_failures < SUPPRESS_AFTER_FAILURES || !other_ok {
+            return false;
+        }
+        let window = MIN_SUPPRESSION
+            .saturating_mul(1 << health.suppressions.min(1))
+            .min(MAX_SUPPRESSION);
+        health.suppressions = health.suppressions.saturating_add(1);
+        health.suppressed_until = Some(now + window);
+        // One more failed re-probe after the window re-suppresses immediately.
+        health.consecutive_failures = SUPPRESS_AFTER_FAILURES - 1;
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Allow,
+    Unroutable,
+    Suppressed,
+}
+
+/// Process-wide gate used by dial sites that have no access to the swarm event loop state.
+pub fn global() -> &'static IpFamilyGate {
+    static GATE: OnceLock<IpFamilyGate> = OnceLock::new();
+    GATE.get_or_init(|| IpFamilyGate::detect(true))
+}
+
+fn detect_capabilities(enable_ipv6: bool) -> (bool, bool) {
+    // `connect` on a UDP socket only consults the routing table and picks a source address; no
+    // packet leaves the host.
+    let v4 = route_source("0.0.0.0:0", "8.8.8.8:53").is_some_and(|ip| !ip.is_unspecified());
+    let v6 = enable_ipv6
+        && route_source("[::]:0", "[2001:4860:4860::8888]:53")
+            .is_some_and(|ip| is_global_unicast_ip(ip) && !is_ipv6_link_local_ip(ip));
+    (v4, v6)
+}
+
+fn is_ipv6_link_local_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if super::address_hygiene::is_ipv6_link_local(v6))
+}
+
+fn route_source(bind: &str, target: &str) -> Option<IpAddr> {
+    let socket = UdpSocket::bind(bind).ok()?;
+    socket.connect(target).ok()?;
+    socket.local_addr().ok().map(|a| a.ip())
+}
+
+/// Extract `(address, is_hard_failure)` pairs from a failed outgoing dial.
+pub fn classify_dial_error(error: &DialError) -> Vec<(Multiaddr, bool)> {
+    let DialError::Transport(failures) = error else {
+        return Vec::new();
+    };
+    failures
+        .iter()
+        .map(|(addr, err)| {
+            let hard = matches!(err, TransportError::Other(io) if is_unreachable(io));
+            (addr.clone(), hard)
+        })
+        .collect()
+}
+
+fn is_unreachable(error: &io::Error) -> bool {
+    // ENETUNREACH / EHOSTUNREACH (Linux 101/113, macOS 51/65) and WSAENETUNREACH/WSAEHOSTUNREACH.
+    matches!(
+        error.raw_os_error(),
+        Some(101 | 113 | 51 | 65 | 10051 | 10065)
+    ) || matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libp2p::PeerId;
+
+    fn ma(s: &str) -> Multiaddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn unroutable_family_drops_only_global_direct_addrs() {
+        let gate = IpFamilyGate::with_capabilities(true, false);
+        let now = Instant::now();
+        let relay = PeerId::random();
+        let out = gate.filter_dial_addrs(
+            vec![
+                ma("/ip6/2600:1900::1/udp/9010/quic-v1"),
+                ma("/ip4/35.210.2.3/udp/9010/quic-v1"),
+                ma("/ip6/::1/udp/9010/quic-v1"),
+                ma("/ip6/fe80::1/tcp/9010"),
+                ma("/dns/boot1.backdit.org/tcp/9010"),
+                ma("/dns6/boot1.backdit.org/tcp/9010"),
+                // Relay hop is IPv4 (reachable) even though the destination peer is IPv6-only.
+                ma(&format!(
+                    "/ip4/35.210.2.3/udp/9010/quic-v1/p2p/{relay}/p2p-circuit"
+                )),
+                // Relay hop itself is IPv6: unreachable from this host.
+                ma(&format!(
+                    "/ip6/2600:1900::1/udp/9010/quic-v1/p2p/{relay}/p2p-circuit"
+                )),
+            ],
+            now,
+        );
+        assert_eq!(out.dropped_unroutable, 3);
+        let kept: Vec<_> = out.addrs.iter().map(|a| a.to_string()).collect();
+        assert!(
+            kept.iter()
+                .any(|a| a.starts_with("/ip4/35.210.2.3/udp/9010/quic-v1/p2p/"))
+        );
+        assert!(kept.iter().any(|a| a == "/ip6/::1/udp/9010/quic-v1"));
+        assert!(kept.iter().any(|a| a == "/ip6/fe80::1/tcp/9010"));
+        assert!(kept.iter().any(|a| a == "/dns/boot1.backdit.org/tcp/9010"));
+        assert!(!kept.iter().any(|a| a.contains("2600:1900")));
+    }
+
+    #[test]
+    fn repeated_failures_suppress_dead_family_only_while_other_family_works() {
+        let t0 = Instant::now();
+        // Offline host: IPv4 failing with nothing else working must never self-blackhole.
+        let offline = IpFamilyGate::with_capabilities(true, true);
+        assert!(!offline.record_failure(IpFamily::V4, true, t0));
+        assert!(offline.allows(IpFamily::V4, t0));
+
+        let gate = IpFamilyGate::with_capabilities(true, true);
+        gate.record_success(IpFamily::V6);
+        assert!(!gate.record_failure(IpFamily::V4, false, t0));
+        assert!(!gate.record_failure(IpFamily::V4, false, t0));
+        assert!(gate.record_failure(IpFamily::V4, false, t0));
+        assert!(gate.is_suppressed(IpFamily::V4, t0 + Duration::from_secs(60)));
+        assert!(gate.allows(IpFamily::V6, t0));
+
+        // After the window one probe is let through; a failure extends to the 30 min cap.
+        let t1 = t0 + MIN_SUPPRESSION + Duration::from_secs(1);
+        assert!(gate.allows(IpFamily::V4, t1));
+        assert!(gate.record_failure(IpFamily::V4, false, t1));
+        assert!(gate.is_suppressed(IpFamily::V4, t1 + MIN_SUPPRESSION + Duration::from_secs(1)));
+        assert!(!gate.is_suppressed(IpFamily::V4, t1 + MAX_SUPPRESSION + Duration::from_secs(1)));
+
+        gate.record_success(IpFamily::V4);
+        assert!(gate.allows(IpFamily::V4, t1));
+    }
+
+    #[test]
+    fn all_suppressed_list_is_kept_as_reprobe() {
+        let gate = IpFamilyGate::with_capabilities(true, true);
+        let now = Instant::now();
+        gate.record_success(IpFamily::V6);
+        assert!(gate.record_failure(IpFamily::V4, true, now));
+        let only_v4 = vec![ma("/ip4/35.210.2.3/udp/9010/quic-v1")];
+        let out = gate.filter_dial_addrs(only_v4.clone(), now);
+        assert_eq!(out.addrs, only_v4);
+        let mixed = vec![
+            ma("/ip4/35.210.2.3/udp/9010/quic-v1"),
+            ma("/ip6/2600:1900::1/udp/9010/quic-v1"),
+        ];
+        let out = gate.filter_dial_addrs(mixed, now);
+        assert_eq!(out.addrs, vec![ma("/ip6/2600:1900::1/udp/9010/quic-v1")]);
+        assert_eq!(out.dropped_suppressed, 1);
+    }
+
+    #[test]
+    fn unreachable_errors_are_hard_failures() {
+        let hard = DialError::Transport(vec![(
+            ma("/ip6/2600:1900::1/udp/9010/quic-v1"),
+            TransportError::Other(io::Error::from_raw_os_error(if cfg!(windows) {
+                10051
+            } else {
+                101
+            })),
+        )]);
+        assert_eq!(
+            classify_dial_error(&hard),
+            vec![(ma("/ip6/2600:1900::1/udp/9010/quic-v1"), true)]
+        );
+        let soft = DialError::Transport(vec![(
+            ma("/ip4/35.210.2.3/tcp/9010"),
+            TransportError::Other(io::Error::from(io::ErrorKind::TimedOut)),
+        )]);
+        assert_eq!(
+            classify_dial_error(&soft),
+            vec![(ma("/ip4/35.210.2.3/tcp/9010"), false)]
+        );
+    }
+
+    #[test]
+    fn detection_never_panics_and_respects_ipv6_opt_out() {
+        let (_, v6) = detect_capabilities(false);
+        assert!(!v6);
+        let _ = detect_capabilities(true);
+    }
+}

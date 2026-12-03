@@ -1,7 +1,7 @@
 {
   "name": "backdit-web",
   "private": true,
-  "version": "0.1.8",
+  "version": "0.1.9",
   "type": "module",
   "engines": {
     "node": ">=24.0.0"

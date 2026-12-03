@@ -240,12 +240,16 @@ pub struct NetworkRuntime {
     pub task: JoinHandle<Result<(), NetworkError>>,
 }
 
-/// Build strict signaling-only Circuit Relay v2 server config so Bootstrap/Seed relays
-/// facilitate Identify + DCUtR hole-punch coordination without proxying bulk shards.
+/// Build Circuit Relay v2 server config for Bootstrap/Seed relays.
+///
+/// Limits are sized so Identify + DCUtR coordination always fits and Symmetric-NAT peers that
+/// cannot hole-punch can still complete placement RPCs and modest transfers over the circuit
+/// (see `RELAY_MAX_CIRCUIT_*` in `config`), while per-peer and global caps bound abuse.
 pub fn build_relay_server_config() -> relay::Config {
     relay::Config {
         max_reservations: crate::config::RELAY_MAX_RESERVATIONS,
         max_reservations_per_peer: crate::config::RELAY_MAX_RESERVATIONS_PER_PEER,
+        reservation_duration: Duration::from_secs(crate::config::RELAY_RESERVATION_DURATION_SECS),
         max_circuits: crate::config::RELAY_MAX_CIRCUITS,
         max_circuits_per_peer: crate::config::RELAY_MAX_CIRCUITS_PER_PEER,
         max_circuit_duration: Duration::from_secs(crate::config::RELAY_MAX_CIRCUIT_DURATION_SECS),

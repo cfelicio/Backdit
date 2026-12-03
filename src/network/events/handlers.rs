@@ -30,7 +30,38 @@ pub(super) fn try_add_kad_address(
         );
         return;
     }
+    if !crate::network::ip_family::global().allows_addr(&addr, std::time::Instant::now()) {
+        // Unroutable (or temporarily failing) IP family: never put it in the routing table, so
+        // Kademlia does not dial it and burn a full handshake timeout per query.
+        return;
+    }
     swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
+}
+
+/// Log every confirmed external address (IPv4 and IPv6) after they were added to the swarm.
+pub(super) fn log_external_addresses(swarm: &Swarm<BackditBehaviour>, reason: &str) {
+    let addrs: Vec<String> = swarm.external_addresses().map(|a| a.to_string()).collect();
+    let ipv4 = addrs
+        .iter()
+        .filter(|a| a.starts_with("/ip4/") || a.starts_with("/dns4/"))
+        .count();
+    let ipv6 = addrs
+        .iter()
+        .filter(|a| a.starts_with("/ip6/") || a.starts_with("/dns6/"))
+        .count();
+    info!(
+        reason = reason,
+        count = addrs.len(),
+        ipv4 = ipv4,
+        ipv6 = ipv6,
+        "All external addresses:"
+    );
+    for addr in &addrs {
+        info!("     - {}", addr);
+    }
+    if addrs.is_empty() {
+        info!("     (none confirmed yet)");
+    }
 }
 
 pub(super) fn handle_kademlia_event(event: kad::Event, pending: &mut PendingRequests) {
@@ -404,8 +435,38 @@ pub(super) fn handle_identify_event(
                     candidate = %candidate,
                     "Submitting port-mapped external address candidate for AutoNAT dial-back"
                 );
+                // Feed both AutoNAT v1 (probe_address) and AutoNAT v2 (NewExternalAddrCandidate)
+                // so dual-stack hosts confirm IPv4 and IPv6 independently.
+                swarm
+                    .behaviour_mut()
+                    .candidate_injector
+                    .push(candidate.clone());
                 swarm.behaviour_mut().autonat.probe_address(candidate);
             }
+        }
+
+        // `libp2p-identify` rewrites the observed port of QUIC/TCP addresses to our listen port
+        // (`_address_translation`, e.g. `:1024` -> `:9010`) before reporting them, and
+        // `libp2p-dcutr` only learns hole-punch candidates from `NewExternalAddrCandidate`.
+        // Cone-NAT hole punching needs the unmodified NAT-mapped source port, so republish the
+        // raw observed address as an additional candidate. (The synthesized `:listen_port`
+        // candidates above remain AutoNAT-only; relay `/p2p-circuit` addresses are untouched.)
+        if !ctx.nat_hysteresis.is_bootstrap()
+            && crate::network::address_hygiene::extract_global_ip(&info.observed_addr).is_some()
+            && !info
+                .observed_addr
+                .iter()
+                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+        {
+            debug!(
+                peer_id = %peer_id,
+                observed_addr = %info.observed_addr,
+                "Publishing raw NAT-mapped observed address as DCUtR hole-punch candidate"
+            );
+            swarm
+                .behaviour_mut()
+                .candidate_injector
+                .push(info.observed_addr.clone());
         }
 
         let friend_allowed =
@@ -472,6 +533,7 @@ pub(super) fn handle_autonat_event(
                 let is_bootnode = ctx.bootnode_peers.contains(&peer);
                 let promoted = ctx.nat_hysteresis.on_probe_success();
                 swarm.add_external_address(address.clone());
+                ctx.nat_hysteresis.note_confirmed(&address);
                 // Probe the sibling transport (TCP <-> QUIC) rather than blindly advertising it,
                 // so an unforwarded transport cannot pollute `external_addresses` and trigger
                 // false `Public -> Private` AutoNAT demotions.
@@ -479,6 +541,10 @@ pub(super) fn handle_autonat_event(
                     crate::network::address_hygiene::sibling_transport_addr(&address)
                     && !swarm.external_addresses().any(|a| a == &sibling)
                 {
+                    swarm
+                        .behaviour_mut()
+                        .candidate_injector
+                        .push(sibling.clone());
                     swarm.behaviour_mut().autonat.probe_address(sibling);
                 }
                 swarm
@@ -492,6 +558,7 @@ pub(super) fn handle_autonat_event(
                         external_addr = %address,
                         "🌐 AutoNAT dial-back probe succeeded; confirming PUBLIC reachability"
                     );
+                    log_external_addresses(swarm, "autonat_v1_probe_response");
                 }
             }
         }
@@ -549,14 +616,10 @@ pub(super) fn handle_autonat_event(
                     }
                     info!("🌐 NAT Status: PUBLIC - Node is directly dialable");
                     info!("   Dialable address: {}", addr);
+                    // Add first, then list: the log must reflect the post-add address set.
                     swarm.add_external_address(addr.clone());
-                    let external_addrs: Vec<_> = swarm.external_addresses().cloned().collect();
-                    if !external_addrs.is_empty() {
-                        info!("   All external addresses:");
-                        for ext_addr in &external_addrs {
-                            info!("     - {}", ext_addr);
-                        }
-                    }
+                    ctx.nat_hysteresis.note_confirmed(&addr);
+                    log_external_addresses(swarm, "autonat_v1_status_public");
                     swarm
                         .behaviour_mut()
                         .kademlia
@@ -587,6 +650,51 @@ pub(super) fn handle_autonat_event(
             }
         }
         _ => {}
+    }
+}
+
+/// AutoNAT v2: every candidate address is dialed back independently, so a dual-stack host
+/// confirms IPv4 and IPv6 separately (v1 stops at the first family that succeeds).
+pub(super) fn handle_autonat_v2_event(
+    swarm: &mut Swarm<BackditBehaviour>,
+    event: autonat::v2::client::Event,
+    ctx: &mut EventHandlerContext<'_>,
+) {
+    let autonat::v2::client::Event {
+        tested_addr,
+        server,
+        result,
+        ..
+    } = event;
+    match result {
+        Ok(()) => {
+            if !crate::network::address_hygiene::is_routable_external_addr(&tested_addr) {
+                return;
+            }
+            // The v2 client already emitted `ExternalAddrConfirmed`; keep our state in sync.
+            let promoted = ctx.nat_hysteresis.on_probe_success();
+            ctx.nat_hysteresis.note_confirmed(&tested_addr);
+            swarm
+                .behaviour_mut()
+                .kademlia
+                .set_mode(Some(KadMode::Server));
+            info!(
+                server = %server,
+                external_addr = %tested_addr,
+                promoted = promoted,
+                families = ?ctx.nat_hysteresis.confirmed_families(),
+                "AutoNAT v2 confirmed address as publicly reachable"
+            );
+        }
+        Err(error) => {
+            // A single failed address says nothing about the other families/transports.
+            debug!(
+                server = %server,
+                tested_addr = %tested_addr,
+                error = ?error,
+                "AutoNAT v2 dial-back failed for address"
+            );
+        }
     }
 }
 

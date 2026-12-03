@@ -8,6 +8,7 @@
 
 mod autostart;
 mod daemon;
+mod daemon_delegate;
 mod file_commands;
 mod helpers;
 mod init;
@@ -153,8 +154,9 @@ enum Commands {
         /// Path to the file to upload
         file: PathBuf,
 
-        /// Direct mode: bypass HTTP daemon, stream directly to network.
-        /// Use this for massive files (100GB+) to avoid HTTP overhead.
+        /// Direct mode: bypass the HTTP daemon and stream directly to the network
+        /// in-process. Fails while a daemon holds the metadata database; without this
+        /// flag the upload is delegated to the running daemon.
         #[arg(long, short = 'd')]
         direct: bool,
     },
@@ -166,12 +168,20 @@ enum Commands {
 
         /// Output path for the downloaded file
         output: PathBuf,
+
+        /// Direct mode: restore in-process instead of through the running daemon.
+        #[arg(long, short = 'd')]
+        direct: bool,
     },
 
     /// Repair a file by reconstructing missing shards
     Repair {
         /// File ID (UUID) to repair
         file_id: String,
+
+        /// Direct mode: repair in-process instead of through the running daemon.
+        #[arg(long, short = 'd')]
+        direct: bool,
     },
 
     /// Manage autostart (run daemon on login)
@@ -280,8 +290,12 @@ pub fn run() -> anyhow::Result<()> {
             ServiceAction::Uninstall => service::uninstall_service(),
         },
         Commands::Put { file, direct } => file_commands::run_put(file, direct),
-        Commands::Get { file_id, output } => file_commands::run_get(file_id, output),
-        Commands::Repair { file_id } => file_commands::run_repair(file_id),
+        Commands::Get {
+            file_id,
+            output,
+            direct,
+        } => file_commands::run_get(file_id, output, direct),
+        Commands::Repair { file_id, direct } => file_commands::run_repair(file_id, direct),
         Commands::Autostart { action } => match action {
             AutostartAction::Enable => autostart::enable_autostart(),
             AutostartAction::Disable => autostart::disable_autostart(),

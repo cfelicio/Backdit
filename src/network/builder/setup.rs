@@ -1,6 +1,9 @@
 use super::event_loop::{KAD_INITIAL_DISCOVERY_DELAY, KAD_RECOVERY_MIN_BACKOFF};
 use super::*;
 use crate::network::address_hygiene;
+use crate::network::ip_family;
+use crate::network::relay_addr::RelayDirectory;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 
 pub(super) fn prune_headroom(
     swarm: &mut Swarm<BackditBehaviour>,
@@ -47,14 +50,34 @@ pub(super) fn prune_headroom(
     }
 }
 
+/// Request a Circuit Relay v2 reservation from one connected, hop-capable peer.
+///
+/// `relay::client::Transport::listen_on` needs the relay's full dialable transport address
+/// before `/p2p/<relay>/p2p-circuit` (a bare `/p2p/<relay>/p2p-circuit` fails locally with
+/// `MissingRelayAddr` before a single packet is sent), so the address is built from the relay's
+/// Identify listen addresses / dialed endpoints and only for peers that advertised
+/// `/libp2p/circuit/relay/0.2.0/hop`.
+/// Read-only inputs for relay candidate selection.
+pub(super) struct RelayPolicy<'a> {
+    pub(super) bootnode_peers: &'a HashSet<PeerId>,
+    pub(super) banned_peers: &'a HashSet<PeerId>,
+    pub(super) relays: &'a RelayDirectory,
+    pub(super) allow_local_addrs: bool,
+}
+
 pub(super) fn try_reserve_relay(
     swarm: &mut Swarm<BackditBehaviour>,
     headroom: &mut ConnectionHeadroom,
     relay_listeners: &mut std::collections::HashMap<ListenerId, PeerId>,
     failed_relay_peers: &mut std::collections::HashMap<PeerId, Instant>,
-    bootnode_peers: &HashSet<PeerId>,
-    banned_peers: &HashSet<PeerId>,
+    policy: RelayPolicy<'_>,
 ) {
+    let RelayPolicy {
+        bootnode_peers,
+        banned_peers,
+        relays,
+        allow_local_addrs,
+    } = policy;
     if !relay_listeners.is_empty() {
         return;
     }
@@ -67,34 +90,53 @@ pub(super) fn try_reserve_relay(
             !banned_peers.contains(p)
                 && !failed_relay_peers.contains_key(p)
                 && !relay_listeners.values().any(|active| active == p)
+                && relays.is_hop_capable(p)
         })
         .collect();
     // Prefer configured bootnodes first since they run signaling-only relay servers.
     candidates.sort_by_key(|p| !bootnode_peers.contains(p));
     let local_peer = *swarm.local_peer_id();
     for relay_peer in candidates {
-        let Ok(relay_addr) = format!("/p2p/{relay_peer}/p2p-circuit").parse::<Multiaddr>() else {
+        let Some(relay_addr) = relays.circuit_listen_addr(
+            relay_peer,
+            crate::network::ip_family::global(),
+            allow_local_addrs,
+            now,
+        ) else {
+            tracing::debug!(
+                relay_peer = %relay_peer,
+                "Relay advertises hop support but has no dialable address in a reachable IP family"
+            );
             continue;
         };
-        match swarm.listen_on(relay_addr) {
+        match swarm.listen_on(relay_addr.clone()) {
             Ok(listener_id) => {
                 relay_listeners.insert(listener_id, relay_peer);
                 headroom.add_relay_reservation(relay_peer);
+                // Active reservations hold a control stream, but pin the relay anyway so a quiet
+                // period can never idle the connection out from under the reservation.
+                swarm.behaviour().keep_alive.pin(relay_peer);
                 info!(
                     relay_peer = %relay_peer,
-                    circuit = %format!("/p2p/{relay_peer}/p2p-circuit/p2p/{local_peer}"),
-                    "Listening via signaling relay fallback"
+                    relay_addr = %relay_addr,
+                    circuit = %format!("{relay_addr}/p2p/{local_peer}"),
+                    "Requested relay reservation (listening via circuit relay v2)"
                 );
                 break;
             }
-            Err(e) => {
+            Err(error) => {
                 failed_relay_peers.insert(relay_peer, now + Duration::from_secs(60));
-                tracing::debug!(relay_peer = %relay_peer, error = %e, "Relay listen attempt failed");
+                // `TransportError`'s `Display` can be empty for wrapped relay errors; always Debug.
+                warn!(
+                    relay_peer = %relay_peer,
+                    relay_addr = %relay_addr,
+                    error = ?error,
+                    "Relay listen attempt failed"
+                );
             }
         }
     }
 }
-
 pub(super) struct ListenerSetup<'a> {
     pub(super) config: &'a NetworkConfig,
     pub(super) effective_bootnodes: &'a [String],
@@ -194,29 +236,27 @@ pub(super) fn bind_listeners_and_bootnodes(
     let initial_kad_jitter = Duration::from_millis(rand::random::<u64>() % 3_000);
     let kad_recovery_sleep = tokio::time::sleep(KAD_INITIAL_DISCOVERY_DELAY + initial_kad_jitter);
 
-    // Connect to bootnodes
+    // Register routable bootnodes as AutoNAT servers. Dialing itself is owned by `BootnodeDialer`
+    // (concurrent A+AAAA resolution, IP-family filtering, single QUIC-first connection per peer).
     for bootnode in effective_bootnodes {
-        if let Ok(addr) = bootnode.parse::<Multiaddr>() {
-            if let Some(peer_id) = peer_id_from_multiaddr(&addr) {
-                if banned_peers.contains(&peer_id) {
-                    warn!(peer_id = %peer_id, addr = %addr, "Skipping dial to banned bootnode");
-                    continue;
-                }
-                // libp2p-autonat's `is_global_ip()` rejects `/dns/...` connection endpoints under
-                // `use_connected`; explicitly registering routable bootnodes ensures AutoNAT
-                // dial-back probes actually execute against DNS bootnodes.
-                if address_hygiene::is_routable_external_addr(&addr) {
-                    swarm
-                        .behaviour_mut()
-                        .autonat
-                        .add_server(peer_id, Some(addr.clone()));
-                }
+        if let Ok(addr) = bootnode.parse::<Multiaddr>()
+            && let Some(peer_id) = peer_id_from_multiaddr(&addr)
+        {
+            if banned_peers.contains(&peer_id) {
+                warn!(peer_id = %peer_id, addr = %addr, "Skipping dial to banned bootnode");
+                continue;
             }
-            info!("Dialing bootnode: {}", addr);
-            let _ = swarm.dial(addr);
+            // libp2p-autonat's `is_global_ip()` rejects `/dns/...` connection endpoints under
+            // `use_connected`; explicitly registering routable bootnodes ensures AutoNAT
+            // dial-back probes actually execute against DNS bootnodes.
+            if address_hygiene::is_routable_external_addr(&addr) {
+                swarm
+                    .behaviour_mut()
+                    .autonat
+                    .add_server(peer_id, Some(addr.clone()));
+            }
         }
     }
-
     // Explicit external multiaddresses to announce to the swarm (filtered against non-routable junk)
     for ext in &config.external_addresses {
         if let Ok(addr) = ext.parse::<Multiaddr>() {
@@ -236,4 +276,336 @@ pub(super) fn bind_listeners_and_bootnodes(
         kad_recovery_backoff,
         kad_recovery_sleep,
     ))
+}
+
+/// One bootnode peer with all configured transport endpoints (without `/p2p/<id>` suffixes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BootnodeTarget {
+    pub(super) peer: PeerId,
+    pub(super) quic: Vec<Multiaddr>,
+    pub(super) tcp: Vec<Multiaddr>,
+}
+
+/// Bootnode endpoints after resolving every `/dns*` hostname to both A and AAAA records.
+#[derive(Debug)]
+pub(super) struct ResolvedBootnode {
+    pub(super) peer: PeerId,
+    pub(super) quic: Vec<Multiaddr>,
+    pub(super) tcp: Vec<Multiaddr>,
+    /// Original unresolved addresses, used only if resolution produced nothing.
+    pub(super) unresolved: Vec<Multiaddr>,
+}
+
+/// Delay before the TCP fallback dial starts when QUIC endpoints were tried first.
+const TCP_FALLBACK_DELAY: Duration = Duration::from_secs(3);
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_TCP_FALLBACKS: usize = 16;
+
+/// Group configured bootnode multiaddrs per peer into QUIC and TCP endpoint lists.
+pub(super) fn parse_bootnode_targets(bootnodes: &[String]) -> Vec<BootnodeTarget> {
+    let mut targets: Vec<BootnodeTarget> = Vec::new();
+    for raw in bootnodes {
+        let Ok(mut addr) = raw.parse::<Multiaddr>() else {
+            continue;
+        };
+        let Some(peer) = addr.iter().find_map(|p| match p {
+            Protocol::P2p(peer) => Some(peer),
+            _ => None,
+        }) else {
+            continue;
+        };
+        while matches!(addr.iter().last(), Some(Protocol::P2p(_))) {
+            addr.pop();
+        }
+        let is_quic = addr.iter().any(|p| p == Protocol::QuicV1);
+        let idx = targets
+            .iter()
+            .position(|t| t.peer == peer)
+            .unwrap_or_else(|| {
+                targets.push(BootnodeTarget {
+                    peer,
+                    quic: Vec::new(),
+                    tcp: Vec::new(),
+                });
+                targets.len() - 1
+            });
+        let list = if is_quic {
+            &mut targets[idx].quic
+        } else {
+            &mut targets[idx].tcp
+        };
+        if !list.contains(&addr) {
+            list.push(addr);
+        }
+    }
+    targets
+}
+
+/// Replace the leading `/dns*/<host>` component of `addr` by each resolved IP (family-matched
+/// for `/dns4` / `/dns6`). Literal-IP addresses are returned unchanged.
+pub(super) fn expand_dns_addr(addr: &Multiaddr, ips: &[std::net::IpAddr]) -> Vec<Multiaddr> {
+    let mut protocols = addr.iter();
+    let Some(first) = protocols.next() else {
+        return Vec::new();
+    };
+    let wants = |ip: &std::net::IpAddr| match first {
+        Protocol::Dns4(_) => ip.is_ipv4(),
+        Protocol::Dns6(_) => ip.is_ipv6(),
+        _ => true,
+    };
+    if !matches!(
+        first,
+        Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)
+    ) {
+        return vec![addr.clone()];
+    }
+    let rest: Multiaddr = protocols.collect();
+    ips.iter()
+        .filter(|ip| wants(ip))
+        .map(|ip| {
+            let head = match ip {
+                std::net::IpAddr::V4(v4) => Protocol::Ip4(*v4),
+                std::net::IpAddr::V6(v6) => Protocol::Ip6(*v6),
+            };
+            Multiaddr::empty().with(head).with_multiaddr(&rest)
+        })
+        .collect()
+}
+
+trait WithMultiaddr {
+    fn with_multiaddr(self, tail: &Multiaddr) -> Multiaddr;
+}
+
+impl WithMultiaddr for Multiaddr {
+    fn with_multiaddr(mut self, tail: &Multiaddr) -> Multiaddr {
+        for p in tail.iter() {
+            self.push(p);
+        }
+        self
+    }
+}
+
+fn dns_host_and_port(addr: &Multiaddr) -> Option<(String, u16)> {
+    let mut host = None;
+    let mut port = None;
+    for p in addr.iter() {
+        match p {
+            Protocol::Dns(h) | Protocol::Dns4(h) | Protocol::Dns6(h) => {
+                host.get_or_insert_with(|| h.to_string());
+            }
+            Protocol::Tcp(p) | Protocol::Udp(p) => {
+                port.get_or_insert(p);
+            }
+            _ => {}
+        }
+    }
+    Some((host?, port?))
+}
+
+async fn resolve_endpoints(addrs: &[Multiaddr]) -> Vec<Multiaddr> {
+    let mut out = Vec::new();
+    for addr in addrs {
+        let Some((host, port)) = dns_host_and_port(addr) else {
+            out.push(addr.clone());
+            continue;
+        };
+        // `lookup_host` (getaddrinfo) returns A and AAAA records together, so both families are
+        // raced by the swarm instead of the sequential IPv4-then-IPv6 libp2p-dns behaviour.
+        match tokio::time::timeout(
+            DNS_RESOLVE_TIMEOUT,
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(resolved)) => {
+                let ips: Vec<std::net::IpAddr> = resolved.map(|sa| sa.ip()).collect();
+                out.extend(expand_dns_addr(addr, &ips));
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(host = %host, error = ?error, "Bootnode DNS resolution failed");
+            }
+            Err(_) => tracing::debug!(host = %host, "Bootnode DNS resolution timed out"),
+        }
+    }
+    out
+}
+
+/// Dials bootnodes with concurrent dual-stack resolution and a single preferred connection.
+pub(super) struct BootnodeDialer {
+    targets: Vec<BootnodeTarget>,
+    tx: mpsc::Sender<ResolvedBootnode>,
+    in_flight: HashSet<PeerId>,
+    fallbacks: Vec<(Instant, PeerId, Vec<Multiaddr>)>,
+}
+
+impl BootnodeDialer {
+    pub(super) fn new(bootnodes: &[String]) -> (Self, mpsc::Receiver<ResolvedBootnode>) {
+        let (tx, rx) = mpsc::channel(64);
+        (
+            Self {
+                targets: parse_bootnode_targets(bootnodes),
+                tx,
+                in_flight: HashSet::new(),
+                fallbacks: Vec::new(),
+            },
+            rx,
+        )
+    }
+
+    /// Start resolving every bootnode that is neither connected nor banned. Results arrive on the
+    /// receiver returned by [`BootnodeDialer::new`] and are dialed via [`Self::dial_resolved`].
+    pub(super) fn request(
+        &mut self,
+        is_connected: impl Fn(&PeerId) -> bool,
+        banned: &HashSet<PeerId>,
+    ) {
+        for target in &self.targets {
+            if banned.contains(&target.peer)
+                || is_connected(&target.peer)
+                || self.in_flight.contains(&target.peer)
+            {
+                continue;
+            }
+            self.in_flight.insert(target.peer);
+            let target = target.clone();
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let (quic, tcp) = tokio::join!(
+                    resolve_endpoints(&target.quic),
+                    resolve_endpoints(&target.tcp)
+                );
+                let unresolved = target.quic.iter().chain(&target.tcp).cloned().collect();
+                let _ = tx
+                    .send(ResolvedBootnode {
+                        peer: target.peer,
+                        quic,
+                        tcp,
+                        unresolved,
+                    })
+                    .await;
+            });
+        }
+    }
+
+    pub(super) fn dial_resolved(
+        &mut self,
+        swarm: &mut Swarm<BackditBehaviour>,
+        resolved: ResolvedBootnode,
+        banned: &HashSet<PeerId>,
+    ) {
+        self.in_flight.remove(&resolved.peer);
+        if banned.contains(&resolved.peer) || swarm.is_connected(&resolved.peer) {
+            return;
+        }
+        let now = Instant::now();
+        let gate = ip_family::global();
+        let mut quic = gate.filter_dial_addrs(resolved.quic, now).addrs;
+        let mut tcp = gate.filter_dial_addrs(resolved.tcp, now).addrs;
+        if quic.is_empty() {
+            // No usable QUIC endpoint: go straight to TCP instead of waiting on a fallback.
+            quic = std::mem::take(&mut tcp);
+        }
+        if quic.is_empty() {
+            // Resolution yielded nothing usable (e.g. offline resolver): let libp2p-dns try.
+            quic = resolved.unresolved;
+        }
+        if quic.is_empty() {
+            return;
+        }
+        info!(
+            peer_id = %resolved.peer,
+            addrs = quic.len(),
+            "Dialing bootnode (concurrent dual-stack, QUIC first)"
+        );
+        Self::dial(swarm, resolved.peer, quic);
+        if !tcp.is_empty() && self.fallbacks.len() < MAX_PENDING_TCP_FALLBACKS {
+            self.fallbacks
+                .push((now + TCP_FALLBACK_DELAY, resolved.peer, tcp));
+        }
+    }
+
+    /// Start TCP fallback dials for peers that did not connect over QUIC in time.
+    pub(super) fn run_fallbacks(&mut self, swarm: &mut Swarm<BackditBehaviour>) {
+        if self.fallbacks.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        self.fallbacks.retain(|(at, peer, addrs)| {
+            if *at <= now {
+                due.push((*peer, addrs.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (peer, addrs) in due {
+            if !swarm.is_connected(&peer) {
+                tracing::debug!(peer_id = %peer, "QUIC bootnode dial pending; starting TCP fallback");
+                Self::dial(swarm, peer, addrs);
+            }
+        }
+    }
+
+    fn dial(swarm: &mut Swarm<BackditBehaviour>, peer: PeerId, addrs: Vec<Multiaddr>) {
+        let opts = DialOpts::peer_id(peer)
+            .addresses(addrs)
+            .condition(PeerCondition::DisconnectedAndNotDialing)
+            .build();
+        if let Err(error) = swarm.dial(opts) {
+            tracing::debug!(peer_id = %peer, error = ?error, "Bootnode dial not started");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bootnode_tests {
+    use super::*;
+    use crate::network::ip_family::IpFamily;
+
+    fn count_family(addrs: &[Multiaddr], family: IpFamily) -> usize {
+        addrs
+            .iter()
+            .filter(|a| ip_family::dial_family(a) == Some(family))
+            .count()
+    }
+
+    #[test]
+    fn groups_default_bootnodes_per_peer_and_strips_p2p() {
+        let targets = parse_bootnode_targets(
+            &crate::config::DEFAULT_BOOTNODES
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(targets.len(), 2);
+        for t in &targets {
+            assert_eq!(t.quic.len(), 1);
+            assert_eq!(t.tcp.len(), 1);
+            assert!(t.quic[0].to_string().ends_with("/quic-v1"));
+            assert!(t.tcp[0].to_string().ends_with("/tcp/9010"));
+        }
+    }
+
+    #[test]
+    fn dns_expansion_yields_both_families_for_dns_and_one_for_dns4() {
+        let ips: Vec<std::net::IpAddr> = vec![
+            "35.210.2.3".parse().unwrap(),
+            "2600:1900::7".parse().unwrap(),
+        ];
+        let any: Multiaddr = "/dns/boot1.backdit.org/udp/9010/quic-v1".parse().unwrap();
+        let out = expand_dns_addr(&any, &ips);
+        assert_eq!(
+            out.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            vec![
+                "/ip4/35.210.2.3/udp/9010/quic-v1",
+                "/ip6/2600:1900::7/udp/9010/quic-v1"
+            ]
+        );
+        assert_eq!(count_family(&out, IpFamily::V6), 1);
+        let v4: Multiaddr = "/dns4/boot1.backdit.org/tcp/9010".parse().unwrap();
+        assert_eq!(expand_dns_addr(&v4, &ips).len(), 1);
+        let literal: Multiaddr = "/ip4/1.2.3.4/tcp/9010".parse().unwrap();
+        assert_eq!(expand_dns_addr(&literal, &ips), vec![literal]);
+    }
 }

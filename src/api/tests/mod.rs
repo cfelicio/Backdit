@@ -429,4 +429,5 @@ async fn bandwidth_metered_mode_and_bootstrap_bps_config_apis() {
 }
 
 mod handlers_api;
+mod local_client_roundtrip;
 mod uploads_downloads;

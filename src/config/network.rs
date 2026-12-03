@@ -68,14 +68,27 @@ pub const DEFAULT_MAX_READY_SESSIONS: usize = 256;
 pub const BOOTSTRAP_MAX_READY_SESSIONS: usize = 512;
 pub const MAX_CONFIGURABLE_READY_SESSIONS: usize = 512;
 
-/// Signaling-only Circuit Relay v2 caps enforced on `Bootstrap` / `Seed` profiles so relays
-/// facilitate Identify + DCUtR hole-punch coordination without proxying bulk storage shards.
-pub const RELAY_MAX_CIRCUIT_DURATION_SECS: u64 = 120;
-pub const RELAY_MAX_CIRCUIT_BYTES: u64 = 256 * 1024;
+/// Circuit Relay v2 server caps enforced on `Bootstrap` / `Seed` profiles (and any node with the
+/// relay server enabled). Circuits primarily carry Identify + DCUtR hole-punch coordination.
+///
+/// Symmetric NAT <-> Symmetric NAT peers cannot hole-punch and must keep working over the relay,
+/// so a circuit may live long enough (and carry enough data) for placement RPCs and modest
+/// transfers instead of being cut after 2 minutes / 256 KiB. Bulk traffic stays bounded by the
+/// per-peer circuit limit and the global circuit cap.
+pub const RELAY_MAX_CIRCUIT_DURATION_SECS: u64 = 15 * 60;
+pub const RELAY_MAX_CIRCUIT_BYTES: u64 = 64 * 1024 * 1024;
+/// Reservation lifetime advertised by relays; clients renew automatically before expiry.
+pub const RELAY_RESERVATION_DURATION_SECS: u64 = 60 * 60;
 pub const RELAY_MAX_RESERVATIONS: usize = 256;
 pub const RELAY_MAX_RESERVATIONS_PER_PEER: usize = 2;
 pub const RELAY_MAX_CIRCUITS: usize = 64;
-pub const RELAY_MAX_CIRCUITS_PER_PEER: usize = 2;
+pub const RELAY_MAX_CIRCUITS_PER_PEER: usize = 4;
+
+/// QUIC keep-alive probe interval; kept below typical GCP / home-router UDP mapping timeouts
+/// (~30s) so NAT mappings and bootnode connections survive idle periods.
+pub const QUIC_KEEP_ALIVE_INTERVAL_SECS: u64 = 20;
+/// QUIC idle timeout: must stay comfortably above the keep-alive interval.
+pub const QUIC_MAX_IDLE_TIMEOUT_MILLIS: u32 = 60_000;
 
 /// Compiled-in dual-stack DNS bootnodes used when `NetworkConfig::bootnodes` is empty in
 /// `NetworkMode::Open` (automatically skipped in `NetworkMode::FriendsOnly`).

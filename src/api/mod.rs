@@ -18,6 +18,7 @@ mod types;
 
 pub mod auth;
 pub mod concurrency;
+pub mod local_client;
 
 #[cfg(test)]
 mod tests;

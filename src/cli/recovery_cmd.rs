@@ -90,8 +90,12 @@ fn run_export(output: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> 
         bail!("Metadata database not found at {}", db_path.display());
     }
     let config = BackditConfig::load().unwrap_or_default();
-    let db =
-        MetadataDb::open(&db_path, &config.metadata).context("Failed to open metadata database")?;
+    let db = MetadataDb::open(&db_path, &config.metadata).map_err(|e| {
+        super::helpers::map_db_lock_error(
+            anyhow::Error::new(e).context("Failed to open metadata database"),
+            false,
+        )
+    })?;
 
     let payload = db
         .export_recovery_payload()

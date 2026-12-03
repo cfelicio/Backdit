@@ -47,6 +47,16 @@ pub struct BackditBehaviour {
     /// AutoNAT for NAT type detection.
     /// Determines if we need relay/hole-punching.
     pub autonat: autonat::Behaviour,
+    /// AutoNAT v2 client: confirms each candidate address (IPv4 and IPv6) independently and
+    /// emits `ExternalAddrConfirmed`. Needs v2-capable servers (redeployed bootnodes / new
+    /// peers); v1 above remains for older servers.
+    pub autonat_v2_client: autonat::v2::client::Behaviour,
+    /// AutoNAT v2 server so other new nodes can probe individual addresses through us.
+    pub autonat_v2_server: autonat::v2::server::Behaviour,
+    /// Republishes raw NAT-mapped observed addresses as DCUtR hole-punch candidates.
+    pub candidate_injector: crate::network::support_behaviours::CandidateInjector,
+    /// Keeps bootnode/relay connections from idling out.
+    pub keep_alive: crate::network::support_behaviours::PinnedKeepAlive,
     /// DCUtR for direct connection upgrade through relay.
     /// Attempts to establish direct UDP/QUIC after initial relay connection.
     pub dcutr: dcutr::Behaviour,

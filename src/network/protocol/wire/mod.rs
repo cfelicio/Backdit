@@ -26,7 +26,7 @@ const MAGIC: &[u8; 8] = b"BKDTNET1";
 const HEADER_BYTES: usize = 24;
 const AUTH_VERSION: u16 = 1;
 pub(super) const REQUEST_TTL: u64 = 120;
-const MAX_FUTURE_SKEW: u64 = 60;
+const MAX_FUTURE_SKEW: u64 = 120;
 
 mod codec;
 mod messages;

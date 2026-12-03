@@ -263,6 +263,21 @@ impl NetworkHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// Test helper: returns `true` once Identify + PoW verification + Kademlia insertion completed.
+    #[cfg(test)]
+    pub async fn is_pow_verified(&self, peer: PeerId) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(NetworkCommand::IsPowVerified { peer, response: tx })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
     /// Store a record in the DHT (for Cloud Header backup).
     pub async fn put_dht_record(&self, key: [u8; 32], value: Vec<u8>) -> Result<(), NetworkError> {
         let (tx, rx) = oneshot::channel();

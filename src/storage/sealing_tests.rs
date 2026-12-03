@@ -522,21 +522,21 @@ fn answer_challenge_tolerates_small_host_future_clock_skew_and_rejects_excessive
     let f = Fixture::new();
     let challenge = f.sealer.challenge(f.auth(), &f.cert).unwrap();
 
-    // Host clock 35 seconds ahead of client clock (within 60s MAX_FUTURE_SKEW) must succeed.
+    // Host clock 90 seconds ahead of client clock (within 120s MAX_FUTURE_SKEW) must succeed.
     let within_skew = ProofRecipientContext {
         host: f.host.account_id(),
         connection: &f.connection,
-        now: f.now.saturating_sub(35),
+        now: f.now.saturating_sub(90),
     };
     let proof = answer_challenge(&f.owner, &f.device, &challenge, within_skew).unwrap();
     f.sealer.complete(f.auth(), proof).unwrap();
 
-    // Host clock 61 seconds ahead of client clock (> 60s MAX_FUTURE_SKEW) must still be rejected.
+    // Host clock 121 seconds ahead of client clock (> 120s MAX_FUTURE_SKEW) must still be rejected.
     let challenge2 = f.sealer.challenge(f.auth(), &f.cert).unwrap();
     let excessive_skew = ProofRecipientContext {
         host: f.host.account_id(),
         connection: &f.connection,
-        now: f.now.saturating_sub(61),
+        now: f.now.saturating_sub(121),
     };
     assert!(matches!(
         answer_challenge(&f.owner, &f.device, &challenge2, excessive_skew),

@@ -1,7 +1,52 @@
 use super::setup::{
-    ListenerSetup, bind_listeners_and_bootnodes, prune_headroom, try_reserve_relay,
+    BootnodeDialer, ListenerSetup, RelayPolicy, bind_listeners_and_bootnodes, prune_headroom,
+    try_reserve_relay,
 };
 use super::*;
+use crate::network::ip_family::{self, CAPABILITY_REFRESH_INTERVAL, IpFamily};
+use crate::network::relay_addr::RelayDirectory;
+
+/// Retry cadence while Kademlia is still empty but a bootnode connection exists (Identify has not
+/// populated the routing table yet).
+const KAD_EMPTY_RETRY: Duration = Duration::from_secs(3);
+
+fn kad_has_peers(swarm: &mut Swarm<BackditBehaviour>) -> bool {
+    swarm
+        .behaviour_mut()
+        .kademlia
+        .kbuckets()
+        .any(|bucket| bucket.num_entries() > 0)
+}
+
+/// Drop routing-table addresses of `family` after it was suppressed so Kademlia stops dialing it.
+fn purge_kad_family(swarm: &mut Swarm<BackditBehaviour>, family: IpFamily) {
+    let doomed: Vec<(PeerId, Multiaddr)> = swarm
+        .behaviour_mut()
+        .kademlia
+        .kbuckets()
+        .flat_map(|bucket| {
+            bucket
+                .iter()
+                .flat_map(|entry| {
+                    let peer = *entry.node.key.preimage();
+                    entry
+                        .node
+                        .value
+                        .iter()
+                        .filter(|addr| {
+                            ip_family::dial_family(addr) == Some(family)
+                                && !addr.iter().any(|p| p == Protocol::P2pCircuit)
+                        })
+                        .map(move |addr| (peer, addr.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (peer, addr) in doomed {
+        swarm.behaviour_mut().kademlia.remove_address(&peer, &addr);
+    }
+}
 
 /// Main network event loop.
 pub async fn run_network_loop(
@@ -197,6 +242,28 @@ pub(in crate::network) async fn run_network_loop_with_options(
     let mut failed_relay_peers: std::collections::HashMap<PeerId, Instant> =
         std::collections::HashMap::new();
     let mut server_relay_reservations: usize = 0;
+    let mut relay_directory = RelayDirectory::default();
+    let mut kad_bootstrapped = false;
+    let ip_gate = ip_family::global();
+    ip_gate.refresh(config.enable_ipv6);
+    let mut capability_refresh = tokio::time::interval(CAPABILITY_REFRESH_INTERVAL);
+    capability_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    capability_refresh.reset();
+    info!(
+        ipv4_routable = ip_gate.is_routable(IpFamily::V4),
+        ipv6_routable = ip_gate.is_routable(IpFamily::V6),
+        "Local IP-family capabilities (global IPv6 required for direct /ip6/ dials)"
+    );
+    macro_rules! relay_policy {
+        () => {
+            RelayPolicy {
+                bootnode_peers: &bootnode_peers,
+                banned_peers: &banned_peers,
+                relays: &relay_directory,
+                allow_local_addrs,
+            }
+        };
+    }
 
     let (kad_recovery_enabled, mut kad_recovery_backoff, kad_recovery_sleep) =
         bind_listeners_and_bootnodes(
@@ -212,6 +279,14 @@ pub(in crate::network) async fn run_network_loop_with_options(
         )?;
     tokio::pin!(kad_recovery_sleep);
 
+    // Bootnodes are pinned so their (single, QUIC-preferred) connection never idles out, and are
+    // dialed through concurrent A+AAAA resolution instead of a sequential `/dns/` dial.
+    for peer in &bootnode_peers {
+        swarm.behaviour().keep_alive.pin(*peer);
+    }
+    let (mut bootnode_dialer, mut bootnode_rx) = BootnodeDialer::new(&effective_bootnodes);
+    bootnode_dialer.request(|peer| swarm.is_connected(peer), &banned_peers);
+
     loop {
         let stream_jobs = placements.streams.has_jobs();
         tokio::select! {
@@ -222,8 +297,13 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 break;
             }
             _ = placement_expiry.tick() => { placements.streams.expire_idle(); }
+            _ = capability_refresh.tick() => { ip_gate.refresh(config.enable_ipv6); }
+            Some(resolved) = bootnode_rx.recv() => {
+                bootnode_dialer.dial_resolved(&mut swarm, resolved, &banned_peers);
+            }
             _ = route_expiry.tick() => {
                 routes.tick(&mut swarm);
+                bootnode_dialer.run_fallbacks(&mut swarm);
                 // Allow 5s for slow WAN / relayed Identify handshakes before dropping early inbound streams.
                 const PENDING_INBOUND_GRACE: Duration = Duration::from_secs(5);
                 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -269,24 +349,26 @@ pub(in crate::network) async fn run_network_loop_with_options(
             } => {
                 let connected = swarm.connected_peers().count();
                 let passive_allowed = should_run_passive_discovery(connected, &config);
+                let kad_populated = kad_has_peers(&mut swarm);
                 if passive_allowed && connected < KAD_HEALTHY_PEERS_THRESHOLD {
-                    for bootnode in &effective_bootnodes {
-                        if let Ok(addr) = bootnode.parse::<Multiaddr>() {
-                            let peer_id = peer_id_from_multiaddr(&addr);
-                            if let Some(pid) = peer_id
-                                && (banned_peers.contains(&pid) || swarm.is_connected(&pid))
-                            {
-                                continue;
-                            }
-                            let _ = swarm.dial(addr);
-                        }
+                    bootnode_dialer.request(|peer| swarm.is_connected(peer), &banned_peers);
+                    // `bootstrap()` fails with `NoKnownPeers` on an empty routing table; the
+                    // event-driven trigger after the first bootnode Identify covers that case.
+                    if kad_populated {
+                        let _ = swarm.behaviour_mut().kademlia.bootstrap();
                     }
-                    let _ = swarm.behaviour_mut().kademlia.bootstrap();
                     swarm.behaviour_mut().kademlia.get_closest_peers(libp2p::PeerId::random());
                 }
                 let (next_backoff, base_delay) =
                     advance_kad_recovery_backoff(kad_recovery_backoff, connected, passive_allowed);
                 kad_recovery_backoff = next_backoff;
+                // Connected to a bootnode but Kademlia still empty: retry quickly until Identify
+                // populates it instead of waiting out the multi-second backoff.
+                let base_delay = if !kad_populated && connected > 0 {
+                    base_delay.min(KAD_EMPTY_RETRY)
+                } else {
+                    base_delay
+                };
                 let jitter_factor = 0.85 + (rand::random::<f64>() * 0.30);
                 let next_delay = Duration::from_secs_f64(base_delay.as_secs_f64() * jitter_factor);
                 kad_recovery_sleep
@@ -371,6 +453,10 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     NetworkCommand::RecordPeerPoolStatus { peer, pool_open } => {
                         build_hash_state.record_peer_pool_status(peer, pool_open);
                     }
+                    #[cfg(test)]
+                    NetworkCommand::IsPowVerified { peer, response } => {
+                        let _ = response.send(pow_verified_peers.contains(&peer));
+                    }
                     NetworkCommand::ConnectPlacementPeer { peer, hints, response } => {
                         if banned_peers.contains(&peer)
                             || (config.mode == crate::config::NetworkMode::FriendsOnly && !trusted_peers.contains(&peer)) {
@@ -398,6 +484,10 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             && banned_peers.contains(&peer_id)
                         {
                             let _ = response.send(Err(NetworkError::Dial("Peer is banned".into())));
+                        } else if !ip_gate.allows_addr(&addr, Instant::now()) {
+                            let _ = response.send(Err(NetworkError::Dial(
+                                "Address family is unreachable from this host".into(),
+                            )));
                         } else {
                             handle_command(&mut swarm, NetworkCommand::Dial { addr, response }, &mut pending);
                         }
@@ -515,10 +605,13 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         warn!(listener_id = ?listener_id, error = %error, "IPv4 listener failed");
                     } else if let Some(relay_peer) = relay_listeners.remove(listener_id) {
                         failed_relay_peers.insert(relay_peer, Instant::now() + Duration::from_secs(60));
+                        if !bootnode_peers.contains(&relay_peer) {
+                            swarm.behaviour().keep_alive.unpin(&relay_peer);
+                        }
                         if !relay_listeners.values().any(|p| p == &relay_peer) {
                             headroom.remove_relay_reservation(&relay_peer);
                         }
-                        tracing::debug!(relay_peer = %relay_peer, error = %error, "Relay listener failed");
+                        warn!(relay_peer = %relay_peer, error = ?error, "Relay reservation listener failed");
                     }
                 }
                 if let libp2p::swarm::SwarmEvent::ListenerClosed {
@@ -531,10 +624,13 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     ipv6_listeners.remove(listener_id);
                     if let Some(relay_peer) = relay_listeners.remove(listener_id) {
                         failed_relay_peers.insert(relay_peer, Instant::now() + Duration::from_secs(60));
+                        if !bootnode_peers.contains(&relay_peer) {
+                            swarm.behaviour().keep_alive.unpin(&relay_peer);
+                        }
                         if !relay_listeners.values().any(|p| p == &relay_peer) {
                             headroom.remove_relay_reservation(&relay_peer);
                         }
-                        tracing::debug!(relay_peer = %relay_peer, reason = ?reason, "Relay circuit listener closed");
+                        info!(relay_peer = %relay_peer, reason = ?reason, "Relay reservation listener closed");
                     }
                 }
                 let allow_auto_loopback = config.allow_local_peers.is_none()
@@ -551,6 +647,19 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 } = &event
                 {
                     placements.streams.note_connection();
+                    if endpoint.is_dialer() {
+                        ip_gate.note_dial_result(
+                            endpoint.get_remote_address(),
+                            true,
+                            false,
+                            Instant::now(),
+                        );
+                    }
+                    relay_directory.note_connection(
+                        *peer_id,
+                        endpoint.get_remote_address(),
+                        endpoint.is_dialer(),
+                    );
                     if allowed_peer(peer_id) {
                         if let Err(subnet) = inbound_subnet_guard.admit_or_reject(
                             *peer_id,
@@ -615,8 +724,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                                 &mut headroom,
                                 &mut relay_listeners,
                                 &mut failed_relay_peers,
-                                &bootnode_peers,
-                                &banned_peers,
+                                relay_policy!(),
                             );
                         }
                         prune_headroom(
@@ -628,6 +736,21 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             &trusted_peers,
                             &bootnode_peers,
                         );
+                    }
+                }
+                if let libp2p::swarm::SwarmEvent::OutgoingConnectionError { error, .. } = &event {
+                    for (addr, hard) in ip_family::classify_dial_error(error) {
+                        if let Some(family) =
+                            ip_gate.note_dial_result(&addr, false, hard, Instant::now())
+                        {
+                            warn!(
+                                family = family.label(),
+                                addr = %addr,
+                                hard_failure = hard,
+                                "Direct dials over this IP family keep failing while the other family works; suppressing them (re-probe in 15-30 min) and preferring /p2p-circuit relays"
+                            );
+                            purge_kad_family(&mut swarm, family);
+                        }
                     }
                 }
                 routes.event(&mut swarm, &event, allowed_peer);
@@ -661,6 +784,10 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         pending_inbound_streams.retain(|(p, _, _)| p != peer_id);
                         placements.disconnect(*peer_id);
                         relay_listeners.retain(|_, p| p != peer_id);
+                        relay_directory.forget(peer_id);
+                        if !bootnode_peers.contains(peer_id) {
+                            swarm.behaviour().keep_alive.unpin(peer_id);
+                        }
                         headroom.remove_relay_reservation(peer_id);
                         if !nat_hysteresis.is_bootstrap()
                             && nat_hysteresis.effective_status()
@@ -672,8 +799,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                                 &mut headroom,
                                 &mut relay_listeners,
                                 &mut failed_relay_peers,
-                                &bootnode_peers,
-                                &banned_peers,
+                                relay_policy!(),
                             );
                         }
                     }
@@ -719,13 +845,20 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             &mut headroom,
                             &mut relay_listeners,
                             &mut failed_relay_peers,
-                            &bootnode_peers,
-                            &banned_peers,
+                            relay_policy!(),
                         );
                     } else {
                         headroom.set_nat_private(false);
                     }
                     continue;
+                }
+                let mut identify_from: Option<PeerId> = None;
+                if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(
+                    identify::Event::Received { peer_id, info, .. },
+                )) = &event
+                {
+                    relay_directory.note_identify(*peer_id, info);
+                    identify_from = Some(*peer_id);
                 }
                 if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
                     relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
@@ -770,6 +903,36 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 };
 
                 handle_swarm_event(&mut swarm, event, &mut ctx);
+                if identify_from.is_some() {
+                    // Event-driven bootstrap: the first Identify from any peer (normally a
+                    // bootnode) populates Kademlia, so bootstrap right away rather than waiting
+                    // for a fixed timer that races DNS/dial latency and fails with `NoKnownPeers`.
+                    if !kad_bootstrapped && kad_has_peers(&mut swarm) {
+                        match swarm.behaviour_mut().kademlia.bootstrap() {
+                            Ok(_) => {
+                                kad_bootstrapped = true;
+                                info!("Kademlia bootstrap started after first Identify exchange");
+                            }
+                            Err(error) => {
+                                tracing::debug!(error = ?error, "Kademlia bootstrap deferred");
+                            }
+                        }
+                    }
+                    // Relay capability is only known after Identify: retry the reservation now.
+                    if !nat_hysteresis.is_bootstrap()
+                        && nat_hysteresis.effective_status()
+                            == crate::network::events::EffectiveNatStatus::Private
+                    {
+                        headroom.set_nat_private(true);
+                        try_reserve_relay(
+                            &mut swarm,
+                            &mut headroom,
+                            &mut relay_listeners,
+                            &mut failed_relay_peers,
+                            relay_policy!(),
+                        );
+                    }
+                }
                 unverified_connected_at.retain(|peer, _| !pow_verified_peers.contains(peer));
                 if !pending_inbound_streams.is_empty()
                     && let Some(host) = &placements.host

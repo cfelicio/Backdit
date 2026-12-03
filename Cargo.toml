@@ -1,6 +1,6 @@
 [package]
 name = "backdit"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Encrypted, tokenless peer-to-peer offsite backup storage daemon"
@@ -127,6 +127,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[profile.release]
+strip = "symbols"
 
 [profile.test]
 opt-level = 1

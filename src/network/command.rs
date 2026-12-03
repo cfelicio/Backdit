@@ -97,6 +97,11 @@ pub enum NetworkCommand {
         peer: PeerId,
         pool_open: Option<bool>,
     },
+    #[cfg(test)]
+    IsPowVerified {
+        peer: PeerId,
+        response: oneshot::Sender<bool>,
+    },
     PlacementAddresses {
         peer: PeerId,
         response: oneshot::Sender<Vec<String>>,

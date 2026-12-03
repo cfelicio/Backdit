@@ -12,11 +12,14 @@ mod error;
 mod events;
 mod handle;
 pub mod headroom;
+pub mod ip_family;
 mod placement_routes;
 mod placement_runtime;
 mod placement_streams;
 pub mod pow;
 pub mod protocol;
+mod relay_addr;
+mod support_behaviours;
 
 #[cfg(test)]
 mod tests;

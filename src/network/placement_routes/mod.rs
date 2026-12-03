@@ -371,6 +371,12 @@ impl PlacementRoutes {
         if self.pending_dials.len() >= MAX_FLIGHTS {
             return Err(NetworkError::ResourceUnavailable);
         }
+        // Skip global addresses of an IP family this host cannot route (or that keeps failing
+        // while the other family works): they only burn the full transport dial timeout.
+        // /p2p-circuit addresses are judged by their relay hop, never the destination family.
+        let addresses = super::ip_family::global()
+            .filter_dial_addrs(addresses, Instant::now())
+            .addrs;
         let options = DialOpts::peer_id(peer)
             // An independently active dial may succeed for these waiters too.
             // Do not reject just because a behaviour already began dialing.

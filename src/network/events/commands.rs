@@ -1,5 +1,6 @@
 use super::handlers::{
-    handle_autonat_event, handle_identify_event, handle_kademlia_event, handle_upnp_event,
+    handle_autonat_event, handle_autonat_v2_event, handle_identify_event, handle_kademlia_event,
+    handle_upnp_event, log_external_addresses,
 };
 use super::*;
 
@@ -95,6 +96,10 @@ pub fn handle_command(
         }
         NetworkCommand::GetZeroStoragePeers { response } => {
             let _ = response.send(HashSet::new());
+        }
+        #[cfg(test)]
+        NetworkCommand::IsPowVerified { response, .. } => {
+            let _ = response.send(false);
         }
         NetworkCommand::GetPoolClosedPeers { response } => {
             let _ = response.send(HashSet::new());
@@ -214,7 +219,30 @@ pub fn handle_swarm_event(
     let workers = ctx.workers.clone();
     match event {
         SwarmEvent::NewListenAddr { address, .. } => {
-            info!("Listening on {}", address);
+            if address
+                .iter()
+                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+            {
+                info!(circuit_addr = %address, "Advertising relay circuit address (reachable via relay)");
+            } else {
+                info!("Listening on {}", address);
+                // Publish global unicast listen addresses (e.g., global IPv6 on dual-stack VMs)
+                // as candidates so AutoNAT v2 probes them independently of IPv4.
+                if crate::network::address_hygiene::is_routable_external_addr(&address) {
+                    swarm.behaviour_mut().candidate_injector.push(address);
+                }
+            }
+        }
+        SwarmEvent::ExternalAddrConfirmed { address } => {
+            info!(external_addr = %address, "External address confirmed");
+            log_external_addresses(swarm, "external_addr_confirmed");
+        }
+        SwarmEvent::ExternalAddrExpired { address } => {
+            // `ExternalAddrExpired` clears the swarm-side confirmation; drop our cached per-family
+            // state too so a stale confirmation cannot keep a dead family marked reachable.
+            ctx.nat_hysteresis.note_expired(&address);
+            info!(external_addr = %address, "External address expired");
+            log_external_addresses(swarm, "external_addr_expired");
         }
         SwarmEvent::Dialing {
             peer_id,
@@ -340,6 +368,9 @@ pub fn handle_swarm_event(
         SwarmEvent::Behaviour(BackditBehaviourEvent::Autonat(event)) => {
             handle_autonat_event(swarm, event, ctx);
         }
+        SwarmEvent::Behaviour(BackditBehaviourEvent::AutonatV2Client(event)) => {
+            handle_autonat_v2_event(swarm, event, ctx);
+        }
         SwarmEvent::Behaviour(BackditBehaviourEvent::Upnp(event)) => {
             handle_upnp_event(swarm, event, ctx);
         }
@@ -352,10 +383,10 @@ pub fn handle_swarm_event(
                 );
             }
             Err(error) => {
-                debug!(
+                warn!(
                     peer_id = %event.remote_peer_id,
-                    error = %error,
-                    "Direct connection upgrade through relay (DCUtR) did not complete"
+                    error = ?error,
+                    "Direct connection upgrade through relay (DCUtR) failed; staying on relayed connection"
                 );
             }
         },
@@ -378,11 +409,11 @@ pub fn handle_swarm_event(
                 limit,
             } => {
                 metrics::inc_relay_connection();
-                debug!(relay_peer = %relay_peer_id, limit = ?limit, "Outbound Circuit Relay v2 circuit established");
+                info!(relay_peer = %relay_peer_id, limit = ?limit, "Outbound Circuit Relay v2 circuit established");
             }
             relay::client::Event::InboundCircuitEstablished { src_peer_id, limit } => {
                 metrics::inc_relay_connection();
-                debug!(src_peer = %src_peer_id, limit = ?limit, "Inbound Circuit Relay v2 circuit established");
+                info!(src_peer = %src_peer_id, limit = ?limit, "Inbound Circuit Relay v2 circuit established");
             }
         },
         SwarmEvent::Behaviour(BackditBehaviourEvent::RelayServer(event)) => match event {

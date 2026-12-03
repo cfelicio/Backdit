@@ -4,6 +4,23 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-03
+
+### Fixed
+- **CLI `Database already open. Cannot acquire lock.` while the daemon runs:** `backdit put`, `get`, `repair`, and `file delete` no longer open the metadata database or start a second network runtime unless `--direct` is passed (now also accepted by `get`, `repair`, and `file delete`). Without it they delegate to the running daemon's local HTTP API (`upload-local`, `download-local`, `repair`, `DELETE files/{id}`) using the API token, and follow the queued transfer to completion. With no reachable daemon they fail with a hint to run `backdit daemon` or use `--direct`; `--direct` and `recovery export` now map the lock error to an actionable message.
+- **Circuit Relay v2 client reservations & IPv4/IPv6 family gating:**
+  - Fixed Circuit Relay v2 reservation addresses (`src/network/relay_addr.rs`) to include the relay's dialable transport multiaddr (`/ip4|ip6/.../p2p/<relay>/p2p-circuit`) instead of bare `/p2p/<relay>/p2p-circuit` (which `libp2p::relay::client` rejected with `MissingRelayAddr`), and added relay/NAT utility behaviours (`src/network/support_behaviours.rs`) and transport test coverage.
+  - Added `IpFamilyGate` (`src/network/ip_family.rs`) to detect local global IPv4/IPv6 routability and dynamically filter unreachable global address families on dial sites, avoiding 5s QUIC/DNS timeouts on IPv4-only or IPv6-only hosts while preserving LAN/RFC1918/ULA and `/p2p-circuit` routes.
+- **Linux release binary compatibility (`glibc <= 2.31`) & stripping:**
+  - Moved Linux `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` release builds in `.github/workflows/release.yml` onto `buildpack-deps:bullseye` (Debian 11, **glibc 2.31**) so prebuilt Linux binaries run on Debian 11/12/13, Ubuntu 20.04/22.04/24.04+, and RHEL/Rocky/Alma 9+ without `GLIBC_2.38`/`2.39` errors.
+  - Added `[profile.release] strip = "symbols"` in `Cargo.toml` so release binaries are stripped and smaller while dev/test builds remain unstripped.
+  - Added a post-build CI verification gate in `.github/workflows/release.yml` that fails if any `GLIBC_*` requirement exceeds `2.31`, verifies `file` reports `stripped`, and logs uncompressed and `.tar.gz` sizes.
+- **CI test reliability (`placement_routing_tests`):** Updated `wait_observed_route` in `src/network/placement_routing_tests.rs` to wait for `Identify` + PoW + Kademlia insertion (`NetworkHandle::is_pow_verified`) in addition to `ConnectionEstablished`, eliminating the stale-hint Kademlia race on loaded CI runners.
+
+### Changed
+- **P2P clock-skew tolerance (`60s -> 120s`):** Raised `MAX_FUTURE_SKEW` / `CHALLENGE_MAX_FUTURE_SKEW` / cached discovery challenge tolerance from `60s` to `120s` (symmetric ±2 minutes with `REQUEST_TTL`) across `src/network/protocol/wire/mod.rs`, `src/storage/sealing.rs`, and `src/network/protocol/client/mod.rs`.
+- **Documentation sync:** Updated version headers, `/healthz` examples, and Linux `glibc 2.31+` compatibility notes across `README.md`, `CITATION.cff`, `docs/ARCHITECTURE.md`, `docs/BOOTNODE_HOSTING.md`, `docs/QUICKSTART.md`, `docs/TESTING.md`, and `docs/THREAT_MODEL.md` to `v0.1.9`.
+
 ## [0.1.8] - 2026-12-02
 
 ### Fixed

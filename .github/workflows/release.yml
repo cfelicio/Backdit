@@ -17,6 +17,137 @@ on:
         type: string
 
 jobs:
+  build-cli-linux:
+    name: Build Binary (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    # Debian 11 (Bullseye) provides a real GNU toolchain linked against glibc 2.31
+    # (covering Debian 11/12/13, Ubuntu 20.04/22.04/24.04+, RHEL/Rocky 9+) while
+    # staying 100% compatible with native C/ASM crates (aws-lc-sys, zstd-sys, blake3).
+    container:
+      image: buildpack-deps:bullseye
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            target: x86_64-unknown-linux-gnu
+            binary: backdit
+            archive: backdit-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
+            cross: false
+          - name: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            binary: backdit
+            archive: backdit-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz
+            cross: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Embedded Web UI
+        run: npm ci && npm run build
+        working-directory: web
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Generate THIRD_PARTY_NOTICES.txt
+        shell: bash
+        run: cargo deny list --layout crate > THIRD_PARTY_NOTICES.txt
+
+      - name: Set build provenance
+        shell: bash
+        run: |
+          echo "BACKDIT_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
+          echo "BACKDIT_BUILD_BRANCH=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          echo "BACKDIT_BUILD_DIRTY=false" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+
+      - name: Install Linux verification & cross-compilation tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          PKGS=(file)
+          if [[ "${{ matrix.cross }}" == "true" && "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
+            PKGS+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross)
+          fi
+          apt-get install -y --no-install-recommends "${PKGS[@]}"
+
+      - name: Build binary (native)
+        if: "!matrix.cross"
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build binary (cross)
+        if: matrix.cross
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify glibc ceiling (<= 2.31) and stripped binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          MAX_GLIBC="2.31"
+
+          echo "=== file ==="
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          if echo "$FILE_OUT" | grep -qi "not stripped"; then
+            echo "ERROR: release binary is not stripped!" >&2
+            exit 1
+          fi
+          if ! echo "$FILE_OUT" | grep -qi "stripped"; then
+            echo "ERROR: could not confirm stripped status in file output!" >&2
+            exit 1
+          fi
+
+          echo "=== GLIBC version requirements ==="
+          VERSIONS="$(readelf --version-info "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu || true)"
+          echo "$VERSIONS"
+          if [[ -z "$VERSIONS" ]]; then
+            echo "ERROR: no GLIBC version symbols found in $BIN" >&2
+            exit 1
+          fi
+          HIGHEST="$(echo "$VERSIONS" | tail -n1)"
+          echo "Highest required GLIBC: $HIGHEST (ceiling: $MAX_GLIBC)"
+          if [[ "$(printf '%s\n%s\n' "$MAX_GLIBC" "$HIGHEST" | sort -V | tail -n1)" != "$MAX_GLIBC" ]]; then
+            echo "ERROR: $BIN requires GLIBC_$HIGHEST which exceeds ceiling GLIBC_$MAX_GLIBC!" >&2
+            exit 1
+          fi
+
+      - name: Package archive (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-stage
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist-stage/${{ matrix.binary }}"
+          cp THIRD_PARTY_NOTICES.txt dist-stage/THIRD_PARTY_NOTICES.txt
+          tar -C dist-stage -czf "dist-stage/${{ matrix.archive }}" "${{ matrix.binary }}" THIRD_PARTY_NOTICES.txt
+          echo "=== Artifact sizes ==="
+          ls -lh "dist-stage/${{ matrix.binary }}" "dist-stage/${{ matrix.archive }}"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backdit-archive-${{ matrix.name }}
+          path: dist-stage/${{ matrix.archive }}
+
   build-cli:
     name: Build Binary (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -24,33 +155,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            binary: backdit
-            archive: backdit-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
-            cross: false
-            windows: false
-          - name: linux-arm64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            binary: backdit
-            archive: backdit-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz
-            cross: true
-            windows: false
           - name: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: backdit.exe
             archive: backdit-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip
-            cross: false
             windows: true
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             binary: backdit
             archive: backdit-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz
-            cross: false
             windows: false
 
     steps:
@@ -88,20 +203,7 @@ jobs:
           echo "BACKDIT_BUILD_DIRTY=false" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
 
-      - name: Install cross-compilation tools
-        if: matrix.cross && matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-
-      - name: Build binary (native)
-        if: "!matrix.cross"
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Build binary (cross)
-        if: matrix.cross
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      - name: Build binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
@@ -112,6 +214,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist-stage/${{ matrix.binary }}"
           cp THIRD_PARTY_NOTICES.txt dist-stage/THIRD_PARTY_NOTICES.txt
           tar -C dist-stage -czf "dist-stage/${{ matrix.archive }}" "${{ matrix.binary }}" THIRD_PARTY_NOTICES.txt
+          ls -lh "dist-stage/${{ matrix.binary }}" "dist-stage/${{ matrix.archive }}"
 
       - name: Package archive (Windows)
         if: matrix.windows
@@ -130,7 +233,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: [build-cli]
+    needs: [build-cli-linux, build-cli]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
 
@@ -166,7 +269,7 @@ jobs:
 
   build-docker:
     name: Build and Publish Docker Image
-    needs: [build-cli]
+    needs: [build-cli-linux, build-cli]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
 

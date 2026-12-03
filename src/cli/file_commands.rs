@@ -1,4 +1,8 @@
-//! File commands: put, get, repair.
+//! File commands: put, get, repair, file delete.
+//!
+//! Without `--direct` every command is delegated to the running daemon over its local
+//! HTTP API (see [`super::daemon_delegate`]) and never opens the metadata database,
+//! which the daemon locks exclusively. `--direct` runs the operation in-process.
 
 use std::path::PathBuf;
 
@@ -6,12 +10,16 @@ use backdit::config::BackditConfig;
 use backdit::identity;
 use backdit::network::start_network_runtime;
 
-use super::helpers::{build_owned_store, format_bytes};
+use super::daemon_delegate;
+use super::helpers::{build_owned_store, format_bytes, map_db_lock_error};
 
 /// Run the put (upload) command.
 pub fn run_put(file: PathBuf, direct: bool) -> anyhow::Result<()> {
     if !file.exists() {
         anyhow::bail!("File not found: {}", file.display());
+    }
+    if !direct {
+        return daemon_delegate::put(&file);
     }
 
     let file_size = std::fs::metadata(&file)?.len();
@@ -36,7 +44,8 @@ pub fn run_put(file: PathBuf, direct: bool) -> anyhow::Result<()> {
 
     // Create tokio runtime
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async { upload_file(config, bundle, file, direct).await })?;
+    rt.block_on(async { upload_file(config, bundle, file, direct).await })
+        .map_err(|e| map_db_lock_error(e, true))?;
 
     Ok(())
 }
@@ -134,13 +143,16 @@ async fn upload_file(
 }
 
 /// Run the get (download) command.
-pub fn run_get(file_id: String, output: PathBuf) -> anyhow::Result<()> {
+pub fn run_get(file_id: String, output: PathBuf, direct: bool) -> anyhow::Result<()> {
     tracing::info!("📥 Downloading: {}", file_id);
     tracing::info!("   Output: {}", output.display());
     tracing::info!("");
 
     // Parse UUID
     let uuid: uuid::Uuid = file_id.parse()?;
+    if !direct {
+        return daemon_delegate::get(uuid, &output);
+    }
 
     // Load configuration
     let config = BackditConfig::load()?;
@@ -150,7 +162,8 @@ pub fn run_get(file_id: String, output: PathBuf) -> anyhow::Result<()> {
 
     // Create tokio runtime
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async { download_file(config, bundle, uuid, output).await })?;
+    rt.block_on(async { download_file(config, bundle, uuid, output).await })
+        .map_err(|e| map_db_lock_error(e, true))?;
 
     Ok(())
 }
@@ -236,12 +249,15 @@ async fn download_file(
 }
 
 /// Run the repair command.
-pub fn run_repair(file_id: String) -> anyhow::Result<()> {
+pub fn run_repair(file_id: String, direct: bool) -> anyhow::Result<()> {
     tracing::info!("🔧 Repairing file: {}", file_id);
     tracing::info!("");
 
     // Parse UUID
     let uuid: uuid::Uuid = file_id.parse()?;
+    if !direct {
+        return daemon_delegate::repair(uuid);
+    }
 
     // Load configuration
     let config = BackditConfig::load()?;
@@ -251,7 +267,8 @@ pub fn run_repair(file_id: String) -> anyhow::Result<()> {
 
     // Create tokio runtime
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async { repair_file_async(config, bundle, uuid).await })?;
+    rt.block_on(async { repair_file_async(config, bundle, uuid).await })
+        .map_err(|e| map_db_lock_error(e, true))?;
 
     Ok(())
 }
@@ -394,17 +411,29 @@ pub enum FileAction {
     Delete {
         /// File ID (UUID)
         file_id: String,
+
+        /// Direct mode: operate in-process instead of through the running daemon.
+        /// Fails while a daemon holds the metadata database.
+        #[arg(long, short = 'd')]
+        direct: bool,
     },
 }
 
 pub fn run_file_action(action: FileAction) -> anyhow::Result<()> {
     match action {
-        FileAction::Delete { file_id } => run_file_delete(file_id),
+        FileAction::Delete { file_id, direct } => run_file_delete(file_id, direct),
     }
 }
 
-fn run_file_delete(file_id_str: String) -> anyhow::Result<()> {
+fn run_file_delete(file_id_str: String, direct: bool) -> anyhow::Result<()> {
     let file_id: uuid::Uuid = file_id_str.parse()?;
+    if !direct {
+        return daemon_delegate::delete(file_id);
+    }
+    run_file_delete_direct(file_id).map_err(|e| map_db_lock_error(e, true))
+}
+
+fn run_file_delete_direct(file_id: uuid::Uuid) -> anyhow::Result<()> {
     let config = BackditConfig::load()?;
     let bundle = identity::IdentityBundle::load(&backdit::paths::try_identity_bundle_path()?)?;
     let rt = tokio::runtime::Runtime::new()?;

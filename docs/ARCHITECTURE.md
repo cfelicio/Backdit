@@ -1,6 +1,6 @@
-# Backdit Architecture (`v0.1.8`)
+# Backdit Architecture (`v0.1.9`)
 
-Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.8` architecture directly against `src/`.
+Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.9` architecture directly against `src/`.
 
 ---
 
@@ -49,7 +49,7 @@ To avoid per-file `8+6` placement overhead for thousands of small files, batch u
 - Up to `MAX_PACK_MEMBERS = 256` files per pack (`48`-byte header + contiguous member slices + encrypted `PackIndex`).
 - Packs are uploaded as a single physical `FileStorage::PackData` object (`8+6`), while individual files retain logical `FileManifest` entries (`FileStorage::Packed`) referencing their byte range inside the pack.
 
-### 2.3 Explicit Storage Semantics (`v0.1.8`)
+### 2.3 Explicit Storage Semantics (`v0.1.9`)
 Backdit is an explicit offsite object store:
 - No filesystem watcher or live background folder sync.
 - No built-in snapshot history, soft-delete trash, or cross-file deduplication.

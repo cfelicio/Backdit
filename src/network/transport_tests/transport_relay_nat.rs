@@ -7,26 +7,31 @@ async fn test_relay_server_enforces_signaling_only_circuit_byte_and_duration_cap
     };
     use crate::network::headroom::{ConnectionHeadroom, IDLE_PRUNE_GRACE, Watermarks};
 
-    // 1. Verify strict signaling-only relay server caps.
+    // 1. Verify relay server caps: roomy enough for Symmetric-NAT peers that cannot hole-punch
+    //    (placement RPCs / modest transfers over the circuit), yet still bounded.
     let relay_cfg = build_relay_server_config();
+    assert_eq!(relay_cfg.max_circuit_bytes, RELAY_MAX_CIRCUIT_BYTES);
     assert!(
-        relay_cfg.max_circuit_bytes <= 256 * 1024
-            && relay_cfg.max_circuit_bytes == RELAY_MAX_CIRCUIT_BYTES,
-        "relay max_circuit_bytes exceeded 256 KiB signaling ceiling: {}",
+        relay_cfg.max_circuit_bytes >= 16 * 1024 * 1024
+            && relay_cfg.max_circuit_bytes <= 1024 * 1024 * 1024,
+        "relay max_circuit_bytes must allow modest transfers without being unbounded: {}",
         relay_cfg.max_circuit_bytes
     );
+    assert_eq!(
+        relay_cfg.max_circuit_duration,
+        Duration::from_secs(RELAY_MAX_CIRCUIT_DURATION_SECS)
+    );
     assert!(
-        relay_cfg.max_circuit_duration <= Duration::from_secs(120)
-            && relay_cfg.max_circuit_duration
-                == Duration::from_secs(RELAY_MAX_CIRCUIT_DURATION_SECS),
-        "relay max_circuit_duration exceeded 120s signaling ceiling: {:?}",
+        relay_cfg.max_circuit_duration >= Duration::from_secs(5 * 60)
+            && relay_cfg.max_circuit_duration <= Duration::from_secs(60 * 60),
+        "relay max_circuit_duration out of range: {:?}",
         relay_cfg.max_circuit_duration
     );
+    assert_eq!(relay_cfg.reservation_duration, Duration::from_secs(60 * 60));
     assert!((128..=256).contains(&relay_cfg.max_reservations));
     assert_eq!(relay_cfg.max_reservations_per_peer, 2);
     assert_eq!(relay_cfg.max_circuits, 64);
-    assert_eq!(relay_cfg.max_circuits_per_peer, 2);
-
+    assert_eq!(relay_cfg.max_circuits_per_peer, 4);
     // 2. Verify profile defaults + swarm relay_server toggle.
     let desktop_cfg = NetworkConfig::default();
     assert!(desktop_cfg.enable_ipv6);
@@ -183,7 +188,7 @@ async fn test_relay_server_enforces_signaling_only_circuit_byte_and_duration_cap
                             relay::client::Event::ReservationReqAccepted { relay_peer_id: rp, limit, .. }
                         )) => {
                             assert_eq!(rp, relay_peer_id);
-                            let limit = limit.expect("relay must advertise strict signaling limits");
+                            let limit = limit.expect("relay must advertise circuit limits");
                             assert_eq!(limit.data_in_bytes(), Some(RELAY_MAX_CIRCUIT_BYTES));
                             assert_eq!(limit.duration(), Some(Duration::from_secs(RELAY_MAX_CIRCUIT_DURATION_SECS)));
                             reserved = true;
@@ -198,6 +203,145 @@ async fn test_relay_server_enforces_signaling_only_circuit_byte_and_duration_cap
     .unwrap();
 }
 
+/// A NAT'd (private) peer must build a *full* relay transport address from Identify data,
+/// acquire a Circuit Relay v2 reservation, and advertise the resulting `/p2p-circuit` address.
+/// The pre-fix code passed a bare `/p2p/<relay>/p2p-circuit`, which the relay client transport
+/// rejects locally (`MissingRelayAddr`) before any packet leaves the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_private_peer_acquires_and_advertises_circuit_reservation() {
+    use super::setup::{RelayPolicy, try_reserve_relay};
+    use crate::config::{NetworkConfig, NetworkProfile};
+    use crate::network::headroom::ConnectionHeadroom;
+    use crate::network::relay_addr::RelayDirectory;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut relay_swarm = build_swarm_with_upnp(
+            libp2p::identity::Keypair::generate_ed25519(),
+            &NetworkConfig {
+                profile: NetworkProfile::Bootstrap,
+                enable_ipv6: false,
+                pow_difficulty: 8,
+                ..NetworkConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        let mut client = build_swarm_with_upnp(
+            libp2p::identity::Keypair::generate_ed25519(),
+            &NetworkConfig {
+                enable_ipv6: false,
+                pow_difficulty: 8,
+                ..NetworkConfig::default()
+            },
+            false,
+        )
+        .unwrap();
+        let relay_peer = *relay_swarm.local_peer_id();
+        let client_peer = *client.local_peer_id();
+
+        let listen_id = relay_swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let relay_addr = loop {
+            if let SwarmEvent::NewListenAddr {
+                listener_id,
+                address,
+            } = relay_swarm.select_next_some().await
+                && listener_id == listen_id
+            {
+                break address;
+            }
+        };
+        let relay_port = relay_addr
+            .iter()
+            .find_map(|p| match p {
+                Protocol::Tcp(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        // Circuit Relay v2 servers only accept reservations once they have a global address.
+        relay_swarm.add_external_address(format!("/ip4/203.0.113.10/tcp/{relay_port}").parse().unwrap());
+        client
+            .dial(relay_addr.clone().with(Protocol::P2p(relay_peer)))
+            .unwrap();
+
+        let mut directory = RelayDirectory::default();
+        let mut headroom = ConnectionHeadroom::default();
+        let mut relay_listeners = std::collections::HashMap::new();
+        let mut failed_relay_peers = std::collections::HashMap::new();
+        let bootnodes = HashSet::from([relay_peer]);
+        let banned = HashSet::new();
+
+        let mut reserved = false;
+        let mut client_circuit_addr: Option<Multiaddr> = None;
+        let mut relay_learned_circuit_addr = false;
+        while !(reserved && client_circuit_addr.is_some() && relay_learned_circuit_addr) {
+            tokio::select! {
+                ev = relay_swarm.select_next_some() => {
+                    if let SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(
+                        identify::Event::Received { peer_id, info, .. },
+                    )) = ev
+                        && peer_id == client_peer
+                        && info.listen_addrs.iter().any(|a| {
+                            a.iter().any(|p| p == Protocol::P2pCircuit)
+                                && a.to_string().contains(&relay_peer.to_string())
+                        })
+                    {
+                        relay_learned_circuit_addr = true;
+                    }
+                }
+                ev = client.select_next_some() => match ev {
+                    SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                        directory.note_connection(peer_id, endpoint.get_remote_address(), endpoint.is_dialer());
+                    }
+                    SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(
+                        identify::Event::Received { peer_id, info, .. },
+                    )) if peer_id == relay_peer => {
+                        directory.note_identify(peer_id, &info);
+                        try_reserve_relay(
+                            &mut client,
+                            &mut headroom,
+                            &mut relay_listeners,
+                            &mut failed_relay_peers,
+                            RelayPolicy {
+                                bootnode_peers: &bootnodes,
+                                banned_peers: &banned,
+                                relays: &directory,
+                                allow_local_addrs: true,
+                            },
+                        );
+                        assert!(
+                            !relay_listeners.is_empty(),
+                            "reservation request must be accepted locally (failed peers: {failed_relay_peers:?})"
+                        );
+                    }
+                    SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
+                        relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
+                    )) => {
+                        assert_eq!(relay_peer_id, relay_peer);
+                        reserved = true;
+                    }
+                    SwarmEvent::NewListenAddr { address, .. }
+                        if address.iter().any(|p| p == Protocol::P2pCircuit) =>
+                    {
+                        client_circuit_addr = Some(address);
+                    }
+                    _ => {}
+                },
+            }
+        }
+        let circuit = client_circuit_addr.unwrap();
+        assert!(
+            circuit
+                .to_string()
+                .ends_with(&format!("/p2p/{relay_peer}/p2p-circuit/p2p/{client_peer}")),
+            "advertised circuit address must name the relay and client: {circuit}"
+        );
+        assert!(client.listeners().any(|a| a == &circuit));
+    })
+    .await
+    .unwrap();
+}
 #[tokio::test]
 async fn test_standalone_bootstrap_with_empty_bootnodes_discovers_local_mesh() {
     tokio::time::timeout(Duration::from_secs(30), async {

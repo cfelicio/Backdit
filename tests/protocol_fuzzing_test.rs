@@ -336,18 +336,18 @@ async fn test_timestamp_window_and_clock_skew_fuzzing() {
         );
     }
 
-    // 2. Future skew request (within 60s allowed, > 60s rejected)
+    // 2. Future skew request (within 120s allowed, > 120s rejected)
     {
-        let within_skew_req = f.create_get_request(session, PlacementId::random(), now + 60);
+        let within_skew_req = f.create_get_request(session, PlacementId::random(), now + 120);
         assert!(
             within_skew_req.validate(now).is_ok(),
-            "Request within 60s future skew tolerance must pass validation"
+            "Request within 120s future skew tolerance must pass validation"
         );
-        let future_time = now + 61;
+        let future_time = now + 121;
         let future_req = f.create_get_request(session, PlacementId::random(), future_time);
         assert!(
             future_req.validate(now).is_err(),
-            "Request with future skew > 60s must fail validation at arrival time"
+            "Request with future skew > 120s must fail validation at arrival time"
         );
     }
 

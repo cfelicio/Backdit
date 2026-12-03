@@ -27,9 +27,13 @@ async fn wait_observed_route(observer: &Node, target: &Node) {
                 .placement_addresses(target.peer())
                 .await
                 .unwrap();
-            if routes
-                .iter()
-                .any(|address| address.starts_with(&target.address.to_string()))
+            // Wait for Identify + PoW + Kademlia routing insertion to complete, not just
+            // ConnectionEstablished, so Kademlia get_closest_peers sees the route reliably on CI.
+            let identified = observer.network.handle.is_pow_verified(target.peer()).await;
+            if identified
+                && routes
+                    .iter()
+                    .any(|address| address.starts_with(&target.address.to_string()))
             {
                 break;
             }
