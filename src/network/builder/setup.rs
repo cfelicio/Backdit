@@ -215,6 +215,49 @@ pub(in crate::network) fn try_migrate_bootnode_relay(
     }
 }
 
+/// Drops any active `/p2p-circuit` listener(s) and external circuit addresses associated with
+/// `dead_relay` (after `ListenerClosed`, `ListenerError`, or an Identify update that drops
+/// `/libp2p/circuit/relay/0.2.0/hop`), puts `dead_relay` on a short cooldown, and immediately
+/// requests a replacement reservation when `should_failover` is `true` (`PRIVATE` NAT mode).
+pub(in crate::network) fn drop_stale_relay_and_failover(
+    swarm: &mut Swarm<BackditBehaviour>,
+    headroom: &mut ConnectionHeadroom,
+    relay_listeners: &mut std::collections::HashMap<ListenerId, PeerId>,
+    failed_relay_peers: &mut std::collections::HashMap<PeerId, Instant>,
+    policy: RelayPolicy<'_>,
+    dead_relay: PeerId,
+    should_failover: bool,
+) {
+    let stale_lids: Vec<ListenerId> = relay_listeners
+        .iter()
+        .filter(|(_, peer)| **peer == dead_relay)
+        .map(|(lid, _)| *lid)
+        .collect();
+    for lid in stale_lids {
+        let _ = swarm.remove_listener(lid);
+        relay_listeners.remove(&lid);
+    }
+    let stale_external: Vec<Multiaddr> = swarm
+        .external_addresses()
+        .filter(|addr| {
+            addr.iter().any(|p| p == Protocol::P2pCircuit)
+                && crate::network::relay_addr::relay_peer_id(addr) == Some(dead_relay)
+        })
+        .cloned()
+        .collect();
+    for addr in stale_external {
+        swarm.remove_external_address(&addr);
+    }
+    failed_relay_peers.insert(dead_relay, Instant::now() + Duration::from_secs(60));
+    if !policy.bootnode_peers.contains(&dead_relay) {
+        swarm.behaviour().keep_alive.unpin(&dead_relay);
+    }
+    headroom.remove_relay_reservation(&dead_relay);
+    if should_failover {
+        try_reserve_relay(swarm, headroom, relay_listeners, failed_relay_peers, policy);
+    }
+}
+
 /// Drops any active bootnode relay reservations once a non-bootnode community relay reservation
 /// has been confirmed active via `ReservationReqAccepted`.
 pub(in crate::network) fn drop_bootnode_relays_after_migration(

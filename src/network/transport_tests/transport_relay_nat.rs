@@ -640,3 +640,369 @@ async fn test_bootnode_to_community_relay_migration_end_to_end() {
         "active community relay must be pinned in PinnedKeepAlive"
     );
 }
+
+/// Proves that a peer connected to a Desktop node BEFORE `set_public_enabled(true)` receives the
+/// Identify push advertising `/libp2p/circuit/relay/0.2.0/hop` and successfully establishes a
+/// Circuit Relay v2 reservation over that **existing** connection without reconnecting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_gated_relay_server_serves_hop_on_preexisting_connection_after_public_promotion() {
+    use crate::config::{NetworkConfig, NetworkProfile};
+    use crate::network::builder::setup::{RelayPolicy, try_reserve_relay};
+    use crate::network::headroom::ConnectionHeadroom;
+    use crate::network::relay_addr::RelayDirectory;
+    use futures::StreamExt;
+    use libp2p::core::transport::ListenerId;
+    use libp2p::swarm::SwarmEvent;
+
+    let desktop_kp = libp2p::identity::Keypair::generate_ed25519();
+    let desktop_peer = desktop_kp.public().to_peer_id();
+    let desktop_cfg = NetworkConfig {
+        profile: NetworkProfile::Desktop,
+        enable_ipv6: false,
+        pow_difficulty: 8,
+        allow_local_peers: Some(true),
+        ..NetworkConfig::default()
+    };
+    let mut desktop_swarm = build_swarm_with_upnp(desktop_kp, &desktop_cfg, false).unwrap();
+    assert!(!desktop_swarm.behaviour().relay_server.is_enabled());
+    desktop_swarm
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+
+    let client_kp = libp2p::identity::Keypair::generate_ed25519();
+    let client_cfg = NetworkConfig {
+        profile: NetworkProfile::Desktop,
+        enable_ipv6: false,
+        pow_difficulty: 8,
+        allow_local_peers: Some(true),
+        ..NetworkConfig::default()
+    };
+    let mut client_swarm = build_swarm_with_upnp(client_kp, &client_cfg, false).unwrap();
+
+    let desktop_addr = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } =
+                desktop_swarm.select_next_some().await
+            {
+                return address;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Connect client to desktop BEFORE desktop is promoted PUBLIC.
+    client_swarm
+        .dial(desktop_addr.clone().with(Protocol::P2p(desktop_peer)))
+        .unwrap();
+
+    let mut relay_dir = RelayDirectory::default();
+    let mut headroom = ConnectionHeadroom::default();
+    headroom.set_nat_private(true);
+    let mut relay_listeners: std::collections::HashMap<ListenerId, PeerId> = Default::default();
+    let mut failed_relay_peers: std::collections::HashMap<PeerId, Instant> = Default::default();
+    let bootnodes: HashSet<PeerId> = HashSet::new();
+    let banned: HashSet<PeerId> = HashSet::new();
+
+    let mut initial_conn_id = None;
+    let mut promoted = false;
+    let mut reserved_on_existing = false;
+    let mut closed_events = 0usize;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                _ = desktop_swarm.select_next_some() => {}
+                ev = client_swarm.select_next_some() => {
+                    match ev {
+                        SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. }
+                            if peer_id == desktop_peer =>
+                        {
+                            if initial_conn_id.is_none() {
+                                initial_conn_id = Some(connection_id);
+                            }
+                            relay_dir.note_connection(
+                                peer_id,
+                                endpoint.get_remote_address(),
+                                endpoint.is_dialer(),
+                            );
+                        }
+                        SwarmEvent::ConnectionClosed { peer_id, .. } if peer_id == desktop_peer => {
+                            closed_events += 1;
+                        }
+                        SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(
+                            libp2p::identify::Event::Received { peer_id, info, .. }
+                        )) if peer_id == desktop_peer => {
+                            relay_dir.note_identify(peer_id, &info);
+                            if !promoted {
+                                assert!(
+                                    !relay_dir.is_hop_capable(&desktop_peer),
+                                    "Desktop node must NOT advertise /hop before PUBLIC promotion"
+                                );
+                                // Promote desktop to PUBLIC on the existing connection without reconnecting.
+                                desktop_swarm.add_external_address(desktop_addr.clone());
+                                assert!(desktop_swarm.behaviour_mut().relay_server.set_public_enabled(true));
+                                let peers: Vec<PeerId> =
+                                    desktop_swarm.connected_peers().copied().collect();
+                                desktop_swarm.behaviour_mut().identify.push(peers);
+                                promoted = true;
+                            } else if relay_dir.is_hop_capable(&desktop_peer) {
+                                try_reserve_relay(
+                                    &mut client_swarm,
+                                    &mut headroom,
+                                    &mut relay_listeners,
+                                    &mut failed_relay_peers,
+                                    RelayPolicy {
+                                        bootnode_peers: &bootnodes,
+                                        banned_peers: &banned,
+                                        relays: &relay_dir,
+                                        allow_local_addrs: true,
+                                    },
+                                );
+                            }
+                        }
+                        SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
+                            libp2p::relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
+                        )) if relay_peer_id == desktop_peer => {
+                            reserved_on_existing = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("reservation on pre-existing connection after PUBLIC promotion timed out");
+
+    assert!(promoted);
+    assert!(reserved_on_existing);
+    assert_eq!(
+        closed_events, 0,
+        "client must reserve over the pre-existing connection without reconnecting"
+    );
+}
+
+/// Proves end-to-end failover when a PUBLIC community Desktop relay demotes `PUBLIC -> PRIVATE`:
+/// active reservation is torn down immediately and the private peer promptly reserves on a healthy
+/// fallback relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_community_relay_demotion_triggers_immediate_client_failover() {
+    use crate::config::{NetworkConfig, NetworkProfile};
+    use crate::network::builder::setup::{
+        RelayPolicy, drop_stale_relay_and_failover, try_reserve_relay,
+    };
+    use crate::network::headroom::ConnectionHeadroom;
+    use crate::network::relay_addr::RelayDirectory;
+    use futures::StreamExt;
+    use libp2p::core::transport::ListenerId;
+    use libp2p::swarm::SwarmEvent;
+
+    // 1. Healthy fallback relay (Bootstrap).
+    let fallback_kp = libp2p::identity::Keypair::generate_ed25519();
+    let fallback_peer = fallback_kp.public().to_peer_id();
+    let fallback_cfg = NetworkConfig {
+        profile: NetworkProfile::Bootstrap,
+        enable_ipv6: false,
+        pow_difficulty: 8,
+        allow_local_peers: Some(true),
+        ..NetworkConfig::default()
+    };
+    let mut fallback_swarm = build_swarm_with_upnp(fallback_kp, &fallback_cfg, false).unwrap();
+    fallback_swarm
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+
+    // 2. Community Desktop relay (starts PUBLIC, then demotes to PRIVATE).
+    let community_kp = libp2p::identity::Keypair::generate_ed25519();
+    let community_peer = community_kp.public().to_peer_id();
+    let community_cfg = NetworkConfig {
+        profile: NetworkProfile::Desktop,
+        enable_ipv6: false,
+        pow_difficulty: 8,
+        allow_local_peers: Some(true),
+        ..NetworkConfig::default()
+    };
+    let mut community_swarm = build_swarm_with_upnp(community_kp, &community_cfg, false).unwrap();
+    assert!(
+        community_swarm
+            .behaviour_mut()
+            .relay_server
+            .set_public_enabled(true)
+    );
+    community_swarm
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+
+    // 3. Private NAT'd peer.
+    let private_kp = libp2p::identity::Keypair::generate_ed25519();
+    let private_cfg = NetworkConfig {
+        profile: NetworkProfile::Desktop,
+        enable_ipv6: false,
+        pow_difficulty: 8,
+        allow_local_peers: Some(true),
+        ..NetworkConfig::default()
+    };
+    let mut private_swarm = build_swarm_with_upnp(private_kp, &private_cfg, false).unwrap();
+
+    let fallback_addr = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } =
+                fallback_swarm.select_next_some().await
+            {
+                fallback_swarm.add_external_address(address.clone());
+                return address;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let community_addr = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } =
+                community_swarm.select_next_some().await
+            {
+                community_swarm.add_external_address(address.clone());
+                return address;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut headroom = ConnectionHeadroom::default();
+    headroom.set_nat_private(true);
+    let mut relay_listeners: std::collections::HashMap<ListenerId, PeerId> = Default::default();
+    let mut failed_relay_peers: std::collections::HashMap<PeerId, Instant> = Default::default();
+    let mut relay_dir = RelayDirectory::default();
+    let bootnode_peers: HashSet<PeerId> = HashSet::from([fallback_peer]);
+    let banned_peers: HashSet<PeerId> = HashSet::new();
+
+    // Connect private peer to both community relay and fallback bootnode.
+    private_swarm
+        .dial(community_addr.clone().with(Protocol::P2p(community_peer)))
+        .unwrap();
+    private_swarm
+        .dial(fallback_addr.clone().with(Protocol::P2p(fallback_peer)))
+        .unwrap();
+
+    let mut community_reserved = false;
+    let mut demoted = false;
+    let mut failed_over_to_fallback = false;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                _ = fallback_swarm.select_next_some() => {}
+                _ = community_swarm.select_next_some() => {}
+                ev = private_swarm.select_next_some() => {
+                    match ev {
+                        SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                            relay_dir.note_connection(
+                                peer_id,
+                                endpoint.get_remote_address(),
+                                endpoint.is_dialer(),
+                            );
+                        }
+                        SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(
+                            libp2p::identify::Event::Received { peer_id, info, .. }
+                        )) => {
+                            relay_dir.note_identify(peer_id, &info);
+                            if relay_listeners.values().any(|p| *p == peer_id)
+                                && !relay_dir.is_hop_capable(&peer_id)
+                            {
+                                drop_stale_relay_and_failover(
+                                    &mut private_swarm,
+                                    &mut headroom,
+                                    &mut relay_listeners,
+                                    &mut failed_relay_peers,
+                                    RelayPolicy {
+                                        bootnode_peers: &bootnode_peers,
+                                        banned_peers: &banned_peers,
+                                        relays: &relay_dir,
+                                        allow_local_addrs: true,
+                                    },
+                                    peer_id,
+                                    true,
+                                );
+                            } else if !demoted
+                                && relay_dir.is_hop_capable(&community_peer)
+                                && relay_dir.is_hop_capable(&fallback_peer)
+                            {
+                                try_reserve_relay(
+                                    &mut private_swarm,
+                                    &mut headroom,
+                                    &mut relay_listeners,
+                                    &mut failed_relay_peers,
+                                    RelayPolicy {
+                                        bootnode_peers: &bootnode_peers,
+                                        banned_peers: &banned_peers,
+                                        relays: &relay_dir,
+                                        allow_local_addrs: true,
+                                    },
+                                );
+                            }
+                        }
+                        SwarmEvent::ListenerClosed { listener_id, .. } => {
+                            if let Some(dead_relay) = relay_listeners.remove(&listener_id) {
+                                drop_stale_relay_and_failover(
+                                    &mut private_swarm,
+                                    &mut headroom,
+                                    &mut relay_listeners,
+                                    &mut failed_relay_peers,
+                                    RelayPolicy {
+                                        bootnode_peers: &bootnode_peers,
+                                        banned_peers: &banned_peers,
+                                        relays: &relay_dir,
+                                        allow_local_addrs: true,
+                                    },
+                                    dead_relay,
+                                    true,
+                                );
+                            }
+                        }
+                        SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
+                            libp2p::relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
+                        )) => {
+                            headroom.add_relay_reservation(relay_peer_id);
+                            if relay_peer_id == community_peer && !demoted {
+                                community_reserved = true;
+                                demoted = true;
+                                // Demote community relay PUBLIC -> PRIVATE: must actively tear down
+                                // the client's reservation and push updated Identify.
+                                assert!(community_swarm
+                                    .behaviour_mut()
+                                    .relay_server
+                                    .set_public_enabled(false));
+                                let peers: Vec<PeerId> =
+                                    community_swarm.connected_peers().copied().collect();
+                                community_swarm.behaviour_mut().identify.push(peers);
+                            } else if relay_peer_id == fallback_peer && demoted {
+                                failed_over_to_fallback = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("community relay demotion failover timed out");
+
+    assert!(
+        community_reserved,
+        "must hold initial reservation on community relay"
+    );
+    assert!(
+        failed_over_to_fallback,
+        "must promptly fail over to healthy fallback relay"
+    );
+    assert_eq!(
+        relay_listeners.values().copied().collect::<Vec<_>>(),
+        vec![fallback_peer],
+        "dead community relay listener must be replaced by fallback relay"
+    );
+}

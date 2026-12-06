@@ -832,7 +832,9 @@ fn exact_peer_addresses(peer: PeerId, peers: &[kad::PeerInfo]) -> Vec<Multiaddr>
 }
 
 fn sanitize(peer: PeerId, address: &Multiaddr) -> Option<Multiaddr> {
-    if !super::address_hygiene::is_dialable_addr_with_policy(address, true) {
+    if !super::address_hygiene::is_dialable_addr_with_policy(address, true)
+        || super::address_hygiene::is_ephemeral_nat_udp_addr(address)
+    {
         return None;
     }
     let mut address = address.clone();

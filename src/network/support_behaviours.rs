@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
@@ -13,15 +14,21 @@ use libp2p::core::transport::ListenerId;
 use libp2p::core::upgrade::DeniedUpgrade;
 use libp2p::core::{Endpoint, Multiaddr, transport::PortUse};
 use libp2p::multiaddr::Protocol;
-use libp2p::swarm::behaviour::toggle::Toggle;
-use libp2p::swarm::handler::{ConnectionEvent, FullyNegotiatedInbound, FullyNegotiatedOutbound};
+use libp2p::swarm::derive_prelude::Either;
+use libp2p::swarm::handler::{
+    ConnectionEvent, FullyNegotiatedInbound, FullyNegotiatedOutbound, ListenUpgradeError,
+};
 use libp2p::swarm::{
-    ConnectionDenied, ConnectionHandlerEvent, ConnectionId, FromSwarm, NetworkBehaviour,
-    SubstreamProtocol, THandler, THandlerInEvent, THandlerOutEvent, ToSwarm,
+    CloseConnection, ConnectionDenied, ConnectionHandler, ConnectionHandlerEvent, ConnectionId,
+    FromSwarm, NetworkBehaviour, NotifyHandler, SubstreamProtocol, THandler, THandlerInEvent,
+    THandlerOutEvent, ToSwarm,
 };
 use libp2p::{PeerId, autonat, identify};
 
-use super::address_hygiene::{is_direct_routable_external_addr, is_valid_autonat_candidate};
+use super::address_hygiene::{
+    is_direct_routable_external_addr, is_ephemeral_nat_udp_addr, is_valid_autonat_candidate,
+    strip_trailing_p2p,
+};
 use super::ip_family;
 use super::relay_addr::{circuit_addr_rank, relay_peer_id};
 
@@ -310,9 +317,18 @@ impl FilteredIdentify {
         }
     }
 
+    /// Initiates an active Identify push to the specified connected peers (e.g. when dynamic
+    /// community relay `/hop` support is enabled or disabled).
+    pub fn push<I>(&mut self, peers: I)
+    where
+        I: IntoIterator<Item = PeerId>,
+    {
+        self.inner.push(peers);
+    }
+
     /// Filter a `ToSwarm::NewExternalAddrCandidate` emitted by `libp2p-identify`.
     pub fn should_forward_external_candidate(addr: &Multiaddr) -> bool {
-        is_direct_routable_external_addr(addr)
+        is_direct_routable_external_addr(addr) && !is_ephemeral_nat_udp_addr(addr)
     }
 
     fn allows_external_candidate(&self, addr: &Multiaddr) -> bool {
@@ -437,6 +453,15 @@ impl NetworkBehaviour for FilteredIdentify {
                     "FilteredIdentify suppressed ephemeral/invalid external address candidate"
                 );
             }
+            FromSwarm::ExternalAddrConfirmed(libp2p::swarm::behaviour::ExternalAddrConfirmed {
+                addr,
+            }) if !is_circuit_addr(addr) && !self.allows_external_candidate(addr) => {
+                tracing::trace!(
+                    addr = %addr,
+                    listen_port = self.listen_port,
+                    "FilteredIdentify suppressed ephemeral/invalid confirmed external address"
+                );
+            }
             other => self.inner.on_swarm_event(other),
         }
     }
@@ -463,6 +488,14 @@ impl NetworkBehaviour for FilteredIdentify {
                     tracing::debug!(
                         addr = %addr,
                         "Dropped invalid/circuit/ephemeral external address candidate from identify"
+                    );
+                }
+                Poll::Ready(ToSwarm::NewExternalAddrOfPeer { ref address, .. })
+                    if is_ephemeral_nat_udp_addr(address) =>
+                {
+                    tracing::trace!(
+                        addr = %address,
+                        "FilteredIdentify dropped ephemeral NAT UDP peer address"
                     );
                 }
                 other => return other,
@@ -495,6 +528,10 @@ impl FilteredAutoNatV1 {
 
     pub fn add_server(&mut self, peer: PeerId, addr: Option<Multiaddr>) {
         self.inner.add_server(peer, addr);
+    }
+
+    pub fn remove_server(&mut self, peer: &PeerId) {
+        self.inner.remove_server(peer);
     }
 
     pub fn probe_address(&mut self, addr: Multiaddr) {
@@ -586,7 +623,12 @@ impl NetworkBehaviour for FilteredAutoNatV1 {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        self.inner.poll(cx)
+        match self.inner.poll(cx) {
+            Poll::Ready(ToSwarm::ExternalAddrConfirmed(addr)) => {
+                Poll::Ready(ToSwarm::ExternalAddrConfirmed(strip_trailing_p2p(&addr)))
+            }
+            other => other,
+        }
     }
 }
 
@@ -674,7 +716,169 @@ impl NetworkBehaviour for FilteredAutoNatV2Client {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        self.inner.poll(cx)
+        match self.inner.poll(cx) {
+            Poll::Ready(ToSwarm::ExternalAddrConfirmed(addr)) => {
+                Poll::Ready(ToSwarm::ExternalAddrConfirmed(strip_trailing_p2p(&addr)))
+            }
+            other => other,
+        }
+    }
+}
+
+type RelayInnerHandler = <libp2p::relay::Behaviour as NetworkBehaviour>::ConnectionHandler;
+type RelayInnerIn = THandlerInEvent<libp2p::relay::Behaviour>;
+type RelayInnerOut = THandlerOutEvent<libp2p::relay::Behaviour>;
+
+/// Behaviour-to-handler command for [`GatedRelayServerHandler`].
+#[derive(Debug)]
+pub enum GatedRelayHandlerIn {
+    /// Forwarded event for the underlying `libp2p::relay` handler.
+    Inner(Box<RelayInnerIn>),
+    /// Wakes the connection task so `libp2p-swarm` re-evaluates `listen_protocol()` and emits
+    /// `LocalProtocolsChange` (adding or removing `/libp2p/circuit/relay/0.2.0/hop`) without
+    /// requiring a reconnect.
+    Refresh,
+}
+
+/// Dynamic connection handler for [`GatedRelayServer`].
+///
+/// Shares an `Arc<AtomicBool>` with [`GatedRelayServer`] so connections established while the
+/// node is still `Unknown` / `PRIVATE` dynamically begin advertising and accepting
+/// `/libp2p/circuit/relay/0.2.0/hop` upon `PUBLIC` promotion without reconnecting, and
+/// immediately stop advertising / accepting `/hop` upon `PUBLIC -> PRIVATE` demotion.
+pub struct GatedRelayServerHandler {
+    inner: Option<RelayInnerHandler>,
+    enabled: Arc<AtomicBool>,
+}
+
+impl ConnectionHandler for GatedRelayServerHandler {
+    type FromBehaviour = GatedRelayHandlerIn;
+    type ToBehaviour = RelayInnerOut;
+    type InboundProtocol =
+        Either<<RelayInnerHandler as ConnectionHandler>::InboundProtocol, DeniedUpgrade>;
+    type OutboundProtocol = <RelayInnerHandler as ConnectionHandler>::OutboundProtocol;
+    type InboundOpenInfo = Either<<RelayInnerHandler as ConnectionHandler>::InboundOpenInfo, ()>;
+    type OutboundOpenInfo = <RelayInnerHandler as ConnectionHandler>::OutboundOpenInfo;
+
+    fn listen_protocol(&self) -> SubstreamProtocol<Self::InboundProtocol, Self::InboundOpenInfo> {
+        if self.enabled.load(Ordering::Acquire)
+            && let Some(inner) = self.inner.as_ref()
+        {
+            inner
+                .listen_protocol()
+                .map_upgrade(Either::Left)
+                .map_info(Either::Left)
+        } else {
+            SubstreamProtocol::new(Either::Right(DeniedUpgrade), Either::Right(()))
+        }
+    }
+
+    fn on_behaviour_event(&mut self, event: Self::FromBehaviour) {
+        match event {
+            GatedRelayHandlerIn::Inner(ev) => {
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.on_behaviour_event(*ev);
+                }
+            }
+            GatedRelayHandlerIn::Refresh => {
+                // Delivery itself wakes `Connection::poll`, which re-checks `listen_protocol()`
+                // and emits `LocalProtocolsChange` to `identify::Handler`.
+            }
+        }
+    }
+
+    fn connection_keep_alive(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+            && self
+                .inner
+                .as_ref()
+                .is_some_and(|inner| inner.connection_keep_alive())
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<
+        ConnectionHandlerEvent<Self::OutboundProtocol, Self::OutboundOpenInfo, Self::ToBehaviour>,
+    > {
+        if self.enabled.load(Ordering::Acquire)
+            && let Some(inner) = self.inner.as_mut()
+        {
+            inner.poll(cx)
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn on_connection_event(
+        &mut self,
+        event: ConnectionEvent<
+            Self::InboundProtocol,
+            Self::OutboundProtocol,
+            Self::InboundOpenInfo,
+            Self::OutboundOpenInfo,
+        >,
+    ) {
+        match event {
+            ConnectionEvent::FullyNegotiatedInbound(FullyNegotiatedInbound { protocol, info }) => {
+                if let (Some(inner), futures::future::Either::Left(proto), Either::Left(inner_info)) =
+                    (self.inner.as_mut(), protocol, info)
+                    && self.enabled.load(Ordering::Acquire)
+                {
+                    inner.on_connection_event(ConnectionEvent::FullyNegotiatedInbound(
+                        FullyNegotiatedInbound {
+                            protocol: proto,
+                            info: inner_info,
+                        },
+                    ));
+                }
+            }
+            ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
+                protocol,
+                info,
+            }) => {
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.on_connection_event(ConnectionEvent::FullyNegotiatedOutbound(
+                        FullyNegotiatedOutbound { protocol, info },
+                    ));
+                }
+            }
+            ConnectionEvent::AddressChange(change) => {
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.on_connection_event(ConnectionEvent::AddressChange(change));
+                }
+            }
+            ConnectionEvent::DialUpgradeError(err) => {
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.on_connection_event(ConnectionEvent::DialUpgradeError(err));
+                }
+            }
+            ConnectionEvent::ListenUpgradeError(ListenUpgradeError { info, error }) => {
+                if let (Some(inner), Either::Left(inner_info)) = (self.inner.as_mut(), info) {
+                    let mapped_error = match error {
+                        Either::Left(err) => err,
+                        Either::Right(void) => libp2p::core::util::unreachable(void),
+                    };
+                    inner.on_connection_event(ConnectionEvent::ListenUpgradeError(
+                        ListenUpgradeError {
+                            info: inner_info,
+                            error: mapped_error,
+                        },
+                    ));
+                }
+            }
+            ConnectionEvent::LocalProtocolsChange(change) => {
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.on_connection_event(ConnectionEvent::LocalProtocolsChange(change));
+                }
+            }
+            ConnectionEvent::RemoteProtocolsChange(change) => {
+                if let Some(inner) = self.inner.as_mut() {
+                    inner.on_connection_event(ConnectionEvent::RemoteProtocolsChange(change));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -683,17 +887,17 @@ impl NetworkBehaviour for FilteredAutoNatV2Client {
 /// - On `Bootstrap` / `Seed` profiles (or `enable_relay_server = Some(true)`), starts enabled.
 /// - When `enable_relay_server = Some(false)`, stays permanently disabled.
 /// - On `Desktop` with `enable_relay_server = None`, starts disabled while `Unknown`/`PRIVATE`
-///   and dynamically enables signaling-only Circuit Relay v2 (`60s / 128 KiB`) once AutoNAT
-///   confirms `PUBLIC` reachability (disabling again if demoted to `PRIVATE`).
+///   and dynamically enables signaling-only Circuit Relay v2 (`60s / 128 KiB`) on ALL connections
+///   (including pre-existing ones) once AutoNAT confirms `PUBLIC` reachability; upon `PUBLIC ->
+///   PRIVATE` demotion, actively tears down active client reservations and stops serving `/hop`.
 pub struct GatedRelayServer {
-    inner: Toggle<libp2p::relay::Behaviour>,
-    disabled: Toggle<libp2p::relay::Behaviour>,
-    /// Connections handed to `inner` while `enabled == true`; events for connections created
-    /// while disabled are never forwarded to `inner` so `ToggleConnectionHandler(None)` never
-    /// receives `NotifyHandler`.
-    active_connections: HashSet<ConnectionId>,
-    enabled: bool,
+    inner: Option<libp2p::relay::Behaviour>,
+    enabled: Arc<AtomicBool>,
     allow_dynamic: bool,
+    connected_conns: HashMap<PeerId, HashSet<ConnectionId>>,
+    reserved_peers: HashSet<PeerId>,
+    pending_actions: VecDeque<ToSwarm<libp2p::relay::Event, GatedRelayHandlerIn>>,
+    waker: Option<Waker>,
 }
 
 impl GatedRelayServer {
@@ -704,37 +908,78 @@ impl GatedRelayServer {
     ) -> Self {
         let has_inner = inner.is_some();
         Self {
-            inner: Toggle::from(inner),
-            disabled: Toggle::from(None),
-            active_connections: HashSet::new(),
-            enabled: has_inner && initially_enabled,
+            inner,
+            enabled: Arc::new(AtomicBool::new(has_inner && initially_enabled)),
             allow_dynamic,
+            connected_conns: HashMap::new(),
+            reserved_peers: HashSet::new(),
+            pending_actions: VecDeque::new(),
+            waker: None,
         }
     }
 
     /// Returns `true` when this node is currently serving signaling-only Circuit Relay v2 hops.
     pub fn is_enabled(&self) -> bool {
-        self.enabled && self.inner.is_enabled()
+        self.inner.is_some() && self.enabled.load(Ordering::Acquire)
     }
 
     /// Dynamically toggles relay serving on `Desktop` nodes as NAT reachability changes between
     /// `PUBLIC` and `PRIVATE`. Returns `true` if the enabled state actually changed.
+    ///
+    /// - On `PRIVATE -> PUBLIC`: flips the shared atomic flag so every pre-existing connection
+    ///   handler immediately advertises and accepts `/libp2p/circuit/relay/0.2.0/hop`, and wakes
+    ///   all connection handlers so `LocalProtocolsChange` fires before Identify push.
+    /// - On `PUBLIC -> PRIVATE`: flips the shared atomic flag off, actively closes connections
+    ///   for peers holding active relay reservations so they immediately observe `ListenerClosed`
+    ///   and fail over, and wakes remaining connections so Identify drops `/hop`.
     pub fn set_public_enabled(&mut self, public: bool) -> bool {
-        if !self.allow_dynamic || !self.inner.is_enabled() {
+        if !self.allow_dynamic || self.inner.is_none() {
             return false;
         }
-        if self.enabled == public {
+        if self.enabled.load(Ordering::Acquire) == public {
             return false;
         }
-        self.enabled = public;
+        self.enabled.store(public, Ordering::Release);
+        if public {
+            for (&peer_id, cids) in &self.connected_conns {
+                for &cid in cids {
+                    self.pending_actions.push_back(ToSwarm::NotifyHandler {
+                        peer_id,
+                        handler: NotifyHandler::One(cid),
+                        event: GatedRelayHandlerIn::Refresh,
+                    });
+                }
+            }
+        } else {
+            let revoked: HashSet<PeerId> = std::mem::take(&mut self.reserved_peers);
+            for peer_id in &revoked {
+                self.pending_actions.push_back(ToSwarm::CloseConnection {
+                    peer_id: *peer_id,
+                    connection: CloseConnection::All,
+                });
+            }
+            for (&peer_id, cids) in &self.connected_conns {
+                if !revoked.contains(&peer_id) {
+                    for &cid in cids {
+                        self.pending_actions.push_back(ToSwarm::NotifyHandler {
+                            peer_id,
+                            handler: NotifyHandler::One(cid),
+                            event: GatedRelayHandlerIn::Refresh,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
         true
     }
 }
 
 impl NetworkBehaviour for GatedRelayServer {
-    type ConnectionHandler =
-        <Toggle<libp2p::relay::Behaviour> as NetworkBehaviour>::ConnectionHandler;
-    type ToSwarm = <Toggle<libp2p::relay::Behaviour> as NetworkBehaviour>::ToSwarm;
+    type ConnectionHandler = GatedRelayServerHandler;
+    type ToSwarm = libp2p::relay::Event;
 
     fn handle_established_inbound_connection(
         &mut self,
@@ -743,23 +988,19 @@ impl NetworkBehaviour for GatedRelayServer {
         local_addr: &Multiaddr,
         remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        if self.enabled {
-            let handler = self.inner.handle_established_inbound_connection(
+        let inner = match self.inner.as_mut() {
+            Some(behaviour) => Some(behaviour.handle_established_inbound_connection(
                 connection_id,
                 peer,
                 local_addr,
                 remote_addr,
-            )?;
-            self.active_connections.insert(connection_id);
-            Ok(handler)
-        } else {
-            self.disabled.handle_established_inbound_connection(
-                connection_id,
-                peer,
-                local_addr,
-                remote_addr,
-            )
-        }
+            )?),
+            None => None,
+        };
+        Ok(GatedRelayServerHandler {
+            inner,
+            enabled: Arc::clone(&self.enabled),
+        })
     }
 
     fn handle_established_outbound_connection(
@@ -770,39 +1011,45 @@ impl NetworkBehaviour for GatedRelayServer {
         role_override: Endpoint,
         port_use: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        if self.enabled {
-            let handler = self.inner.handle_established_outbound_connection(
+        let inner = match self.inner.as_mut() {
+            Some(behaviour) => Some(behaviour.handle_established_outbound_connection(
                 connection_id,
                 peer,
                 addr,
                 role_override,
                 port_use,
-            )?;
-            self.active_connections.insert(connection_id);
-            Ok(handler)
-        } else {
-            self.disabled.handle_established_outbound_connection(
-                connection_id,
-                peer,
-                addr,
-                role_override,
-                port_use,
-            )
-        }
+            )?),
+            None => None,
+        };
+        Ok(GatedRelayServerHandler {
+            inner,
+            enabled: Arc::clone(&self.enabled),
+        })
     }
 
     fn on_swarm_event(&mut self, event: FromSwarm) {
         match event {
-            FromSwarm::ConnectionEstablished(ref e)
-                if !self.active_connections.contains(&e.connection_id) => {}
+            FromSwarm::ConnectionEstablished(ref e) => {
+                self.connected_conns
+                    .entry(e.peer_id)
+                    .or_default()
+                    .insert(e.connection_id);
+            }
             FromSwarm::ConnectionClosed(ref e) => {
-                if self.active_connections.remove(&e.connection_id) {
-                    self.inner.on_swarm_event(event);
+                if let Some(cids) = self.connected_conns.get_mut(&e.peer_id) {
+                    cids.remove(&e.connection_id);
+                    if cids.is_empty() || e.remaining_established == 0 {
+                        self.connected_conns.remove(&e.peer_id);
+                    }
+                }
+                if e.remaining_established == 0 {
+                    self.reserved_peers.remove(&e.peer_id);
                 }
             }
-            FromSwarm::AddressChange(ref e)
-                if !self.active_connections.contains(&e.connection_id) => {}
-            other => self.inner.on_swarm_event(other),
+            _ => {}
+        }
+        if let Some(inner) = self.inner.as_mut() {
+            inner.on_swarm_event(event);
         }
     }
 
@@ -812,15 +1059,45 @@ impl NetworkBehaviour for GatedRelayServer {
         connection_id: ConnectionId,
         event: THandlerOutEvent<Self>,
     ) {
-        self.inner
-            .on_connection_handler_event(peer_id, connection_id, event);
+        if let Some(inner) = self.inner.as_mut() {
+            inner.on_connection_handler_event(peer_id, connection_id, event);
+        }
     }
 
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        self.inner.poll(cx)
+        if let Some(action) = self.pending_actions.pop_front() {
+            return Poll::Ready(action);
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Pending;
+        };
+        let enabled = self.enabled.load(Ordering::Acquire);
+        match inner.poll(cx) {
+            Poll::Ready(action) => {
+                if let ToSwarm::GenerateEvent(ref ev) = action {
+                    match ev {
+                        libp2p::relay::Event::ReservationReqAccepted { src_peer_id, .. } => {
+                            if enabled {
+                                self.reserved_peers.insert(*src_peer_id);
+                            }
+                        }
+                        libp2p::relay::Event::ReservationClosed { src_peer_id }
+                        | libp2p::relay::Event::ReservationTimedOut { src_peer_id } => {
+                            self.reserved_peers.remove(src_peer_id);
+                        }
+                        _ => {}
+                    }
+                }
+                Poll::Ready(action.map_in(|ev| GatedRelayHandlerIn::Inner(Box::new(ev))))
+            }
+            Poll::Pending => {
+                self.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
     }
 }
 

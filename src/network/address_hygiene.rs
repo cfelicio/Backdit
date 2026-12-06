@@ -171,6 +171,36 @@ pub fn is_direct_routable_external_addr(addr: &Multiaddr) -> bool {
     !addr.iter().any(|p| p == Protocol::P2pCircuit) && is_routable_external_addr(addr)
 }
 
+/// Returns `true` if `addr` is a direct, globally routable UDP/QUIC address on an ephemeral
+/// NAT-mapped source port (port `1024` used by Cloud NAT / Linux conntrack, or ephemeral range
+/// `>= 32768` used by OS/router outbound source-port randomization).
+///
+/// Loopback, RFC 1918, and ULA addresses always return `false` so local tests binding `:0` are
+/// unaffected. Ephemeral NAT UDP ports are only valid inside an active DCUtR hole-punch session
+/// and must never be advertised in Identify, inserted into Kademlia, or persisted in peer caches.
+pub fn is_ephemeral_nat_udp_addr(addr: &Multiaddr) -> bool {
+    let mut is_global_ip = false;
+    let mut udp_port: Option<u16> = None;
+    for proto in addr.iter() {
+        match proto {
+            Protocol::P2pCircuit => return false,
+            Protocol::Ip4(v4) => {
+                if is_global_unicast_ip(IpAddr::V4(v4)) {
+                    is_global_ip = true;
+                }
+            }
+            Protocol::Ip6(v6) => {
+                if is_global_unicast_ip(IpAddr::V6(v6)) {
+                    is_global_ip = true;
+                }
+            }
+            Protocol::Udp(port) => udp_port = Some(port),
+            _ => {}
+        }
+    }
+    is_global_ip && udp_port.is_some_and(|p| p == 1024 || p >= 32_768)
+}
+
 /// Returns `true` if `addr` is a valid direct candidate for AutoNAT v1/v2 dial-back probing:
 /// - must NOT contain `/p2p-circuit`
 /// - must have an IP/DNS + transport layer (rejects bare `/p2p/<id>`)

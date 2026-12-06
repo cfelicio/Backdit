@@ -181,20 +181,40 @@ impl NatHysteresis {
         self.confirmed.clear();
     }
 
-    /// Returns `true` if this `/p2p-circuit` listen address should be logged at `info!` level
-    /// (first advertisement for this `(relay_peer, ip_family)` or a changed address), suppressing
-    /// duplicate transport/DNS variants and hourly renewal log spam.
+    /// Returns `true` if this `/p2p-circuit` listen address should be logged at `info!` level:
+    /// - Filters out relay hops in IP families that are not locally routable.
+    /// - Deduplicates to at most **1 canonical literal-IP address per `(relay, locally_routable_family)`**,
+    ///   suppressing `/dns/` duplicates whenever a literal-IP variant is present for that relay.
     pub fn should_log_relay_circuit(&mut self, addr: &Multiaddr) -> bool {
+        self.should_log_relay_circuit_with_gate(addr, crate::network::ip_family::global())
+    }
+
+    pub fn should_log_relay_circuit_with_gate(
+        &mut self,
+        addr: &Multiaddr,
+        gate: &crate::network::ip_family::IpFamilyGate,
+    ) -> bool {
         let Some(relay_peer) = crate::network::relay_addr::relay_peer_id(addr) else {
             return true;
         };
         let family = crate::network::ip_family::dial_family(addr);
-        let key = (relay_peer, family);
-        if self.logged_relay_circuits.get(&key) == Some(addr) {
+        if let Some(fam) = family
+            && !gate.is_family_routable(fam)
+        {
             return false;
         }
-        // Only log the first/best canonical circuit per (relay_peer, family); if another variant
-        // for the same relay+family is already logged, suppress duplicate info logs.
+        if family.is_none() {
+            // Suppress `/dns/` duplicates whenever a literal-IP address for this relay is already
+            // logged (or if a `/dns/` entry was already logged for this relay).
+            if self
+                .logged_relay_circuits
+                .keys()
+                .any(|(peer, _)| *peer == relay_peer)
+            {
+                return false;
+            }
+        }
+        let key = (relay_peer, family);
         if self.logged_relay_circuits.contains_key(&key) {
             return false;
         }
@@ -1142,6 +1162,7 @@ mod tests {
     #[test]
     fn relay_circuit_log_deduplicates_variants_and_renewals() {
         let mut h = NatHysteresis::new(NetworkProfile::Desktop, false);
+        let v4_only = crate::network::ip_family::IpFamilyGate::with_capabilities(true, false);
         let relay = PeerId::random();
         let a1: Multiaddr = format!("/ip4/129.153.129.53/tcp/9010/p2p/{relay}/p2p-circuit")
             .parse()
@@ -1149,12 +1170,242 @@ mod tests {
         let a2: Multiaddr = format!("/ip4/129.153.129.53/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
             .parse()
             .unwrap();
+        let a_v6: Multiaddr = format!("/ip6/2600:1900::2/tcp/9010/p2p/{relay}/p2p-circuit")
+            .parse()
+            .unwrap();
+        let a_dns: Multiaddr =
+            format!("/dns/boot2.backdit.org/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+                .parse()
+                .unwrap();
 
-        assert!(h.should_log_relay_circuit(&a1));
-        assert!(!h.should_log_relay_circuit(&a1)); // renewal suppressed
-        assert!(!h.should_log_relay_circuit(&a2)); // duplicate transport on same relay+family suppressed
+        assert!(h.should_log_relay_circuit_with_gate(&a1, &v4_only));
+        assert!(!h.should_log_relay_circuit_with_gate(&a1, &v4_only)); // renewal suppressed
+        assert!(!h.should_log_relay_circuit_with_gate(&a2, &v4_only)); // duplicate transport on same relay+family suppressed
+        assert!(!h.should_log_relay_circuit_with_gate(&a_v6, &v4_only)); // unroutable IPv6 filtered
+        assert!(!h.should_log_relay_circuit_with_gate(&a_dns, &v4_only)); // /dns/ duplicate suppressed when literal-IP present
 
         h.clear_relay_circuit(&a1);
-        assert!(h.should_log_relay_circuit(&a2)); // logs again after listener expires
+        assert!(h.should_log_relay_circuit_with_gate(&a2, &v4_only)); // logs again after listener expires
+    }
+
+    #[tokio::test]
+    async fn autonat_unexpected_eof_never_demotes_public_while_real_dial_error_demotes_cleanly() {
+        let cfg = NetworkConfig {
+            pow_difficulty: 8,
+            enable_ipv6: false,
+            allow_local_peers: Some(true),
+            ..NetworkConfig::default()
+        };
+        let mut swarm =
+            build_swarm_with_upnp(libp2p::identity::Keypair::generate_ed25519(), &cfg, false)
+                .unwrap();
+
+        let boot1 = PeerId::random();
+        let boot2 = PeerId::random();
+        let private_vm_1 = PeerId::random();
+        let private_vm_2 = PeerId::random();
+        let trusted_peers = HashSet::new();
+        let bootnode_peers: HashSet<PeerId> = [boot1, boot2].into_iter().collect();
+        let banned_peers = HashSet::new();
+        let trusted_build_hashes = HashSet::new();
+        let loopback_peers = HashSet::new();
+        let workers = crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new());
+        let mut pending = PendingRequests::default();
+        let mut build_hash_state = BuildHashState::default();
+        let mut kad_subnet_guard = KademliaSubnetGuard::default();
+        let mut pow_verified_peers = HashSet::new();
+        let mut upnp_unavailable_logged = false;
+        let mut nat_hysteresis =
+            NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+
+        // Promote node to PUBLIC with a single-family direct external address and enable relay.
+        let ext_v4: Multiaddr = "/ip4/50.68.114.30/udp/9010/quic-v1".parse().unwrap();
+        assert!(nat_hysteresis.on_direct_probe_success(&ext_v4));
+        swarm.add_external_address(ext_v4.clone());
+        assert!(swarm.behaviour_mut().relay_server.set_public_enabled(true));
+        assert!(swarm.behaviour().relay_server.is_enabled());
+
+        let mut ctx = EventHandlerContext {
+            pow_difficulty: 8,
+            pending: &mut pending,
+            workers: &workers,
+            metadata_db: None,
+            trusted_peers: &trusted_peers,
+            bootnode_peers: &bootnode_peers,
+            banned_peers: &banned_peers,
+            network_mode: NetworkMode::Open,
+            build_hash_policy: BuildHashPolicy::Off,
+            trusted_build_hashes: &trusted_build_hashes,
+            build_hash_state: &mut build_hash_state,
+            kad_subnet_guard: &mut kad_subnet_guard,
+            allow_local_addrs: true,
+            allow_auto_loopback: false,
+            loopback_peers: &loopback_peers,
+            pow_verified_peers: &mut pow_verified_peers,
+            upnp_unavailable_logged: &mut upnp_unavailable_logged,
+            nat_hysteresis: &mut nat_hysteresis,
+        };
+
+        // 1. Non-dial-back probe errors (DialRefused, BadRequest, InternalError, NoServer,
+        //    NoAddresses — and all OutboundRequest transport/protocol errors) from 2+ peers
+        //    must NEVER demote a PUBLIC node.
+        for (peer, err) in [
+            (
+                Some(private_vm_1),
+                autonat::OutboundProbeError::Response(autonat::ResponseError::DialRefused),
+            ),
+            (
+                Some(private_vm_2),
+                autonat::OutboundProbeError::Response(autonat::ResponseError::BadRequest),
+            ),
+            (
+                Some(PeerId::random()),
+                autonat::OutboundProbeError::Response(autonat::ResponseError::InternalError),
+            ),
+            (None, autonat::OutboundProbeError::NoServer),
+            (None, autonat::OutboundProbeError::NoAddresses),
+        ] {
+            handlers::handle_autonat_probe_error(&mut swarm, &mut ctx, peer, &err);
+        }
+        assert_eq!(
+            ctx.nat_hysteresis.effective_status(),
+            EffectiveNatStatus::Public,
+            "non-dial-back transport/protocol errors must NOT demote PUBLIC -> PRIVATE"
+        );
+        assert!(swarm.external_addresses().any(|a| a == &ext_v4));
+
+        // 2. Genuine Response(DialError) from 2 distinct public/bootnode servers DOES demote
+        //    cleanly to PRIVATE and evicts direct external addresses.
+        for server in [boot1, boot2] {
+            handlers::handle_autonat_probe_error(
+                &mut swarm,
+                &mut ctx,
+                Some(server),
+                &autonat::OutboundProbeError::Response(autonat::ResponseError::DialError),
+            );
+        }
+        assert_eq!(
+            ctx.nat_hysteresis.effective_status(),
+            EffectiveNatStatus::Private,
+            "2 distinct Response(DialError) probes must demote single-family PUBLIC -> PRIVATE"
+        );
+        assert_eq!(
+            swarm.external_addresses().count(),
+            0,
+            "demotion must evict unreachable direct external addresses"
+        );
+        assert!(
+            swarm.behaviour_mut().relay_server.set_public_enabled(false),
+            "demotion disables community relay serving"
+        );
+        assert!(!swarm.behaviour().relay_server.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_nat_udp_ports_are_rejected_from_identify_kademlia_routes_and_reliable_cache()
+    {
+        use crate::metadata::MetadataDb;
+        use crate::network::address_hygiene::is_ephemeral_nat_udp_addr;
+        use crate::network::placement_routes::PlacementRoutes;
+        use tempfile::TempDir;
+
+        let eph_1024: Multiaddr = "/ip4/34.4.210.149/udp/1024/quic-v1".parse().unwrap();
+        let eph_52914: Multiaddr = "/ip4/35.211.176.102/udp/52914/quic-v1".parse().unwrap();
+        let listen_9010: Multiaddr = "/ip4/34.4.210.149/udp/9010/quic-v1".parse().unwrap();
+        let loopback_eph: Multiaddr = "/ip4/127.0.0.1/udp/52914/quic-v1".parse().unwrap();
+
+        assert!(is_ephemeral_nat_udp_addr(&eph_1024));
+        assert!(is_ephemeral_nat_udp_addr(&eph_52914));
+        assert!(!is_ephemeral_nat_udp_addr(&listen_9010));
+        assert!(!is_ephemeral_nat_udp_addr(&loopback_eph));
+
+        // 1. FilteredIdentify rejects ephemeral NAT UDP candidates.
+        assert!(
+            !crate::network::support_behaviours::FilteredIdentify::should_forward_external_candidate(
+                &eph_1024
+            )
+        );
+        assert!(
+            !crate::network::support_behaviours::FilteredIdentify::should_forward_external_candidate(
+                &eph_52914
+            )
+        );
+
+        // 2. Kademlia ingestion (try_add_kad_address) rejects :1024 and :52914.
+        let cfg = NetworkConfig {
+            pow_difficulty: 8,
+            enable_ipv6: false,
+            allow_local_peers: Some(true),
+            ..NetworkConfig::default()
+        };
+        let mut swarm =
+            build_swarm_with_upnp(libp2p::identity::Keypair::generate_ed25519(), &cfg, false)
+                .unwrap();
+        let trusted_peers = HashSet::new();
+        let bootnode_peers = HashSet::new();
+        let banned_peers = HashSet::new();
+        let trusted_build_hashes = HashSet::new();
+        let loopback_peers = HashSet::new();
+        let workers = crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new());
+        let mut pending = PendingRequests::default();
+        let mut build_hash_state = BuildHashState::default();
+        let mut kad_subnet_guard = KademliaSubnetGuard::default();
+        let mut pow_verified_peers = HashSet::new();
+        let mut upnp_unavailable_logged = false;
+        let mut nat_hysteresis = NatHysteresis::new(NetworkProfile::Desktop, false);
+        let mut ctx = EventHandlerContext {
+            pow_difficulty: 8,
+            pending: &mut pending,
+            workers: &workers,
+            metadata_db: None,
+            trusted_peers: &trusted_peers,
+            bootnode_peers: &bootnode_peers,
+            banned_peers: &banned_peers,
+            network_mode: NetworkMode::Open,
+            build_hash_policy: BuildHashPolicy::Off,
+            trusted_build_hashes: &trusted_build_hashes,
+            build_hash_state: &mut build_hash_state,
+            kad_subnet_guard: &mut kad_subnet_guard,
+            allow_local_addrs: true,
+            allow_auto_loopback: false,
+            loopback_peers: &loopback_peers,
+            pow_verified_peers: &mut pow_verified_peers,
+            upnp_unavailable_logged: &mut upnp_unavailable_logged,
+            nat_hysteresis: &mut nat_hysteresis,
+        };
+        let remote = PeerId::random();
+        handlers::try_add_kad_address(&mut swarm, &mut ctx, remote, eph_1024.clone(), false);
+        handlers::try_add_kad_address(&mut swarm, &mut ctx, remote, eph_52914.clone(), false);
+        let in_kad: usize = swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .map(|b| b.num_entries())
+            .sum();
+        assert_eq!(
+            in_kad, 0,
+            "ephemeral NAT UDP ports must never enter Kademlia"
+        );
+
+        // 3. PlacementRoutes rejects :1024 and :52914 from route cache.
+        let mut routes = PlacementRoutes::default();
+        routes.remember_route(remote, &eph_1024);
+        routes.remember_route(remote, &eph_52914);
+        assert!(routes.addresses(remote).is_empty());
+
+        // 4. Reliable-peer persistent cache rejects :1024 and :52914.
+        let dir = TempDir::new().unwrap();
+        let db = MetadataDb::open(
+            &dir.path().join("metadata.redb"),
+            &crate::config::MetadataConfig::default(),
+        )
+        .unwrap();
+        let saved = db
+            .record_reliable_peer(&remote, &[eph_1024, eph_52914], 1_000)
+            .unwrap();
+        assert!(
+            !saved,
+            "ephemeral NAT UDP ports must never persist in reliable_peers"
+        );
     }
 }

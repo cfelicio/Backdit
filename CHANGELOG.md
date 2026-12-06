@@ -4,6 +4,25 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.13] - 2026-12-06
+
+### Fixed
+- **Dynamic `GatedRelayServer` handler on pre-existing connections (`src/network/support_behaviours.rs`, `src/network/builder/event_loop.rs`):** Replaced the static `ToggleConnectionHandler(None)` lock-in with a dynamic `GatedRelayServerHandler` sharing an `Arc<AtomicBool>` flag. Connections established before `PUBLIC` promotion now dynamically negotiate `/libp2p/circuit/relay/0.2.0/hop` without reconnecting (eliminating `Connect(Unsupported)` on pre-existing connections) and trigger an immediate Identify push so connected peers discover `/hop` support.
+- **Active community relay failover on `PUBLIC -> PRIVATE` demotion (`src/network/support_behaviours.rs`, `src/network/builder/setup.rs`, `src/network/builder/event_loop.rs`):** When a community relay demotes `PUBLIC -> PRIVATE`, `GatedRelayServer` actively tears down connections holding active client reservations and pushes updated Identify without `/hop`. NAT'd clients immediately remove stale `/p2p-circuit` listeners and external circuit addresses on `ListenerClosed`, `ListenerError`, or an Identify update dropping `/hop`, and immediately call `try_reserve_relay(...)` to acquire a healthy replacement relay within seconds.
+- **Circuit relay storm prevention, half-open IP-family re-probing, & `:1024` ephemeral NAT port blocking (`src/network/ip_family.rs`, `src/network/relay_addr.rs`, `src/network/address_hygiene.rs`, `src/network/placement_routes/mod.rs`, `src/metadata/reliable_peers.rs`):**
+  - Failed outbound `/p2p-circuit/p2p/<target>` dials (`ResourceLimitExceeded`, `Unsupported`, `ReservationRefused`, `NoReservation`, `ResponseFromBehaviourCanceled`) now engage per-target `CircuitDialBackoff` plus a 60s per-relay cooldown on `ResourceLimitExceeded` enforced in `DialPolicyGuardTransport`.
+  - `DialPolicy::is_cross_family_incompatible()` now evaluates live **effective** routable families (`is_effectively_routable`), immediately blocking cross-family `/p2p-circuit` dials when a host dynamically suppresses IPv4 (e.g. IPv6-only hosts with RFC1918 IPv4).
+  - Replaced full unsuppression in `IpFamilyGate` with a **half-open single-probe** mechanism (`try_admit_dial`) that admits at most 1 probe dial after the suppression timer expires and re-suppresses immediately on failure (lifting suppression only on direct global success).
+  - Blocked global ephemeral NAT UDP ports (`:1024` and `>= 32768`, excluding loopback/private test ports) across `FilteredIdentify`, Kademlia ingestion, `PlacementRoutes`, `RelayDirectory`, and persistent `reliable_peers` caches.
+- **AutoNAT v1 server-validated demotion (`src/network/events/handlers.rs`, `src/network/builder/swarm.rs`):** `NatHysteresis` now only counts explicit dial-back failures (`OutboundProbeError::Response(ResponseError::DialError)` in v1 or AutoNAT v2 dial-back failures from confirmed servers) toward `PUBLIC -> PRIVATE` demotion—never `OutboundRequest(Io(UnexpectedEof))`, `UnsupportedProtocols`, `ConnectionClosed`, or `NoServer`. Set `use_connected: false` on AutoNAT v1 and dynamically register only bootnodes and confirmed `PUBLIC` peers advertising `/hop` + `/autonat/1.0.0` so AutoNAT never probes `PRIVATE` NAT'd peers.
+- **Hygiene cleanups (`src/network/support_behaviours.rs`, `src/network/events/mod.rs`, `src/network/ip_family.rs`):**
+  - Normalized `ToSwarm::ExternalAddrConfirmed` in `FilteredAutoNatV1` and `FilteredAutoNatV2Client` by stripping trailing `/p2p/<local_peer_id>` before Swarm stores it.
+  - Filtered and deduplicated `Advertising relay circuit address` logs to 1 canonical literal-IP address per `(relay, locally_routable_family)`, suppressing unroutable families and `/dns/` duplicates.
+  - Excluded `TransportError::MultiaddrNotSupported` from `classify_dial_error` and skipped `record_failure` on statically unroutable families so `IpFamilyGate` never logs spurious soft-suppression warnings on unroutable IPv6.
+
+### Changed
+- **Documentation sync:** Updated version headers, dynamic community relay handler gating, active relay failover, half-open IP-family re-probing, AutoNAT server-validated demotion, and `backdit-site` sync to `v0.1.13`.
+
 ## [0.1.12] - 2026-12-05
 
 ### Added

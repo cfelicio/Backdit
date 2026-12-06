@@ -5,13 +5,15 @@
 //! `Error::MissingRelayAddr`: the address must start with the relay's own dialable transport
 //! address, i.e. `/ip4/<ip>/udp/9010/quic-v1/p2p/<relay>/p2p-circuit`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 
 use libp2p::{Multiaddr, PeerId, identify, multiaddr::Protocol, relay};
 
-use super::address_hygiene::{is_dialable_addr_with_policy, is_routable_external_addr};
-use super::ip_family::{IpFamilyGate, dial_family};
+use super::address_hygiene::{
+    is_dialable_addr_with_policy, is_ephemeral_nat_udp_addr, is_routable_external_addr,
+};
+use super::ip_family::{IpFamily, IpFamilyGate, dial_family};
 
 const MAX_TRACKED_RELAYS: usize = 256;
 const MAX_ADDRS_PER_RELAY: usize = 16;
@@ -157,7 +159,7 @@ impl RelayDirectory {
         entry.listen_addrs = info
             .listen_addrs
             .iter()
-            .filter(|a| !is_relayed(a))
+            .filter(|a| !is_relayed(a) && !is_ephemeral_nat_udp_addr(a))
             .take(MAX_ADDRS_PER_RELAY)
             .cloned()
             .collect();
@@ -314,13 +316,9 @@ impl CircuitDialBackoff {
     }
 }
 
-/// Returns `true` when `addrs` contains at least one global direct address for the target peer,
-/// and **none** of those direct addresses match a locally routable IP family.
-///
-/// Under Direct-Only Data, an IPv4-only node cannot hole-punch to an IPv6-only peer (and vice
-/// versa), so initiating a `/p2p-circuit` dial to such a peer only wastes relay capacity.
-pub fn is_cross_family_incompatible(addrs: &[Multiaddr], gate: &IpFamilyGate) -> bool {
-    let mut saw_global_direct = false;
+/// Returns `[has_global_v4, has_global_v6]` for direct (non-circuit) global unicast addresses.
+fn direct_global_families(addrs: &[Multiaddr]) -> [bool; 2] {
+    let mut families = [false; 2];
     for addr in addrs {
         if addr.iter().any(|p| p == Protocol::P2pCircuit) {
             continue;
@@ -337,15 +335,70 @@ pub fn is_cross_family_incompatible(addrs: &[Multiaddr], gate: &IpFamilyGate) ->
             }
             _ => false,
         });
-        if !is_global {
-            continue;
-        }
-        saw_global_direct = true;
-        if gate.is_family_routable(family) {
-            return false;
+        if is_global {
+            families[family.index()] = true;
         }
     }
-    saw_global_direct
+    families
+}
+
+/// Returns `true` when `addrs` contains at least one global direct address for the target peer,
+/// and **none** of those direct addresses match an **effectively** routable local IP family
+/// (locally routable AND not dynamically suppressed).
+///
+/// Under Direct-Only Data, an IPv4-only node (or an IPv6-only node whose RFC1918 IPv4 route is
+/// dynamically suppressed) cannot hole-punch to an incompatible peer, so initiating a
+/// `/p2p-circuit` dial only wastes relay capacity.
+#[cfg(test)]
+pub fn is_cross_family_incompatible(
+    addrs: &[Multiaddr],
+    gate: &IpFamilyGate,
+    now: Instant,
+) -> bool {
+    let [has_v4, has_v6] = direct_global_families(addrs);
+    if !has_v4 && !has_v6 {
+        return false;
+    }
+    let v4_ok = has_v4 && gate.is_effectively_routable(IpFamily::V4, now);
+    let v6_ok = has_v6 && gate.is_effectively_routable(IpFamily::V6, now);
+    !v4_ok && !v6_ok
+}
+
+/// Per-relay cooldown applied when a relay returns `Connect(ResourceLimitExceeded)` so a
+/// saturated relay (`boot1`/`boot2`) is not hammered every 5–10 seconds.
+const RELAY_RESOURCE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Extract `(target_peer, relay_peer, is_resource_limit)` tuples from a `DialError` when an
+/// outbound `/p2p-circuit/p2p/<target>` dial failed due to relay rejection/saturation
+/// (`ResourceLimitExceeded`, `Unsupported`, `ReservationRefused`, `NoReservation`, or
+/// `ResponseFromBehaviourCanceled` / `Canceled`).
+pub fn classify_circuit_dial_error(
+    error: &libp2p::swarm::DialError,
+) -> Vec<(PeerId, Option<PeerId>, bool)> {
+    let libp2p::swarm::DialError::Transport(failures) = error else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (addr, err) in failures {
+        let libp2p::TransportError::Other(inner) = err else {
+            continue;
+        };
+        let Some(target) = target_peer_of_circuit_dial(addr) else {
+            continue;
+        };
+        let dbg = format!("{inner:?}");
+        let is_resource_limit = dbg.contains("ResourceLimitExceeded");
+        let is_circuit_rejection = is_resource_limit
+            || dbg.contains("Unsupported")
+            || dbg.contains("ReservationRefused")
+            || dbg.contains("NoReservation")
+            || dbg.contains("ResponseFromBehaviourCanceled")
+            || dbg.contains("Canceled");
+        if is_circuit_rejection {
+            out.push((target, relay_peer_id(addr), is_resource_limit));
+        }
+    }
+    out
 }
 
 /// Extracts the target `PeerId` of an outbound `/p2p-circuit/p2p/<target>` dial multiaddr.
@@ -372,7 +425,12 @@ pub fn target_peer_of_circuit_dial(addr: &Multiaddr) -> Option<PeerId> {
 pub struct DialPolicy {
     gate: &'static IpFamilyGate,
     backoff: std::sync::Mutex<CircuitDialBackoff>,
-    cross_family_incompatible: std::sync::Mutex<HashSet<PeerId>>,
+    /// Observed direct global IP families `[has_v4, has_v6]` per peer, evaluated live against
+    /// `self.gate.is_effectively_routable(...)` so dynamic IP-family suppression immediately
+    /// blocks cross-family `/p2p-circuit` dials without waiting for a new Identify exchange.
+    peer_direct_families: std::sync::Mutex<HashMap<PeerId, [bool; 2]>>,
+    /// Short per-relay cooldowns after `Connect(ResourceLimitExceeded)` to prevent circuit storms.
+    relay_cooldowns: std::sync::Mutex<HashMap<PeerId, Instant>>,
 }
 
 impl Default for DialPolicy {
@@ -380,7 +438,8 @@ impl Default for DialPolicy {
         Self {
             gate: crate::network::ip_family::global(),
             backoff: std::sync::Mutex::new(CircuitDialBackoff::default()),
-            cross_family_incompatible: std::sync::Mutex::new(HashSet::new()),
+            peer_direct_families: std::sync::Mutex::new(HashMap::new()),
+            relay_cooldowns: std::sync::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -395,7 +454,8 @@ impl DialPolicy {
         std::sync::Arc::new(Self {
             gate,
             backoff: std::sync::Mutex::new(CircuitDialBackoff::default()),
-            cross_family_incompatible: std::sync::Mutex::new(HashSet::new()),
+            peer_direct_families: std::sync::Mutex::new(HashMap::new()),
+            relay_cooldowns: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -407,30 +467,83 @@ impl DialPolicy {
             .record_failure(peer, now)
     }
 
-    /// Updates cross-family incompatibility state for `peer` from its known addresses.
+    /// Records a failed outbound `/p2p-circuit/p2p/<target>` dial (`ResourceLimitExceeded`,
+    /// `Unsupported`, `ReservationRefused`, `NoReservation`, `ResponseFromBehaviourCanceled`).
+    /// Applies per-target circuit dial backoff and, on `ResourceLimitExceeded`, a short per-relay
+    /// cooldown so a saturated relay is not hammered repeatedly.
+    pub fn record_circuit_dial_failure(
+        &self,
+        target: PeerId,
+        relay: Option<PeerId>,
+        is_resource_limit: bool,
+        now: Instant,
+    ) -> std::time::Duration {
+        let delay = self
+            .backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(target, now);
+        if is_resource_limit && let Some(relay_id) = relay {
+            let mut cooldowns = self
+                .relay_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cooldowns.len() >= 256 && !cooldowns.contains_key(&relay_id) {
+                cooldowns.retain(|_, exp| *exp > now);
+            }
+            if cooldowns.len() < 256 || cooldowns.contains_key(&relay_id) {
+                cooldowns.insert(relay_id, now + RELAY_RESOURCE_LIMIT_COOLDOWN);
+            }
+        }
+        delay
+    }
+
+    /// Returns `true` if `relay` is currently in a `ResourceLimitExceeded` cooldown window.
+    pub fn is_relay_in_cooldown(&self, relay: &PeerId, now: Instant) -> bool {
+        self.relay_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(relay)
+            .is_some_and(|until| *until > now)
+    }
+
+    /// Updates observed direct global IP families for `peer` from its known addresses.
     pub fn note_peer_addrs(&self, peer: PeerId, addrs: &[Multiaddr]) {
-        let incompatible = is_cross_family_incompatible(addrs, self.gate);
-        let mut set = self
-            .cross_family_incompatible
+        let families = direct_global_families(addrs);
+        let mut map = self
+            .peer_direct_families
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if incompatible {
-            if set.len() < 1024 {
-                set.insert(peer);
+        if families[0] || families[1] {
+            if map.len() < 1024 || map.contains_key(&peer) {
+                map.insert(peer, families);
             }
         } else {
-            set.remove(&peer);
+            map.remove(&peer);
         }
     }
 
-    /// Returns `true` if outbound `/p2p-circuit` dials to `peer` should be blocked.
-    pub fn is_circuit_blocked(&self, peer: &PeerId, now: Instant) -> bool {
-        if self
-            .cross_family_incompatible
+    /// Returns `true` if `peer` is currently cross-family incompatible under the gate's effective
+    /// routable families (locally routable AND not dynamically suppressed).
+    pub fn is_cross_family_incompatible(&self, peer: &PeerId, now: Instant) -> bool {
+        if let Some(&[has_v4, has_v6]) = self
+            .peer_direct_families
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(peer)
+            .get(peer)
+            && (has_v4 || has_v6)
         {
+            let v4_ok = has_v4 && self.gate.is_effectively_routable(IpFamily::V4, now);
+            let v6_ok = has_v6 && self.gate.is_effectively_routable(IpFamily::V6, now);
+            return !v4_ok && !v6_ok;
+        }
+        false
+    }
+
+    /// Returns `true` if outbound `/p2p-circuit` dials to `peer` should be blocked (either
+    /// cross-family incompatible under current effective routable families, or in circuit backoff).
+    pub fn is_circuit_blocked(&self, peer: &PeerId, now: Instant) -> bool {
+        if self.is_cross_family_incompatible(peer, now) {
             return true;
         }
         self.backoff
@@ -439,25 +552,21 @@ impl DialPolicy {
             .is_backed_off(peer, now)
     }
 
-    /// Clears per-peer circuit backoff and cross-family state (on direct connection or new direct addrs).
+    /// Clears per-peer circuit backoff (on direct connection or new direct addrs).
     pub fn clear_peer(&self, peer: &PeerId) {
         self.backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_peer(peer);
-        self.cross_family_incompatible
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(peer);
     }
 
-    /// Clears all circuit backoff and cross-family state (on local NAT or IP-family capability change).
+    /// Clears all circuit backoff and relay cooldown state (on local NAT or IP-family change).
     pub fn clear_all(&self) {
         self.backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_all();
-        self.cross_family_incompatible
+        self.relay_cooldowns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -465,13 +574,18 @@ impl DialPolicy {
 
     /// Evaluates whether an outbound transport dial to `addr` must be rejected locally in 0ms.
     pub fn should_block_dial(&self, addr: &Multiaddr, now: Instant) -> bool {
-        if self.gate.is_unroutable_addr(addr) {
+        if !self.gate.allows_addr(addr, now) {
             return true;
         }
-        if let Some(target) = target_peer_of_circuit_dial(addr)
-            && self.is_circuit_blocked(&target, now)
-        {
-            return true;
+        if let Some(target) = target_peer_of_circuit_dial(addr) {
+            if self.is_circuit_blocked(&target, now) {
+                return true;
+            }
+            if let Some(relay) = relay_peer_id(addr)
+                && self.is_relay_in_cooldown(&relay, now)
+            {
+                return true;
+            }
         }
         false
     }
@@ -657,19 +771,137 @@ mod tests {
         let v4_only = IpFamilyGate::with_capabilities(true, false);
         let v6_only = IpFamilyGate::with_capabilities(false, true);
         let dual = IpFamilyGate::with_capabilities(true, true);
+        let now = Instant::now();
 
         let peer_v6_only: Vec<Multiaddr> = vec![
             "/ip6/2600:1900::7/udp/9010/quic-v1".parse().unwrap(),
             "/ip4/198.51.100.1/udp/9010/quic-v1/p2p/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRm3U3d3U/p2p-circuit".parse().unwrap(),
         ];
-        assert!(is_cross_family_incompatible(&peer_v6_only, &v4_only));
-        assert!(!is_cross_family_incompatible(&peer_v6_only, &v6_only));
-        assert!(!is_cross_family_incompatible(&peer_v6_only, &dual));
+        assert!(is_cross_family_incompatible(&peer_v6_only, &v4_only, now));
+        assert!(!is_cross_family_incompatible(&peer_v6_only, &v6_only, now));
+        assert!(!is_cross_family_incompatible(&peer_v6_only, &dual, now));
 
         // Peer with only /p2p-circuit (both behind NAT) is NOT marked cross-family incompatible.
         let nat_only: Vec<Multiaddr> = vec![
             "/ip4/198.51.100.1/udp/9010/quic-v1/p2p/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRm3U3d3U/p2p-circuit".parse().unwrap(),
         ];
-        assert!(!is_cross_family_incompatible(&nat_only, &v4_only));
+        assert!(!is_cross_family_incompatible(&nat_only, &v4_only, now));
+    }
+
+    #[test]
+    fn dynamic_ipv4_suppression_makes_v4_only_peers_cross_family_incompatible_in_dial_policy() {
+        use std::sync::OnceLock;
+
+        // Simulates `bd-pub-v6only-jp`: RFC1918 IPv4 makes static ipv4_routable=true, IPv6 works.
+        static JP_GATE: OnceLock<IpFamilyGate> = OnceLock::new();
+        let gate = JP_GATE.get_or_init(|| IpFamilyGate::with_capabilities(true, true));
+        let policy = DialPolicy::with_gate(gate);
+        let t0 = Instant::now();
+        gate.record_success_at(IpFamily::V6, t0);
+
+        let v4_peer = Keypair::generate_ed25519().public().to_peer_id();
+        let relay = Keypair::generate_ed25519().public().to_peer_id();
+        let v4_addrs: Vec<Multiaddr> = vec![
+            "/ip4/34.4.210.149/udp/9010/quic-v1".parse().unwrap(),
+            format!("/ip6/2600:1900::1/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+                .parse()
+                .unwrap(),
+        ];
+        let circuit_dial: Multiaddr =
+            format!("/ip6/2600:1900::1/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{v4_peer}")
+                .parse()
+                .unwrap();
+
+        // Before IPv4 is suppressed, IPv4-only peer is NOT cross-family incompatible.
+        policy.note_peer_addrs(v4_peer, &v4_addrs);
+        assert!(!policy.is_cross_family_incompatible(&v4_peer, t0));
+        assert!(!policy.should_block_dial(&circuit_dial, t0));
+
+        // Once IPv4 is dynamically suppressed (e.g. 3 soft failures), IPv4-only peer IMMEDIATELY
+        // becomes cross-family incompatible and circuit dials are blocked in 0ms without re-Identify.
+        assert!(!gate.record_failure(IpFamily::V4, false, t0));
+        assert!(!gate.record_failure(IpFamily::V4, false, t0));
+        assert!(gate.record_failure(IpFamily::V4, false, t0));
+        assert!(is_cross_family_incompatible(&v4_addrs, gate, t0));
+        assert!(policy.is_cross_family_incompatible(&v4_peer, t0));
+        assert!(policy.should_block_dial(&circuit_dial, t0));
+    }
+
+    #[test]
+    fn circuit_dial_errors_engage_backoff_and_per_relay_cooldown_via_guard_transport() {
+        use crate::network::ip_family::DialPolicyGuardTransport;
+        use libp2p::TransportError;
+        use libp2p::core::transport::{DialOpts as TransportDialOpts, MemoryTransport, Transport};
+        use libp2p::swarm::DialError;
+        use std::sync::OnceLock;
+
+        static DUAL_GATE: OnceLock<IpFamilyGate> = OnceLock::new();
+        let gate = DUAL_GATE.get_or_init(|| IpFamilyGate::with_capabilities(true, true));
+        let policy = DialPolicy::with_gate(gate);
+        let mut transport =
+            DialPolicyGuardTransport::new(MemoryTransport::default(), policy.clone());
+
+        let relay1 = Keypair::generate_ed25519().public().to_peer_id();
+        let relay2 = Keypair::generate_ed25519().public().to_peer_id();
+        let target_a = Keypair::generate_ed25519().public().to_peer_id();
+        let target_b = Keypair::generate_ed25519().public().to_peer_id();
+        let target_c = Keypair::generate_ed25519().public().to_peer_id();
+
+        let dial_a_r1: Multiaddr =
+            format!("/ip4/198.51.100.1/tcp/9010/p2p/{relay1}/p2p-circuit/p2p/{target_a}")
+                .parse()
+                .unwrap();
+        let dial_b_r1: Multiaddr =
+            format!("/ip4/198.51.100.1/tcp/9010/p2p/{relay1}/p2p-circuit/p2p/{target_b}")
+                .parse()
+                .unwrap();
+        let dial_c_r2: Multiaddr =
+            format!("/ip4/198.51.100.2/tcp/9010/p2p/{relay2}/p2p-circuit/p2p/{target_c}")
+                .parse()
+                .unwrap();
+
+        let dial_err = DialError::Transport(vec![
+            (
+                dial_a_r1.clone(),
+                TransportError::Other(std::io::Error::other("Connect(ResourceLimitExceeded)")),
+            ),
+            (
+                dial_c_r2.clone(),
+                TransportError::Other(std::io::Error::other(
+                    "ResponseFromBehaviourCanceled(Canceled)",
+                )),
+            ),
+        ]);
+        let classified = classify_circuit_dial_error(&dial_err);
+        assert_eq!(classified.len(), 2);
+
+        let now = Instant::now();
+        for (target, relay, is_res_limit) in classified {
+            policy.record_circuit_dial_failure(target, relay, is_res_limit, now);
+        }
+
+        // target_a and target_c are both in per-target circuit backoff.
+        assert!(policy.is_circuit_blocked(&target_a, now));
+        assert!(policy.is_circuit_blocked(&target_c, now));
+        // relay1 hit ResourceLimitExceeded -> per-relay cooldown blocks even OTHER targets on relay1!
+        assert!(policy.is_relay_in_cooldown(&relay1, now));
+        assert!(!policy.is_relay_in_cooldown(&relay2, now));
+
+        let opts = TransportDialOpts {
+            role: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        };
+        assert!(matches!(
+            transport.dial(dial_a_r1.clone(), opts),
+            Err(TransportError::MultiaddrNotSupported(a)) if a == dial_a_r1
+        ));
+        assert!(matches!(
+            transport.dial(dial_b_r1.clone(), opts),
+            Err(TransportError::MultiaddrNotSupported(a)) if a == dial_b_r1
+        ));
+        assert!(matches!(
+            transport.dial(dial_c_r2.clone(), opts),
+            Err(TransportError::MultiaddrNotSupported(a)) if a == dial_c_r2
+        ));
     }
 }

@@ -61,6 +61,9 @@ fn filter_and_bound_peer_addrs(addrs: &[Multiaddr], allow_local: bool) -> Vec<St
     let filtered: Vec<Multiaddr> = addrs
         .iter()
         .filter(|addr| {
+            if crate::network::address_hygiene::is_ephemeral_nat_udp_addr(addr) {
+                return false;
+            }
             let valid = if allow_local {
                 is_dialable_addr_with_policy(addr, true)
             } else {

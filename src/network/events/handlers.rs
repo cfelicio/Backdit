@@ -7,6 +7,9 @@ pub(super) fn try_add_kad_address(
     addr: Multiaddr,
     allow_peer_loopback: bool,
 ) {
+    if crate::network::address_hygiene::is_ephemeral_nat_udp_addr(&addr) {
+        return;
+    }
     if !(crate::network::address_hygiene::is_dialable_addr_with_policy(
         &addr,
         ctx.allow_local_addrs,
@@ -432,11 +435,45 @@ pub(super) fn handle_identify_event(
             ctx.pow_verified_peers.clear();
         }
         ctx.pow_verified_peers.insert(peer_id);
+        // Strip ephemeral NAT-mapped UDP ports (e.g. `:1024`, `:52914`) from remote Identify
+        // listen addresses so they never enter DialPolicy, reliable-peer caches, or Kademlia.
+        let clean_listen_addrs: Vec<Multiaddr> = info
+            .listen_addrs
+            .iter()
+            .filter(|a| !crate::network::address_hygiene::is_ephemeral_nat_udp_addr(a))
+            .cloned()
+            .collect();
+
+        // Dynamically manage the AutoNAT v1 server pool: only register peers that are confirmed
+        // PUBLIC (advertising `/libp2p/circuit/relay/0.2.0/hop` + `/libp2p/autonat/1.0.0`) with
+        // a direct global routable listen address, so AutoNAT v1 never queries PRIVATE NAT'd VMs.
+        let advertises_hop = info
+            .protocols
+            .iter()
+            .any(|p| p.as_ref() == relay::HOP_PROTOCOL_NAME.as_ref());
+        let advertises_autonat_v1 = info
+            .protocols
+            .iter()
+            .any(|p| p.as_ref() == autonat::DEFAULT_PROTOCOL_NAME.as_ref());
+        if advertises_hop && advertises_autonat_v1 {
+            if let Some(direct_addr) = clean_listen_addrs
+                .iter()
+                .find(|a| crate::network::address_hygiene::is_direct_routable_external_addr(a))
+            {
+                swarm
+                    .behaviour_mut()
+                    .autonat
+                    .add_server(peer_id, Some(direct_addr.clone()));
+            }
+        } else if !ctx.bootnode_peers.contains(&peer_id) {
+            swarm.behaviour_mut().autonat.remove_server(&peer_id);
+        }
+
         // Update shared DialPolicy with this peer's advertised addresses before feeding
         // anything into Kademlia so cross-family incompatible /p2p-circuit addresses are skipped.
         ctx.nat_hysteresis
             .dial_policy()
-            .note_peer_addrs(peer_id, &info.listen_addrs);
+            .note_peer_addrs(peer_id, &clean_listen_addrs);
 
         // Synthesize `<observed_ip>:<listen_port>` TCP + QUIC candidates for AutoNAT dial-back so
         // port-forwarded nodes behind source-port-randomizing routers (e.g., OPNsense/pfSense)
@@ -503,8 +540,7 @@ pub(super) fn handle_identify_event(
             let allow_local = ctx.allow_local_addrs;
             let ip_gate = crate::network::ip_family::global();
             let now_inst = std::time::Instant::now();
-            let raw_cache_addrs: Vec<Multiaddr> = info
-                .listen_addrs
+            let raw_cache_addrs: Vec<Multiaddr> = clean_listen_addrs
                 .iter()
                 .filter(|addr| {
                     let dialable = if allow_local {
@@ -544,7 +580,7 @@ pub(super) fn handle_identify_event(
         // Add verified routable peer addresses to Kademlia (deduplicating /p2p-circuit per relay).
         let allow_peer_loopback = ctx.allow_auto_loopback && ctx.loopback_peers.contains(&peer_id);
         let deduped_listen_addrs = crate::network::relay_addr::deduplicate_circuit_addrs(
-            info.listen_addrs,
+            clean_listen_addrs,
             crate::network::ip_family::global(),
             std::time::Instant::now(),
         );
@@ -577,6 +613,53 @@ fn evict_direct_external_addresses(
             "Evicted unreachable direct external addresses after PUBLIC -> PRIVATE demotion"
         );
         log_external_addresses(swarm, "autonat_demoted_private");
+    }
+}
+
+pub(super) fn handle_autonat_probe_error(
+    swarm: &mut Swarm<BackditBehaviour>,
+    ctx: &mut EventHandlerContext<'_>,
+    peer: Option<PeerId>,
+    error: &autonat::OutboundProbeError,
+) {
+    // Only an explicit dial-back failure (`Response(DialError)`) from a remote AutoNAT
+    // server proves our external address is unreachable. Transport/protocol errors such
+    // as `OutboundRequest(Io(UnexpectedEof))`, `UnsupportedProtocols`, `ConnectionClosed`,
+    // or `NoServer` MUST NEVER count toward PUBLIC -> PRIVATE demotion.
+    let is_dial_back_failure = matches!(
+        error,
+        autonat::OutboundProbeError::Response(autonat::ResponseError::DialError)
+    );
+    if !is_dial_back_failure {
+        debug!(
+            peer = ?peer,
+            error = ?error,
+            "Ignoring non-dial-back AutoNAT outbound probe error"
+        );
+        return;
+    }
+    if ctx.nat_hysteresis.effective_status() == super::EffectiveNatStatus::Public {
+        warn!(
+            peer = ?peer,
+            error = ?error,
+            "AutoNAT outbound dial-back probe failed while PUBLIC"
+        );
+    } else {
+        debug!(
+            peer = ?peer,
+            error = ?error,
+            "AutoNAT outbound dial-back probe failed"
+        );
+    }
+    if let Some(peer) = peer
+        && ctx.nat_hysteresis.on_probe_failure(peer)
+    {
+        info!("🔒 AutoNAT direct probes persistently failed; demoting PUBLIC -> PRIVATE");
+        evict_direct_external_addresses(swarm, ctx.nat_hysteresis);
+        swarm
+            .behaviour_mut()
+            .kademlia
+            .set_mode(Some(KadMode::Client));
     }
 }
 
@@ -627,29 +710,7 @@ pub(super) fn handle_autonat_event(
         autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Error {
             peer, error, ..
         }) => {
-            if ctx.nat_hysteresis.effective_status() == super::EffectiveNatStatus::Public {
-                warn!(
-                    peer = ?peer,
-                    error = ?error,
-                    "AutoNAT outbound dial-back probe failed while PUBLIC"
-                );
-            } else {
-                debug!(
-                    peer = ?peer,
-                    error = ?error,
-                    "AutoNAT outbound dial-back probe failed"
-                );
-            }
-            if let Some(peer) = peer
-                && ctx.nat_hysteresis.on_probe_failure(peer)
-            {
-                info!("🔒 AutoNAT direct probes persistently failed; demoting PUBLIC -> PRIVATE");
-                evict_direct_external_addresses(swarm, ctx.nat_hysteresis);
-                swarm
-                    .behaviour_mut()
-                    .kademlia
-                    .set_mode(Some(KadMode::Client));
-            }
+            handle_autonat_probe_error(swarm, ctx, peer, &error);
         }
         autonat::Event::StatusChanged { new, .. } => {
             if ctx.nat_hysteresis.is_bootstrap() {

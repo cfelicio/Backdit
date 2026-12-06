@@ -141,12 +141,16 @@ pub(in crate::network) fn build_swarm_with_options(
         // bootnodes), 30s server throttle, 30s retry interval, and a 2-minute refresh interval
         // (default 15m) so both PRIVATE -> PUBLIC promotion and PUBLIC -> PRIVATE demotion
         // (e.g. closing a router port forward) converge within a few minutes.
+        // `use_connected: false` prevents AutoNAT v1 from sending dial-back probes to arbitrary
+        // PRIVATE NAT'd peers; servers are registered explicitly from bootnodes and confirmed
+        // PUBLIC peers advertising hop+autonat support.
         let autonat_config = autonat::Config {
             boot_delay: std::time::Duration::from_secs(5),
             retry_interval: std::time::Duration::from_secs(30),
             refresh_interval: std::time::Duration::from_secs(120),
             confidence_max: 2,
             throttle_server_period: std::time::Duration::from_secs(30),
+            use_connected: false,
             ..autonat::Config::default()
         };
         let autonat = crate::network::support_behaviours::FilteredAutoNatV1::new(

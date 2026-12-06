@@ -89,6 +89,9 @@ fn dial_ip(addr: &Multiaddr) -> Option<IpAddr> {
 /// Soft (timeout-based) suppression is never triggered while a family has any active direct
 /// connection or succeeded within this recent grace window.
 const RECENT_SUCCESS_GRACE: Duration = Duration::from_secs(15 * 60);
+/// Maximum time a single half-open re-probe dial may remain in flight before the gate
+/// re-suppresses automatically if no result callback arrives.
+const HALF_OPEN_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Health {
@@ -101,6 +104,10 @@ struct Health {
     last_success: Option<Instant>,
     suppressed_until: Option<Instant>,
     suppressions: u32,
+    /// Timestamp when the single half-open re-probe dial was admitted after `suppressed_until`
+    /// expired. While `Some`, all other dials on this family are rejected so an expired
+    /// suppression window never unleashes a multi-peer dial storm.
+    half_open_probe_started: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -161,14 +168,92 @@ impl IpFamilyGate {
             .is_some_and(|until| until > now)
     }
 
-    /// Whether direct dials for `family` are currently worthwhile.
+    /// Whether direct dials for `family` are currently worthwhile (not unroutable, not
+    /// suppressed, and not already holding an in-flight half-open re-probe).
     pub fn allows(&self, family: IpFamily, now: Instant) -> bool {
         let state = self.lock();
         let idx = family.index();
-        state.routable[idx]
-            && !state.health[idx]
-                .suppressed_until
-                .is_some_and(|until| until > now)
+        if !state.routable[idx] {
+            return false;
+        }
+        let health = &state.health[idx];
+        if health.suppressed_until.is_some_and(|until| until > now) {
+            return false;
+        }
+        if health
+            .half_open_probe_started
+            .is_some_and(|started| now.saturating_duration_since(started) < HALF_OPEN_PROBE_TIMEOUT)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `true` if `family` is locally routable AND NOT currently suppressed (including
+    /// during a half-open re-probe window before a direct global connection succeeds).
+    ///
+    /// Used by `DialPolicy::is_cross_family_incompatible` so an IPv6-only host with an RFC1918
+    /// IPv4 interface immediately treats IPv4-only peers as cross-family incompatible once IPv4
+    /// is dynamically suppressed, and keeps them incompatible until an IPv4 dial actually succeeds.
+    pub fn is_effectively_routable(&self, family: IpFamily, now: Instant) -> bool {
+        let state = self.lock();
+        let idx = family.index();
+        if !state.routable[idx] {
+            return false;
+        }
+        let health = &state.health[idx];
+        if health.suppressed_until.is_some() {
+            // Even if `until <= now` (half-open re-probe), remain effectively unroutable until
+            // a direct global connection on this family actually succeeds and clears suppression.
+            let _ = now;
+            return false;
+        }
+        true
+    }
+
+    /// Admit a transport dial to `addr`, enforcing static unroutability, dynamic suppression, and
+    /// half-open single-probe gating.
+    ///
+    /// When a suppression window expires (`now >= suppressed_until`), at most **1** probe dial on
+    /// that family is admitted; all concurrent dials are rejected until that probe either succeeds
+    /// (lifting suppression) or fails (extending suppression up to `MAX_SUPPRESSION`).
+    pub fn try_admit_dial(&self, addr: &Multiaddr, now: Instant) -> bool {
+        let Some(family) = dial_family(addr) else {
+            return true;
+        };
+        if let Some(ip) = dial_ip(addr)
+            && !is_global_unicast_ip(ip)
+        {
+            return true;
+        }
+        let mut state = self.lock();
+        let idx = family.index();
+        if !state.routable[idx] {
+            return false;
+        }
+        let health = &mut state.health[idx];
+        let Some(until) = health.suppressed_until else {
+            return true;
+        };
+        if now < until {
+            return false;
+        }
+        // Suppression window expired: half-open single-probe state.
+        if let Some(started) = health.half_open_probe_started {
+            if now.saturating_duration_since(started) < HALF_OPEN_PROBE_TIMEOUT {
+                return false;
+            }
+            // Previous probe never reported back within timeout; re-suppress immediately.
+            let window = MIN_SUPPRESSION
+                .saturating_mul(1 << health.suppressions.min(1))
+                .min(MAX_SUPPRESSION);
+            health.suppressions = health.suppressions.saturating_add(1);
+            health.suppressed_until = Some(now + window);
+            health.half_open_probe_started = None;
+            return false;
+        }
+        health.half_open_probe_started = Some(now);
+        true
     }
 
     /// Whether a single address is worth dialing. Non-global and family-agnostic addresses are
@@ -204,6 +289,11 @@ impl IpFamilyGate {
         } else if state.health[idx]
             .suppressed_until
             .is_some_and(|until| until > now)
+            || state.health[idx]
+                .half_open_probe_started
+                .is_some_and(|started| {
+                    now.saturating_duration_since(started) < HALF_OPEN_PROBE_TIMEOUT
+                })
         {
             Verdict::Suppressed
         } else {
@@ -212,28 +302,17 @@ impl IpFamilyGate {
     }
 
     /// Drop addresses of unroutable or suppressed families.
-    ///
-    /// When *every* address was dropped only because of temporary suppression, the original list
-    /// is returned unchanged: that dial doubles as the slow periodic re-probe of the dead family.
     pub fn filter_dial_addrs(&self, addrs: Vec<Multiaddr>, now: Instant) -> FilteredDialAddrs {
         let mut kept = Vec::with_capacity(addrs.len());
         let mut dropped_unroutable = 0;
-        let mut suppressed = Vec::new();
+        let mut dropped_suppressed = 0;
         for addr in addrs {
             match self.classify(&addr, now) {
                 Verdict::Allow => kept.push(addr),
                 Verdict::Unroutable => dropped_unroutable += 1,
-                Verdict::Suppressed => suppressed.push(addr),
+                Verdict::Suppressed => dropped_suppressed += 1,
             }
         }
-        if kept.is_empty() && dropped_unroutable == 0 && !suppressed.is_empty() {
-            return FilteredDialAddrs {
-                addrs: suppressed,
-                dropped_unroutable: 0,
-                dropped_suppressed: 0,
-            };
-        }
-        let dropped_suppressed = suppressed.len();
         FilteredDialAddrs {
             addrs: kept,
             dropped_unroutable,
@@ -288,6 +367,7 @@ impl IpFamilyGate {
         health.last_success = Some(now);
         health.suppressed_until = None;
         health.suppressions = 0;
+        health.half_open_probe_started = None;
     }
 
     /// Track closure of a direct global-unicast connection previously passed to
@@ -322,6 +402,7 @@ impl IpFamilyGate {
         health.last_success = Some(now);
         health.suppressed_until = None;
         health.suppressions = 0;
+        health.half_open_probe_started = None;
     }
 
     /// A direct dial over `family` failed. `hard` failures (`ENETUNREACH`/`EHOSTUNREACH`) count as
@@ -335,12 +416,18 @@ impl IpFamilyGate {
     /// Returns `true` when this call started (or extended) a suppression window.
     pub fn record_failure(&self, family: IpFamily, hard: bool, now: Instant) -> bool {
         let mut state = self.lock();
+        if !state.routable[family.index()] {
+            // Never record soft-suppression strikes or log suppression warnings for an IP family
+            // that is already statically unroutable on this host.
+            return false;
+        }
         let other_ok = state.health[1 - family.index()].ever_succeeded
             && state.health[1 - family.index()].consecutive_failures == 0;
         let health = &mut state.health[family.index()];
         if health.suppressed_until.is_some_and(|until| until > now) {
             return false;
         }
+        health.half_open_probe_started = None;
         if !hard {
             if health.active_direct_conns > 0 {
                 return false;
@@ -405,15 +492,19 @@ fn route_source(bind: &str, target: &str) -> Option<IpAddr> {
 }
 
 /// Extract `(address, is_hard_failure)` pairs from a failed outgoing dial.
+///
+/// Local rejections (`TransportError::MultiaddrNotSupported`, emitted in 0ms by
+/// `IpFamilyGuardTransport` / `DialPolicyGuardTransport`) are excluded so they never count as
+/// network dial failures or trigger spurious soft-suppression warnings.
 pub fn classify_dial_error(error: &DialError) -> Vec<(Multiaddr, bool)> {
     let DialError::Transport(failures) = error else {
         return Vec::new();
     };
     failures
         .iter()
-        .map(|(addr, err)| {
-            let hard = matches!(err, TransportError::Other(io) if is_unreachable(io));
-            (addr.clone(), hard)
+        .filter_map(|(addr, err)| match err {
+            TransportError::MultiaddrNotSupported(_) => None,
+            TransportError::Other(io) => Some((addr.clone(), is_unreachable(io))),
         })
         .collect()
 }
@@ -478,10 +569,10 @@ impl<T: Transport> Transport for IpFamilyGuardTransport<T> {
         addr: Multiaddr,
         opts: TransportDialOpts,
     ) -> Result<Self::Dial, TransportError<Self::Error>> {
-        if self.gate.is_unroutable_addr(&addr) {
+        if !self.gate.try_admit_dial(&addr, Instant::now()) {
             tracing::trace!(
                 addr = %addr,
-                "IpFamilyGuardTransport blocked dial to locally unroutable IP family"
+                "IpFamilyGuardTransport blocked dial to unroutable/suppressed IP family"
             );
             return Err(TransportError::MultiaddrNotSupported(addr));
         }
@@ -631,21 +722,78 @@ mod tests {
     }
 
     #[test]
-    fn all_suppressed_list_is_kept_as_reprobe() {
+    fn half_open_reprobe_admits_single_dial_and_resuppresses_on_failure() {
         let gate = IpFamilyGate::with_capabilities(true, true);
-        let now = Instant::now();
-        gate.record_success(IpFamily::V6);
-        assert!(gate.record_failure(IpFamily::V4, true, now));
-        let only_v4 = vec![ma("/ip4/35.210.2.3/udp/9010/quic-v1")];
-        let out = gate.filter_dial_addrs(only_v4.clone(), now);
-        assert_eq!(out.addrs, only_v4);
-        let mixed = vec![
-            ma("/ip4/35.210.2.3/udp/9010/quic-v1"),
-            ma("/ip6/2600:1900::1/udp/9010/quic-v1"),
-        ];
-        let out = gate.filter_dial_addrs(mixed, now);
-        assert_eq!(out.addrs, vec![ma("/ip6/2600:1900::1/udp/9010/quic-v1")]);
+        let t0 = Instant::now();
+        gate.record_success_at(IpFamily::V6, t0);
+        let v4_a = ma("/ip4/35.210.2.3/udp/9010/quic-v1");
+        let v4_b = ma("/ip4/35.211.176.102/udp/9010/quic-v1");
+        let v6_a = ma("/ip6/2600:1900::1/udp/9010/quic-v1");
+
+        // Suppress IPv4.
+        assert!(gate.record_failure(IpFamily::V4, true, t0));
+        assert!(gate.is_suppressed(IpFamily::V4, t0));
+        assert!(!gate.is_effectively_routable(IpFamily::V4, t0));
+        assert!(!gate.try_admit_dial(&v4_a, t0));
+
+        // While suppressed, filter_dial_addrs drops suppressed addresses instead of unleashing them.
+        let only_v4 = vec![v4_a.clone()];
+        let out = gate.filter_dial_addrs(only_v4, t0);
+        assert!(out.addrs.is_empty());
         assert_eq!(out.dropped_suppressed, 1);
+
+        let mixed = vec![v4_a.clone(), v6_a.clone()];
+        let out = gate.filter_dial_addrs(mixed, t0);
+        assert_eq!(out.addrs, vec![v6_a]);
+        assert_eq!(out.dropped_suppressed, 1);
+
+        // Once suppression window expires, half-open allows AT MOST 1 probe dial.
+        let t1 = t0 + MIN_SUPPRESSION + Duration::from_secs(1);
+        assert!(!gate.is_effectively_routable(IpFamily::V4, t1));
+        assert!(
+            gate.try_admit_dial(&v4_a, t1),
+            "first half-open probe must be admitted"
+        );
+        assert!(
+            !gate.try_admit_dial(&v4_b, t1),
+            "second concurrent dial during half-open probe must be blocked"
+        );
+
+        // If the single probe fails, suppression immediately extends to MAX_SUPPRESSION (30 min).
+        assert!(gate.record_failure(IpFamily::V4, false, t1 + Duration::from_secs(5)));
+        assert!(gate.is_suppressed(IpFamily::V4, t1 + Duration::from_secs(60)));
+        assert!(!gate.try_admit_dial(&v4_a, t1 + Duration::from_secs(60)));
+
+        // Direct global success lifts suppression completely.
+        let t2 = t1 + Duration::from_secs(5) + MAX_SUPPRESSION + Duration::from_secs(1);
+        assert!(gate.try_admit_dial(&v4_a, t2));
+        gate.note_connection_opened(&v4_a, t2);
+        assert!(gate.is_effectively_routable(IpFamily::V4, t2));
+        assert!(gate.try_admit_dial(&v4_b, t2));
+    }
+
+    #[test]
+    fn statically_unroutable_family_and_multiaddr_not_supported_never_trigger_soft_suppression() {
+        let gate = IpFamilyGate::with_capabilities(true, false);
+        let t0 = Instant::now();
+        gate.record_success_at(IpFamily::V4, t0);
+
+        // Even repeated failures on statically unroutable IPv6 must NEVER start suppression.
+        let v6_global = ma("/ip6/2600:1900::1/udp/9010/quic-v1");
+        for _ in 0..5 {
+            assert!(
+                gate.note_dial_result(&v6_global, false, false, t0)
+                    .is_none()
+            );
+            assert!(!gate.is_suppressed(IpFamily::V6, t0));
+        }
+
+        // MultiaddrNotSupported from IpFamilyGuardTransport is excluded by classify_dial_error.
+        let rejected = DialError::Transport(vec![(
+            v6_global.clone(),
+            TransportError::MultiaddrNotSupported(v6_global),
+        )]);
+        assert!(classify_dial_error(&rejected).is_empty());
     }
 
     #[test]

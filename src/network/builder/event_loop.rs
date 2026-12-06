@@ -1,7 +1,7 @@
 use super::setup::{
     BootnodeDialer, ListenerSetup, RelayPolicy, bind_listeners_and_bootnodes,
-    drop_bootnode_relays_after_migration, prune_headroom, try_migrate_bootnode_relay,
-    try_reserve_relay,
+    drop_bootnode_relays_after_migration, drop_stale_relay_and_failover, prune_headroom,
+    try_migrate_bootnode_relay, try_reserve_relay,
 };
 use super::*;
 use crate::network::ip_family::{self, CAPABILITY_REFRESH_INTERVAL, IpFamily};
@@ -737,14 +737,20 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     } else if ipv4_listeners.remove(listener_id) {
                         warn!(listener_id = ?listener_id, error = %error, "IPv4 listener failed");
                     } else if let Some(relay_peer) = relay_listeners.remove(listener_id) {
-                        failed_relay_peers.insert(relay_peer, Instant::now() + Duration::from_secs(60));
-                        if !bootnode_peers.contains(&relay_peer) {
-                            swarm.behaviour().keep_alive.unpin(&relay_peer);
-                        }
-                        if !relay_listeners.values().any(|p| p == &relay_peer) {
-                            headroom.remove_relay_reservation(&relay_peer);
-                        }
-                        warn!(relay_peer = %relay_peer, error = ?error, "Relay reservation listener failed");
+                        let _ = swarm.remove_listener(*listener_id);
+                        warn!(relay_peer = %relay_peer, error = ?error, "Relay reservation listener failed; initiating failover");
+                        let should_failover = !nat_hysteresis.is_bootstrap()
+                            && nat_hysteresis.effective_status()
+                                == crate::network::events::EffectiveNatStatus::Private;
+                        drop_stale_relay_and_failover(
+                            &mut swarm,
+                            &mut headroom,
+                            &mut relay_listeners,
+                            &mut failed_relay_peers,
+                            relay_policy!(),
+                            relay_peer,
+                            should_failover,
+                        );
                     }
                 }
                 if let libp2p::swarm::SwarmEvent::ListenerClosed {
@@ -756,14 +762,19 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     ipv4_listeners.remove(listener_id);
                     ipv6_listeners.remove(listener_id);
                     if let Some(relay_peer) = relay_listeners.remove(listener_id) {
-                        failed_relay_peers.insert(relay_peer, Instant::now() + Duration::from_secs(60));
-                        if !bootnode_peers.contains(&relay_peer) {
-                            swarm.behaviour().keep_alive.unpin(&relay_peer);
-                        }
-                        if !relay_listeners.values().any(|p| p == &relay_peer) {
-                            headroom.remove_relay_reservation(&relay_peer);
-                        }
-                        info!(relay_peer = %relay_peer, reason = ?reason, "Relay reservation listener closed");
+                        info!(relay_peer = %relay_peer, reason = ?reason, "Relay reservation listener closed; initiating failover");
+                        let should_failover = !nat_hysteresis.is_bootstrap()
+                            && nat_hysteresis.effective_status()
+                                == crate::network::events::EffectiveNatStatus::Private;
+                        drop_stale_relay_and_failover(
+                            &mut swarm,
+                            &mut headroom,
+                            &mut relay_listeners,
+                            &mut failed_relay_peers,
+                            relay_policy!(),
+                            relay_peer,
+                            should_failover,
+                        );
                     }
                 }
                 let allow_auto_loopback = config.allow_local_peers.is_none()
@@ -901,6 +912,27 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     }
                 }
                 if let libp2p::swarm::SwarmEvent::OutgoingConnectionError { error, .. } = &event {
+                    let now = Instant::now();
+                    // Back off failed `/p2p-circuit/p2p/<target>` dials (`ResourceLimitExceeded`,
+                    // `Unsupported`, `ReservationRefused`, `NoReservation`, `Canceled`) so a
+                    // failing circuit target or saturated relay is not hammered every 5-10s.
+                    for (target, relay, is_resource_limit) in
+                        crate::network::relay_addr::classify_circuit_dial_error(error)
+                    {
+                        let delay = nat_hysteresis.dial_policy().record_circuit_dial_failure(
+                            target,
+                            relay,
+                            is_resource_limit,
+                            now,
+                        );
+                        tracing::debug!(
+                            target = %target,
+                            relay = ?relay,
+                            is_resource_limit = is_resource_limit,
+                            backoff_secs = delay.as_secs(),
+                            "Recorded circuit dial failure backoff in DialPolicy"
+                        );
+                    }
                     // Count at most one soft failure per IP family per OutgoingConnectionError so
                     // multi-address fanout to a single unreachable peer does not burn 3 strikes at once.
                     let mut counted_soft_family = [false; 2];
@@ -914,13 +946,13 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             counted_soft_family[fam.index()] = true;
                         }
                         if let Some(family) =
-                            ip_gate.note_dial_result(&addr, false, hard, Instant::now())
+                            ip_gate.note_dial_result(&addr, false, hard, now)
                         {
                             warn!(
                                 family = family.label(),
                                 addr = %addr,
                                 hard_failure = hard,
-                                "Direct dials over this IP family keep failing while the other family works; suppressing them (re-probe in 15-30 min) and preferring /p2p-circuit relays"
+                                "Direct dials over this IP family keep failing while the other family works; suppressing them (half-open single-probe in 15-30 min) and preferring /p2p-circuit relays"
                             );
                             purge_kad_family(&mut swarm, family);
                         }
@@ -974,6 +1006,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         relay_directory.forget(peer_id);
                         if !bootnode_peers.contains(peer_id) {
                             swarm.behaviour().keep_alive.unpin(peer_id);
+                            swarm.behaviour_mut().autonat.remove_server(peer_id);
                         }
                         headroom.remove_relay_reservation(peer_id);
                         if !nat_hysteresis.is_bootstrap()
@@ -1039,6 +1072,8 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             .set_public_enabled(false)
                         {
                             info!("Node is PRIVATE: disabled community Circuit Relay v2 server");
+                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                            swarm.behaviour_mut().identify.push(connected);
                         }
                         headroom.set_nat_private(true);
                         try_reserve_relay(
@@ -1053,6 +1088,8 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             info!(
                                 "Node is PUBLIC: enabled signaling-only community Circuit Relay v2 server (60s / 128 KiB)"
                             );
+                            let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
+                            swarm.behaviour_mut().identify.push(connected);
                         }
                         headroom.set_nat_private(false);
                     }
@@ -1101,8 +1138,32 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     identify::Event::Received { peer_id, info, .. },
                 )) = &event
                 {
-                    relay_directory.note_identify(*peer_id, info);
-                    identify_from = Some(*peer_id);
+                    let peer = *peer_id;
+                    relay_directory.note_identify(peer, info);
+                    identify_from = Some(peer);
+                    // If our currently reserved relay dropped `/libp2p/circuit/relay/0.2.0/hop`
+                    // (e.g. community relay demoted PUBLIC -> PRIVATE), immediately tear down
+                    // the stale circuit listener and fail over to a healthy relay.
+                    if relay_listeners.values().any(|p| *p == peer)
+                        && !relay_directory.is_hop_capable(&peer)
+                    {
+                        info!(
+                            relay_peer = %peer,
+                            "Active relay no longer advertises /hop in Identify; failing over immediately"
+                        );
+                        let should_failover = !nat_hysteresis.is_bootstrap()
+                            && nat_hysteresis.effective_status()
+                                == crate::network::events::EffectiveNatStatus::Private;
+                        drop_stale_relay_and_failover(
+                            &mut swarm,
+                            &mut headroom,
+                            &mut relay_listeners,
+                            &mut failed_relay_peers,
+                            relay_policy!(),
+                            peer,
+                            should_failover,
+                        );
+                    }
                 }
                 if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
                     relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },

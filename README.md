@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/cfelicio/backdit/actions/workflows/ci.yml/badge.svg)](https://github.com/cfelicio/backdit/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
-[![Version: 0.1.12](https://img.shields.io/badge/version-0.1.12-green)](Cargo.toml)
+[![Version: 0.1.13](https://img.shields.io/badge/version-0.1.13-green)](Cargo.toml)
 [![Website: backdit.org](https://img.shields.io/badge/website-backdit.org-0ea5e9)](https://backdit.org)
 
 <img width="3468" height="1174" alt="image" src="https://github.com/user-attachments/assets/7179172b-a745-4996-9efa-09e2eaf0ef6c" />
@@ -16,7 +16,7 @@
 Backdit is delivered as a **single self-contained binary** with an **embedded React/Vite Web UI**. You contribute disk space to peers and store encrypted, erasure-coded offsite backups in return, accounted bilaterally in `GiB-hours` without tokens, blockchains, or central servers.
 
 > [!CAUTION]
-> ## Early Alpha / Unaudited Software (`v0.1.12`)
+> ## Early Alpha / Unaudited Software (`v0.1.13`)
 >
 > Backdit is **early alpha, unaudited software**. It has NOT undergone an independent cryptographic or security audit, and real-world WAN soak testing across diverse residential ISPs is still ahead. Use at your own risk.
 >
@@ -113,7 +113,7 @@ Backdit's default `open` mode ships with built-in public bootnodes and `allow_de
 - [Bootnode Hosting](docs/BOOTNODE_HOSTING.md): Running a pure zero-storage `Bootstrap` node (`systemd`, Docker, `iptables`/`ip6tables` `/64` guards, DNS failover, and cloud provider caveats).
 - [Testing & Verification](docs/TESTING.md): Exact test inventory, verification commands, and unproven WAN milestones.
 - [Security Policy](SECURITY.md): Unaudited-alpha notice and private vulnerability reporting.
-- [Changelog](CHANGELOG.md): `0.1.12` release notes and history.
+- [Changelog](CHANGELOG.md): `0.1.13` release notes and history.
 
 ---
 
