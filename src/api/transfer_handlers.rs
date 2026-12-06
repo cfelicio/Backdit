@@ -99,6 +99,7 @@ pub async fn list_transfers(
                 eta_seconds: t.eta_seconds(now),
                 started_at: t.started_at,
                 error,
+                has_retained_source: t.source_path.is_some(),
             }
         })
         .collect();

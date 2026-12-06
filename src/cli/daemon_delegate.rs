@@ -103,9 +103,14 @@ pub fn delete(file_id: Uuid) -> anyhow::Result<()> {
 fn finish_unsuccessful(what: &str, outcome: TransferOutcome) -> anyhow::Result<()> {
     match outcome {
         TransferOutcome::Failed { error } => anyhow::bail!("{what} failed: {error}"),
-        TransferOutcome::Paused => anyhow::bail!(
-            "{what} is paused in the daemon; resume it from the Web UI transfers panel"
-        ),
+        TransferOutcome::Paused { reason } => match reason.as_deref().filter(|s| !s.is_empty()) {
+            Some(detail) => anyhow::bail!(
+                "{what} paused in the daemon: {detail} (resume it from the Web UI transfers panel)"
+            ),
+            None => anyhow::bail!(
+                "{what} is paused in the daemon; resume it from the Web UI transfers panel"
+            ),
+        },
         TransferOutcome::NotObserved => {
             anyhow::bail!(
                 "{what} was queued, but no transfer appeared within {APPEAR_GRACE:?}; \

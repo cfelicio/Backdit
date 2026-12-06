@@ -79,6 +79,9 @@ pub struct NatHysteresis {
     /// Externally confirmed addresses (AutoNAT v1 probe responses and AutoNAT v2 per-address
     /// confirmations). Tracked so IPv4 and IPv6 reachability are judged independently.
     confirmed: HashSet<Multiaddr>,
+    /// Deduplicated relay circuit advertisements logged per `(relay_peer, ip_family)`.
+    logged_relay_circuits:
+        HashMap<(PeerId, Option<crate::network::ip_family::IpFamily>), Multiaddr>,
 }
 
 impl NatHysteresis {
@@ -97,6 +100,7 @@ impl NatHysteresis {
             observed_ip_voters: HashMap::new(),
             probed_port_candidates: HashSet::new(),
             confirmed: HashSet::new(),
+            logged_relay_circuits: HashMap::new(),
         }
     }
 
@@ -131,21 +135,64 @@ impl NatHysteresis {
     }
 
     /// Record an externally confirmed (dial-back verified) direct address.
+    /// Normalizes away any trailing `/p2p/<peer_id>` so `(ip, proto, port)` is stored once.
     /// Returns `true` if the address was accepted as a direct confirmable address.
     pub fn note_confirmed(&mut self, addr: &Multiaddr) -> bool {
         const MAX_CONFIRMED: usize = 16;
-        if !self.is_confirmable_public_addr(addr) {
+        let canonical = crate::network::address_hygiene::strip_trailing_p2p(addr);
+        if !self.is_confirmable_public_addr(&canonical) {
             return false;
         }
         if self.confirmed.len() < MAX_CONFIRMED {
-            self.confirmed.insert(addr.clone());
+            self.confirmed.insert(canonical);
         }
         true
     }
 
     /// Forget an address whose confirmation expired (`ExternalAddrExpired`).
     pub fn note_expired(&mut self, addr: &Multiaddr) {
+        let canonical = crate::network::address_hygiene::strip_trailing_p2p(addr);
+        self.confirmed.remove(&canonical);
         self.confirmed.remove(addr);
+    }
+
+    /// Returns a snapshot of all currently confirmed direct external addresses.
+    pub fn confirmed_addrs(&self) -> Vec<Multiaddr> {
+        self.confirmed.iter().cloned().collect()
+    }
+
+    /// Clears all confirmed direct external addresses (e.g., upon `PUBLIC -> PRIVATE` demotion).
+    pub fn clear_confirmed(&mut self) {
+        self.confirmed.clear();
+    }
+
+    /// Returns `true` if this `/p2p-circuit` listen address should be logged at `info!` level
+    /// (first advertisement for this `(relay_peer, ip_family)` or a changed address), suppressing
+    /// duplicate transport/DNS variants and hourly renewal log spam.
+    pub fn should_log_relay_circuit(&mut self, addr: &Multiaddr) -> bool {
+        let Some(relay_peer) = crate::network::relay_addr::relay_peer_id(addr) else {
+            return true;
+        };
+        let family = crate::network::ip_family::dial_family(addr);
+        let key = (relay_peer, family);
+        if self.logged_relay_circuits.get(&key) == Some(addr) {
+            return false;
+        }
+        // Only log the first/best canonical circuit per (relay_peer, family); if another variant
+        // for the same relay+family is already logged, suppress duplicate info logs.
+        if self.logged_relay_circuits.contains_key(&key) {
+            return false;
+        }
+        self.logged_relay_circuits.insert(key, addr.clone());
+        true
+    }
+
+    /// Removes tracked relay circuit advertisement state when a relay listener expires.
+    pub fn clear_relay_circuit(&mut self, addr: &Multiaddr) {
+        if let Some(relay_peer) = crate::network::relay_addr::relay_peer_id(addr) {
+            let family = crate::network::ip_family::dial_family(addr);
+            self.logged_relay_circuits.remove(&(relay_peer, family));
+        }
     }
 
     /// IP families (IPv4 / IPv6) that currently have at least one confirmed external address.
@@ -273,16 +320,20 @@ impl NatHysteresis {
     }
 
     /// Record a failed AutoNAT outbound dial-back probe from a specific remote peer.
-    /// Returns `true` if persistent failures with zero confirmed direct addresses demoted `Public`
-    /// back to `Private`.
+    /// Returns `true` if persistent failures demoted `Public` back to `Private`.
+    ///
+    /// Dual-stack nodes with 2 independently confirmed IP families (`{V4, V6}`) are not demoted
+    /// by a single-family v1 probe error; single-family nodes (or nodes with zero confirmed
+    /// addresses) demote once 2 distinct remote peers fail dial-back.
     pub fn on_probe_failure(&mut self, peer: PeerId) -> bool {
         if !self.is_bootstrap() {
             self.private_failure_peers.insert(peer);
             if !self.has_explicit_external
-                && self.confirmed.is_empty()
+                && self.confirmed_families().len() <= 1
                 && self.effective == EffectiveNatStatus::Public
                 && self.private_failure_peers.len() >= 2
             {
+                self.confirmed.clear();
                 self.effective = EffectiveNatStatus::Private;
                 return true;
             }
@@ -321,8 +372,12 @@ impl NatHysteresis {
             }
             autonat::NatStatus::Private => {
                 // AutoNAT v1 reports one global verdict and is blind to families it did not test.
-                // An address independently confirmed by AutoNAT v2 (or a v1 dial-back) outranks it.
-                if !self.confirmed.is_empty() && self.effective == EffectiveNatStatus::Public {
+                // On dual-stack hosts with both IPv4 and IPv6 independently confirmed, hold Public
+                // until both families expire. On single-family hosts, persistent distinct-peer
+                // failures allow clean PUBLIC -> PRIVATE demotion.
+                if self.confirmed_families().len() > 1
+                    && self.effective == EffectiveNatStatus::Public
+                {
                     return self.effective;
                 }
                 let required_distinct_failures = if self.has_explicit_external {
@@ -333,6 +388,7 @@ impl NatHysteresis {
                     0
                 };
                 if self.private_failure_peers.len() >= required_distinct_failures {
+                    self.confirmed.clear();
                     self.effective = EffectiveNatStatus::Private;
                 }
             }
@@ -1041,5 +1097,49 @@ mod tests {
         assert!(!state.zero_storage_peers().contains(&peer));
         assert!(!state.pool_closed_peers().contains(&peer));
         assert!(!state.peer_capacity_tiers().contains_key(&peer));
+    }
+
+    #[test]
+    fn single_family_public_demotes_to_private_after_two_distinct_probe_failures() {
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+        let local_peer = PeerId::random();
+        let bare: Multiaddr = "/ip4/50.68.114.30/udp/9010/quic-v1".parse().unwrap();
+        let with_p2p: Multiaddr = format!("/ip4/50.68.114.30/udp/9010/quic-v1/p2p/{local_peer}")
+            .parse()
+            .unwrap();
+
+        assert!(h.on_direct_probe_success(&bare));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+        // Bare and /p2p-suffixed variants deduplicate to a single canonical entry.
+        assert!(h.note_confirmed(&with_p2p));
+        assert_eq!(h.confirmed_addrs(), vec![bare.clone()]);
+
+        // First failure holds PUBLIC.
+        assert!(!h.on_probe_failure(PeerId::random()));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+
+        // Second distinct peer failure demotes single-family PUBLIC -> PRIVATE and clears confirmed.
+        assert!(h.on_probe_failure(PeerId::random()));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Private);
+        assert!(h.confirmed_addrs().is_empty());
+    }
+
+    #[test]
+    fn relay_circuit_log_deduplicates_variants_and_renewals() {
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, false);
+        let relay = PeerId::random();
+        let a1: Multiaddr = format!("/ip4/129.153.129.53/tcp/9010/p2p/{relay}/p2p-circuit")
+            .parse()
+            .unwrap();
+        let a2: Multiaddr = format!("/ip4/129.153.129.53/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+            .parse()
+            .unwrap();
+
+        assert!(h.should_log_relay_circuit(&a1));
+        assert!(!h.should_log_relay_circuit(&a1)); // renewal suppressed
+        assert!(!h.should_log_relay_circuit(&a2)); // duplicate transport on same relay+family suppressed
+
+        h.clear_relay_circuit(&a1);
+        assert!(h.should_log_relay_circuit(&a2)); // logs again after listener expires
     }
 }

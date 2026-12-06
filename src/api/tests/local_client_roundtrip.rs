@@ -51,7 +51,7 @@ async fn cli_delegation_works_while_daemon_holds_metadata_lock() {
         .unwrap();
     match outcome {
         TransferOutcome::Failed { .. }
-        | TransferOutcome::Paused
+        | TransferOutcome::Paused { .. }
         | TransferOutcome::Completed { .. } => {}
         other => panic!("upload was not observed end-to-end: {other:?}"),
     }

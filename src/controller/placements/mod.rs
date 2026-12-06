@@ -235,16 +235,22 @@ impl OwnerTransfers {
     }
 
     /// Rolls back a `Prepared` or `Applying` `Upload`/`Repair` journal whose remote `Store`
-    /// never committed on the target host (e.g., rejected for `InsufficientCredit`).
+    /// never committed on the target host (e.g., rejected for `InsufficientCredit`,
+    /// `UnsupportedProtocols`, or relayed-only `PeerUnreachable`), returning the failed host's
+    /// `PeerId` when present.
     pub(crate) async fn abort_prepared_store(
         &self,
         journal_id: Uuid,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<libp2p::PeerId>, ControllerError> {
         let (mut journal, mut placement) = self.load(journal_id).await?;
+        let failed_peer = placement
+            .host
+            .as_ref()
+            .and_then(|h| libp2p::PeerId::from_bytes(&h.device_peer_id).ok());
         if !matches!(journal.kind, JournalKind::Upload | JournalKind::Repair)
             || journal.state.is_terminal()
         {
-            return Ok(());
+            return Ok(failed_peer);
         }
         let now = crate::common::time::unix_timestamp()?.max(journal.updated_at);
         if placement
@@ -261,7 +267,7 @@ impl OwnerTransfers {
         }
         self.advance(&journal, JournalState::RolledBack, vec![placement])
             .await?;
-        Ok(())
+        Ok(failed_peer)
     }
 
     /// Performs network store and verification for a prepared placement without committing final state.

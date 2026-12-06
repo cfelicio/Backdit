@@ -130,8 +130,23 @@ pub struct RecoveryRootBody {
 }
 
 impl RecoveryRootBody {
-    /// Verifies structural and cryptographic consistency against the enclosing capsule header.
+    /// Verifies structural and cryptographic consistency against the enclosing capsule header,
+    /// enforcing strict 14 distinct `AccountId`s per segment.
     pub fn validate(&self, header: &RecoveryCapsuleHeader) -> Result<(), RecoveryError> {
+        self.validate_with_options(header, false)
+    }
+
+    /// Verifies structural and cryptographic consistency against the enclosing capsule header.
+    ///
+    /// When `allow_degraded_hosts` is `false` (default production anti-Sybil mode), every segment
+    /// must span 14 distinct `AccountId`s. When `allow_degraded_hosts` is `true` (matching the
+    /// publisher's `< 14`-peer relaxation switch), repeated `AccountId`s from round-robin
+    /// wrapping are permitted as long as every `host_idx` is valid.
+    pub fn validate_with_options(
+        &self,
+        header: &RecoveryCapsuleHeader,
+        allow_degraded_hosts: bool,
+    ) -> Result<(), RecoveryError> {
         if self.format_version != ROOT_BODY_VERSION {
             return Err(RecoveryError::InvalidBackup(format!(
                 "Unsupported root body version: {}",
@@ -210,11 +225,16 @@ impl RecoveryRootBody {
                     .ok_or_else(|| {
                         RecoveryError::InvalidBackup("Out-of-bounds host_idx in segment ref".into())
                     })?;
-                if !distinct_accounts.insert(host.account_id) {
+                if !distinct_accounts.insert(host.account_id) && !allow_degraded_hosts {
                     return Err(RecoveryError::InvalidBackup(
                         "Segment placements do not span 14 distinct AccountIds".into(),
                     ));
                 }
+            }
+            if distinct_accounts.is_empty() {
+                return Err(RecoveryError::InvalidBackup(
+                    "Segment placements reference no valid host accounts".into(),
+                ));
             }
         }
         Ok(())
@@ -442,11 +462,23 @@ pub fn seal_root_capsule(
     Ok(RecoveryCapsule { header, ciphertext })
 }
 
-/// Verifies header signature, BLAKE3 commitment, AEAD tag, and decodes a `RecoveryRootBody`.
+/// Verifies header signature, BLAKE3 commitment, AEAD tag, and decodes a `RecoveryRootBody`
+/// with strict 14-distinct-AccountId anti-Sybil enforcement.
 pub fn unseal_root_capsule(
     header: &RecoveryCapsuleHeader,
     ciphertext: &[u8],
     account: &AccountKeys,
+) -> Result<RecoveryRootBody, RecoveryError> {
+    unseal_root_capsule_with_options(header, ciphertext, account, false)
+}
+
+/// Verifies header signature, BLAKE3 commitment, AEAD tag, and decodes a `RecoveryRootBody`,
+/// honoring `allow_degraded_hosts` to match the publisher's `< 14`-peer switch.
+pub fn unseal_root_capsule_with_options(
+    header: &RecoveryCapsuleHeader,
+    ciphertext: &[u8],
+    account: &AccountKeys,
+    allow_degraded_hosts: bool,
 ) -> Result<RecoveryRootBody, RecoveryError> {
     if header.subtype != crate::recovery::capsule::CAPSULE_SUBTYPE_ROOT {
         return Err(RecoveryError::InvalidBackup(
@@ -497,6 +529,84 @@ pub fn unseal_root_capsule(
         ));
     }
     let body: RecoveryRootBody = postcard_decode(&framed[ROOT_BODY_MAGIC.len()..])?;
-    body.validate(header)?;
+    body.validate_with_options(header, allow_degraded_hosts)?;
     Ok(body)
+}
+
+#[cfg(test)]
+mod v0111_switch_parity_tests {
+    use super::*;
+
+    fn make_test_root(account: &AccountKeys, distinct_hosts: usize) -> RecoveryRootCapsule {
+        let mut host_directory = Vec::with_capacity(distinct_hosts);
+        for i in 0..distinct_hosts {
+            let m = bip39::Mnemonic::from_entropy(&[(i as u8).wrapping_add(10); 32]).unwrap();
+            let host_keys = AccountKeys::from_mnemonic(&m).unwrap();
+            let peer = libp2p::identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id();
+            host_directory.push(CapsuleHostDirEntry {
+                account_id: host_keys.account_id(),
+                device_peer_id: peer.to_bytes(),
+                address_hints: vec![format!("/ip4/198.51.100.{}/tcp/9010", i + 1)],
+            });
+        }
+        let placements: [SegmentPlacementRef; TOTAL_SHARDS] =
+            std::array::from_fn(|slot| SegmentPlacementRef {
+                host_idx: (slot % distinct_hosts) as u32,
+                placement_id: PlacementId::random(),
+                sealed_root: [slot as u8; 32],
+                source_hash: [(slot + 1) as u8; 32],
+            });
+        let body = RecoveryRootBody {
+            format_version: ROOT_BODY_VERSION,
+            account_id: account.account_id(),
+            sequence: 42,
+            timestamp: 1_796_531_904,
+            host_directory,
+            segments: vec![CapsuleSegmentRef {
+                segment_id: Uuid::new_v4(),
+                kind: CapsuleSegmentKind::Base,
+                sequence: 1,
+                plaintext_blake3: [9u8; 32],
+                compressed_len: 128,
+                shard_sealed_size: 96,
+                nonce: [3u8; 24],
+                placements,
+            }],
+        };
+        seal_root_capsule(&body, account, 42).expect("seal root capsule")
+    }
+
+    #[test]
+    fn root_capsule_decode_honors_degraded_switch_and_enforces_strict_14_when_off() {
+        let m = bip39::Mnemonic::from_entropy(&[77u8; 32]).unwrap();
+        let account = AccountKeys::from_mnemonic(&m).unwrap();
+
+        // Small swarm (< 14 distinct accounts): strict mode MUST reject; degraded switch MUST accept.
+        let degraded = make_test_root(&account, 5);
+        let strict_err = unseal_root_capsule(&degraded.header, &degraded.ciphertext, &account)
+            .expect_err("strict decoder must reject < 14 distinct accounts");
+        assert!(
+            strict_err
+                .to_string()
+                .contains("Segment placements do not span 14 distinct AccountIds"),
+            "unexpected error: {strict_err}"
+        );
+        let decoded = unseal_root_capsule_with_options(
+            &degraded.header,
+            &degraded.ciphertext,
+            &account,
+            true,
+        )
+        .expect("degraded switch must accept validly published < 14-host capsule");
+        assert_eq!(decoded.sequence, 42);
+        assert_eq!(decoded.host_directory.len(), 5);
+
+        // Full swarm (14 distinct accounts): strict mode MUST accept.
+        let full = make_test_root(&account, TOTAL_SHARDS);
+        let full_decoded = unseal_root_capsule(&full.header, &full.ciphertext, &account)
+            .expect("strict decoder must accept 14 distinct accounts");
+        assert_eq!(full_decoded.host_directory.len(), TOTAL_SHARDS);
+    }
 }

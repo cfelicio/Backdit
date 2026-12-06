@@ -75,6 +75,8 @@ pub(crate) struct PlacementRoutes {
     routes: HashMap<PeerId, CachedRoute>,
     observed_endpoints: HashMap<PeerId, HashMap<ConnectionId, Multiaddr>>,
     negative: HashMap<PeerId, Instant>,
+    /// Per-peer exponential backoff after DCUtR / circuit-upgrade failures (`5m -> 15m -> 60m`).
+    circuit_backoff: super::relay_addr::CircuitDialBackoff,
     // Dropping a waiter cannot cancel one particular Swarm dial. Keep its
     // admission until the connection event, including after flight cancellation.
     pending_dials: HashSet<ConnectionId>,
@@ -83,6 +85,13 @@ pub(crate) struct PlacementRoutes {
 }
 
 impl PlacementRoutes {
+    pub(crate) fn record_dcutr_failure(&mut self, peer: PeerId, now: Instant) -> Duration {
+        self.circuit_backoff.record_failure(peer, now)
+    }
+
+    pub(crate) fn clear_circuit_backoff(&mut self) {
+        self.circuit_backoff.clear_all();
+    }
     pub(crate) fn stats(&self, provider_records: usize) -> PlacementRouteStats {
         PlacementRouteStats {
             discovery_queries: self.discovery_queries,
@@ -376,7 +385,24 @@ impl PlacementRoutes {
         // /p2p-circuit addresses are judged by their relay hop, never the destination family.
         let now = Instant::now();
         let ip_gate = super::ip_family::global();
-        let addresses = ip_gate.filter_dial_addrs(addresses, now).addrs;
+        let skip_circuit = self.circuit_backoff.is_backed_off(&peer, now)
+            || super::relay_addr::is_cross_family_incompatible(&addresses, ip_gate);
+        let mut addresses = ip_gate.filter_dial_addrs(addresses, now).addrs;
+        if skip_circuit {
+            addresses.retain(|a| {
+                !a.iter()
+                    .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+            });
+            if addresses.is_empty() {
+                tracing::debug!(
+                    peer = %peer,
+                    "Skipping /p2p-circuit dial (peer in DCUtR backoff or cross-family incompatible)"
+                );
+                return Err(NetworkError::PeerUnreachable(
+                    "Circuit dial skipped (DCUtR backoff or cross-family incompatible)".into(),
+                ));
+            }
+        }
         // Deduplicate /p2p-circuit addresses to at most 1 canonical circuit per relay so Swarm
         // never opens 5 parallel circuits through the same relay.
         let addresses = super::relay_addr::deduplicate_circuit_addrs(addresses, ip_gate, now);
@@ -434,6 +460,13 @@ impl PlacementRoutes {
                     *connection_id,
                     endpoint.get_remote_address().clone(),
                 );
+                if !endpoint
+                    .get_remote_address()
+                    .iter()
+                    .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+                {
+                    self.circuit_backoff.clear_peer(peer_id);
+                }
                 if let ConnectedPoint::Dialer { address, .. } = endpoint {
                     self.remember_route(*peer_id, address);
                 }
@@ -473,11 +506,34 @@ impl PlacementRoutes {
                 ..
             })) => {
                 if allowed(peer_id) {
+                    let now = Instant::now();
+                    let ip_gate = super::ip_family::global();
+                    let filtered: Vec<Multiaddr> = info
+                        .listen_addrs
+                        .iter()
+                        .filter(|addr| ip_gate.allows_addr(addr, now))
+                        .cloned()
+                        .collect();
+                    let deduped =
+                        super::relay_addr::deduplicate_circuit_addrs(filtered, ip_gate, now);
                     let bounded = super::address_hygiene::prioritize_and_bound_multiaddrs(
-                        info.listen_addrs.clone(),
+                        deduped,
                         MAX_ADDRESSES,
                         false,
                     );
+                    // Reset DCUtR backoff if the peer advertises a newly learned direct address.
+                    let had_new_direct = bounded.iter().any(|addr| {
+                        !addr
+                            .iter()
+                            .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+                            && !self
+                                .routes
+                                .get(peer_id)
+                                .is_some_and(|r| r.addresses.contains(addr))
+                    });
+                    if had_new_direct {
+                        self.circuit_backoff.clear_peer(peer_id);
+                    }
                     for address in bounded.iter().rev() {
                         self.remember_route(*peer_id, address);
                     }

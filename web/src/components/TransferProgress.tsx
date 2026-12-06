@@ -214,9 +214,18 @@ export function TransferProgress() {
                 )}
 
                 {transfer.status === 'paused' && (
-                  <p className="text-xs text-[var(--text-muted)] mb-1.5">
-                    {transfer.error ? `${transfer.error} Source retained for resume or cancel.` : 'Paused · source retained for resume'}
-                  </p>
+                  <div className="mb-1.5 space-y-0.5">
+                    {transfer.error && (
+                      <p className="text-xs text-[var(--accent-warning,var(--text-secondary))] break-words">
+                        {transfer.error}
+                      </p>
+                    )}
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      {transfer.has_retained_source === false
+                        ? 'Re-select the original source file to resume.'
+                        : 'Source retained for resume or cancel.'}
+                    </p>
+                  </div>
                 )}
 
                 <div

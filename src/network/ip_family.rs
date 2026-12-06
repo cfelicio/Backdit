@@ -12,9 +12,14 @@
 
 use std::io;
 use std::net::{IpAddr, UdpSocket};
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use libp2p::core::transport::{
+    DialOpts as TransportDialOpts, ListenerId, Transport, TransportEvent,
+};
 use libp2p::swarm::DialError;
 use libp2p::{Multiaddr, TransportError, multiaddr::Protocol};
 
@@ -170,6 +175,17 @@ impl IpFamilyGate {
     /// always allowed; relayed addresses are judged by their relay hop only.
     pub fn allows_addr(&self, addr: &Multiaddr, now: Instant) -> bool {
         self.classify(addr, now) == Verdict::Allow
+    }
+
+    /// Returns `true` if `addr` targets a global unicast address in an IP family that the local
+    /// host cannot route at all.
+    pub fn is_unroutable_addr(&self, addr: &Multiaddr) -> bool {
+        self.classify(addr, Instant::now()) == Verdict::Unroutable
+    }
+
+    /// Returns `true` if the local host currently has routing capability for `family`.
+    pub fn is_family_routable(&self, family: IpFamily) -> bool {
+        self.lock().routable[family.index()]
     }
 
     fn classify(&self, addr: &Multiaddr, now: Instant) -> Verdict {
@@ -413,6 +429,75 @@ fn is_unreachable(error: &io::Error) -> bool {
     )
 }
 
+/// Central transport wrapper that enforces local IP-family routability at the dial boundary.
+///
+/// Any dial to a global address whose IP family is locally unroutable (e.g., `/ip6/` on an
+/// IPv4-only host, or `/ip4/` on an IPv6-only host) is rejected immediately with
+/// `TransportError::MultiaddrNotSupported` before touching a TCP/QUIC socket. This guarantees
+/// that internal libp2p behaviours (Kademlia, DCUtR, AutoNAT, Identify, cached reconnects, and
+/// `recovery restore`) never transmit packets to an unroutable IP family.
+pub struct IpFamilyGuardTransport<T> {
+    inner: T,
+    gate: &'static IpFamilyGate,
+}
+
+impl<T> IpFamilyGuardTransport<T> {
+    pub fn new(inner: T) -> Self {
+        Self {
+            inner,
+            gate: global(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_gate(inner: T, gate: &'static IpFamilyGate) -> Self {
+        Self { inner, gate }
+    }
+}
+
+impl<T: Transport> Transport for IpFamilyGuardTransport<T> {
+    type Output = T::Output;
+    type Error = T::Error;
+    type ListenerUpgrade = T::ListenerUpgrade;
+    type Dial = T::Dial;
+
+    fn listen_on(
+        &mut self,
+        id: ListenerId,
+        addr: Multiaddr,
+    ) -> Result<(), TransportError<Self::Error>> {
+        self.inner.listen_on(id, addr)
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(
+        &mut self,
+        addr: Multiaddr,
+        opts: TransportDialOpts,
+    ) -> Result<Self::Dial, TransportError<Self::Error>> {
+        if self.gate.is_unroutable_addr(&addr) {
+            tracing::trace!(
+                addr = %addr,
+                "IpFamilyGuardTransport blocked dial to locally unroutable IP family"
+            );
+            return Err(TransportError::MultiaddrNotSupported(addr));
+        }
+        self.inner.dial(addr, opts)
+    }
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        // SAFETY: structural projection to pinned `inner` field; `IpFamilyGuardTransport` is not `Drop`.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+        inner.poll(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +668,50 @@ mod tests {
             Some(IpFamily::V4)
         );
         assert!(gate.is_suppressed(IpFamily::V4, t_stale));
+    }
+
+    #[test]
+    fn guard_transport_blocks_unroutable_family_and_allows_routable_and_loopback() {
+        use libp2p::core::transport::MemoryTransport;
+
+        static V4_ONLY: OnceLock<IpFamilyGate> = OnceLock::new();
+        let v4_gate = V4_ONLY.get_or_init(|| IpFamilyGate::with_capabilities(true, false));
+        let mut t_v4 = IpFamilyGuardTransport::with_gate(MemoryTransport::default(), v4_gate);
+
+        let v6_global: Multiaddr = "/ip6/2600:1900::7/udp/9010/quic-v1".parse().unwrap();
+        let v4_global: Multiaddr = "/ip4/198.51.100.7/udp/9010/quic-v1".parse().unwrap();
+        let v6_loopback: Multiaddr = "/ip6/::1/tcp/9010".parse().unwrap();
+
+        assert!(v4_gate.is_unroutable_addr(&v6_global));
+        assert!(!v4_gate.is_unroutable_addr(&v4_global));
+        assert!(!v4_gate.is_unroutable_addr(&v6_loopback));
+
+        let err = match t_v4.dial(
+            v6_global.clone(),
+            TransportDialOpts {
+                role: libp2p::core::Endpoint::Dialer,
+                port_use: libp2p::core::transport::PortUse::Reuse,
+            },
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("IPv4-only guard transport must reject global /ip6/ dial"),
+        };
+        assert!(matches!(err, TransportError::MultiaddrNotSupported(a) if a == v6_global));
+
+        static V6_ONLY: OnceLock<IpFamilyGate> = OnceLock::new();
+        let v6_gate = V6_ONLY.get_or_init(|| IpFamilyGate::with_capabilities(false, true));
+        let mut t_v6 = IpFamilyGuardTransport::with_gate(MemoryTransport::default(), v6_gate);
+        assert!(v6_gate.is_unroutable_addr(&v4_global));
+        let err = match t_v6.dial(
+            v4_global.clone(),
+            TransportDialOpts {
+                role: libp2p::core::Endpoint::Dialer,
+                port_use: libp2p::core::transport::PortUse::Reuse,
+            },
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("IPv6-only guard transport must reject global /ip4/ dial"),
+        };
+        assert!(matches!(err, TransportError::MultiaddrNotSupported(a) if a == v4_global));
     }
 }

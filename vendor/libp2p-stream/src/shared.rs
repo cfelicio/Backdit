@@ -189,6 +189,10 @@ impl Shared {
         }
     }
 
+    pub(crate) fn has_connection(&self, peer: &PeerId) -> bool {
+        self.connections.values().any(|p| p == peer)
+    }
+
     pub(crate) fn sender(&mut self, peer: PeerId) -> mpsc::Sender<NewStream> {
         let maybe_sender = self
             .connections

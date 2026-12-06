@@ -239,6 +239,115 @@ impl RelayDirectory {
     }
 }
 
+/// Tracks per-peer DCUtR / circuit-upgrade failures with exponential backoff (`5m -> 15m -> 60m`
+/// plus bounded jitter) so non-upgradeable NAT/cross-family pairs do not hammer relays every 60s.
+#[derive(Debug, Default)]
+pub struct CircuitDialBackoff {
+    entries: HashMap<PeerId, CircuitBackoffEntry>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CircuitBackoffEntry {
+    failures: u32,
+    next_allowed_at: Instant,
+}
+
+impl CircuitDialBackoff {
+    /// Base backoff durations for failures 1, 2, 3+ (`5m -> 15m -> 60m`).
+    const SCHEDULE_SECS: [u64; 3] = [5 * 60, 15 * 60, 60 * 60];
+    const MAX_JITTER_SECS: u64 = 30;
+    const MAX_ENTRIES: usize = 512;
+
+    /// Records a DCUtR / circuit-upgrade failure for `peer` and returns the applied backoff duration.
+    pub fn record_failure(&mut self, peer: PeerId, now: Instant) -> std::time::Duration {
+        let failures = self
+            .entries
+            .get(&peer)
+            .map(|e| e.failures.saturating_add(1))
+            .unwrap_or(1);
+        let base_secs = Self::SCHEDULE_SECS[(failures.saturating_sub(1) as usize).min(2)];
+        // Deterministic per-peer jitter in `0..MAX_JITTER_SECS` avoids thundering herds while
+        // keeping tests deterministic.
+        let jitter_secs = peer
+            .to_bytes()
+            .iter()
+            .fold(0u64, |acc, &b| acc.wrapping_add(b as u64))
+            % Self::MAX_JITTER_SECS;
+        let delay = std::time::Duration::from_secs(base_secs + jitter_secs);
+        if self.entries.len() >= Self::MAX_ENTRIES && !self.entries.contains_key(&peer) {
+            self.entries.retain(|_, e| e.next_allowed_at > now);
+            if self.entries.len() >= Self::MAX_ENTRIES
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.next_allowed_at)
+                    .map(|(p, _)| *p)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            peer,
+            CircuitBackoffEntry {
+                failures,
+                next_allowed_at: now + delay,
+            },
+        );
+        delay
+    }
+
+    /// Returns `true` if `/p2p-circuit` dials to `peer` are currently in backoff.
+    pub fn is_backed_off(&self, peer: &PeerId, now: Instant) -> bool {
+        self.entries
+            .get(peer)
+            .is_some_and(|e| e.next_allowed_at > now)
+    }
+
+    /// Clears backoff for `peer` (e.g., on direct connection or when new direct addresses arrive).
+    pub fn clear_peer(&mut self, peer: &PeerId) {
+        self.entries.remove(peer);
+    }
+
+    /// Clears all backoff entries (e.g., on local NAT state or IP-family capability change).
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Returns `true` when `addrs` contains at least one global direct address for the target peer,
+/// and **none** of those direct addresses match a locally routable IP family.
+///
+/// Under Direct-Only Data, an IPv4-only node cannot hole-punch to an IPv6-only peer (and vice
+/// versa), so initiating a `/p2p-circuit` dial to such a peer only wastes relay capacity.
+pub fn is_cross_family_incompatible(addrs: &[Multiaddr], gate: &IpFamilyGate) -> bool {
+    let mut saw_global_direct = false;
+    for addr in addrs {
+        if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+            continue;
+        }
+        let Some(family) = crate::network::ip_family::dial_family(addr) else {
+            continue;
+        };
+        let is_global = addr.iter().any(|p| match p {
+            Protocol::Ip4(v4) => {
+                crate::network::address_hygiene::is_global_unicast_ip(std::net::IpAddr::V4(v4))
+            }
+            Protocol::Ip6(v6) => {
+                crate::network::address_hygiene::is_global_unicast_ip(std::net::IpAddr::V6(v6))
+            }
+            _ => false,
+        });
+        if !is_global {
+            continue;
+        }
+        saw_global_direct = true;
+        if gate.is_family_routable(family) {
+            return false;
+        }
+    }
+    saw_global_direct
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +492,55 @@ mod tests {
             dir.circuit_listen_addr(relay, &gate, false, Instant::now())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn circuit_dial_backoff_escalates_and_clears_on_reset() {
+        let peer = Keypair::generate_ed25519().public().to_peer_id();
+        let mut backoff = CircuitDialBackoff::default();
+        let t0 = Instant::now();
+
+        assert!(!backoff.is_backed_off(&peer, t0));
+        let d1 = backoff.record_failure(peer, t0);
+        assert!(d1 >= std::time::Duration::from_secs(5 * 60));
+        assert!(d1 < std::time::Duration::from_secs(5 * 60 + 30));
+        assert!(backoff.is_backed_off(&peer, t0 + std::time::Duration::from_secs(60)));
+        assert!(!backoff.is_backed_off(&peer, t0 + d1));
+
+        let d2 = backoff.record_failure(peer, t0 + d1);
+        assert!(d2 >= std::time::Duration::from_secs(15 * 60));
+        assert!(d2 < std::time::Duration::from_secs(15 * 60 + 30));
+
+        let d3 = backoff.record_failure(peer, t0 + d1 + d2);
+        assert!(d3 >= std::time::Duration::from_secs(60 * 60));
+        assert!(d3 < std::time::Duration::from_secs(60 * 60 + 30));
+
+        backoff.clear_peer(&peer);
+        assert!(!backoff.is_backed_off(&peer, t0 + d1 + d2));
+
+        backoff.record_failure(peer, t0);
+        backoff.clear_all();
+        assert!(!backoff.is_backed_off(&peer, t0));
+    }
+
+    #[test]
+    fn cross_family_incompatible_skips_v4_only_to_v6_only_circuit_dials() {
+        let v4_only = IpFamilyGate::with_capabilities(true, false);
+        let v6_only = IpFamilyGate::with_capabilities(false, true);
+        let dual = IpFamilyGate::with_capabilities(true, true);
+
+        let peer_v6_only: Vec<Multiaddr> = vec![
+            "/ip6/2600:1900::7/udp/9010/quic-v1".parse().unwrap(),
+            "/ip4/198.51.100.1/udp/9010/quic-v1/p2p/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRm3U3d3U/p2p-circuit".parse().unwrap(),
+        ];
+        assert!(is_cross_family_incompatible(&peer_v6_only, &v4_only));
+        assert!(!is_cross_family_incompatible(&peer_v6_only, &v6_only));
+        assert!(!is_cross_family_incompatible(&peer_v6_only, &dual));
+
+        // Peer with only /p2p-circuit (both behind NAT) is NOT marked cross-family incompatible.
+        let nat_only: Vec<Multiaddr> = vec![
+            "/ip4/198.51.100.1/udp/9010/quic-v1/p2p/12D3KooWRBhwfeP2Y4TCx1SM6s9rUoHhR5STiGwxBhgFRm3U3d3U/p2p-circuit".parse().unwrap(),
+        ];
+        assert!(!is_cross_family_incompatible(&nat_only, &v4_only));
     }
 }

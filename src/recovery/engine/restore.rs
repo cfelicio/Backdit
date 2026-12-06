@@ -2,9 +2,25 @@ use super::*;
 use crate::recovery::capsule::{RecoveryCapsuleHeader, RecoveryCapsulePayload};
 use crate::recovery::segment::{
     CapsuleHostDirEntry, CapsuleSegmentRef, RecoveryRootBody, SegmentPayload,
-    merge_segments_to_payload, unseal_root_capsule, unseal_segment,
+    merge_segments_to_payload, unseal_root_capsule_with_options, unseal_segment,
 };
-use discover::{poll_valid_capsule_replicas, summarize_discovered_replicas};
+use discover::{
+    DiscoveredRecoveryCapsule, poll_valid_capsule_replicas, summarize_discovered_replicas,
+};
+
+/// Options controlling clean-machine disaster recovery hydration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryRestoreOptions {
+    /// Explicitly allow hydrating an older/stale capsule if the newest replicas are unreachable
+    /// or behind the local metadata monotonic sequence floor.
+    pub allow_stale: bool,
+    /// Honor the `< 14`-peer relaxation switch (`allow_degraded_open_mesh` /
+    /// `allow_degraded_backups`) when validating segment distinct-account diversity.
+    pub allow_degraded_hosts: bool,
+    /// Optional external monotonic sequence floor (e.g. read from an existing `metadata.redb`
+    /// prior to atomic staging-DB replacement).
+    pub min_sequence_floor: Option<u64>,
+}
 
 async fn recover_single_segment(
     seg_ref: &CapsuleSegmentRef,
@@ -119,6 +135,36 @@ pub async fn restore_clean_machine_with_options(
     known_hosts: Option<&[PeerId]>,
     allow_stale: bool,
 ) -> Result<(RecoveryCapsuleHeader, RecoveryCapsulePayload), RecoveryError> {
+    let (header, payload, _) = restore_clean_machine_with_config(
+        identity,
+        metadata,
+        network,
+        known_hosts,
+        RecoveryRestoreOptions {
+            allow_stale,
+            ..RecoveryRestoreOptions::default()
+        },
+    )
+    .await?;
+    Ok((header, payload))
+}
+
+/// Full-featured variant of [`restore_clean_machine`] accepting [`RecoveryRestoreOptions`]
+/// and returning the discovery summary from the single DHT query pass.
+pub async fn restore_clean_machine_with_config(
+    identity: &IdentityBundle,
+    metadata: &MetadataDb,
+    network: &NetworkHandle,
+    known_hosts: Option<&[PeerId]>,
+    options: RecoveryRestoreOptions,
+) -> Result<
+    (
+        RecoveryCapsuleHeader,
+        RecoveryCapsulePayload,
+        Option<DiscoveredRecoveryCapsule>,
+    ),
+    RecoveryError,
+> {
     let account = identity.account();
     let locator = compute_capsule_locator(account);
     let valid_replicas =
@@ -131,7 +177,8 @@ pub async fn restore_clean_machine_with_options(
         top_header.created_at,
         top_header.ciphertext_hash,
     );
-    if let Some(summary) = summarize_discovered_replicas(&valid_replicas) {
+    let discovery_summary = summarize_discovered_replicas(&valid_replicas);
+    if let Some(ref summary) = discovery_summary {
         info!(
             sequence = summary.capsule_sequence,
             published_unix = summary.capsule_published_unix,
@@ -145,20 +192,18 @@ pub async fn restore_clean_machine_with_options(
     }
 
     // Enforce local monotonic sequence floor on non-empty databases unless explicitly overridden.
-    if !allow_stale
-        && let Ok(local_seq) = metadata.last_published_capsule_seq()
-        && local_seq > 0
-        && winning_key.0 < local_seq
-    {
+    let db_floor = metadata.last_published_capsule_seq().unwrap_or(0);
+    let effective_floor = db_floor.max(options.min_sequence_floor.unwrap_or(0));
+    if !options.allow_stale && effective_floor > 0 && winning_key.0 < effective_floor {
         return Err(RecoveryError::InvalidBackup(format!(
             "Refusing capsule rollback: discovered sequence {} is older than local monotonic floor {}",
-            winning_key.0, local_seq
+            winning_key.0, effective_floor
         )));
     }
 
     // Fail closed on the highest verified (sequence, created_at, ciphertext_hash) unless
     // the caller explicitly opted into stale-capsule fallback.
-    let candidate_replicas: Vec<_> = if allow_stale {
+    let candidate_replicas: Vec<_> = if options.allow_stale {
         valid_replicas
     } else {
         valid_replicas
@@ -167,6 +212,7 @@ pub async fn restore_clean_machine_with_options(
             .collect()
     };
 
+    let allow_degraded_hosts = options.allow_degraded_hosts;
     let mut fetched_root: Option<(RecoveryCapsuleHeader, RecoveryRootBody)> = None;
     for (winner_session, winner_header) in candidate_replicas {
         let Ok(now) = current_time() else {
@@ -198,7 +244,12 @@ pub async fn restore_clean_machine_with_options(
         let payload_owned = get_resp.payload.clone();
         let acct_owned = account.clone();
         let unseal_res = tokio::task::spawn_blocking(move || {
-            unseal_root_capsule(&hdr_owned, &payload_owned, &acct_owned)
+            unseal_root_capsule_with_options(
+                &hdr_owned,
+                &payload_owned,
+                &acct_owned,
+                allow_degraded_hosts,
+            )
         })
         .await
         .map_err(|e| {
@@ -273,5 +324,5 @@ pub async fn restore_clean_machine_with_options(
     })?;
     info!("Clean-machine disaster recovery successfully completed!");
 
-    Ok((winner_header, payload))
+    Ok((winner_header, payload, discovery_summary))
 }

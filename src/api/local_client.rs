@@ -263,7 +263,7 @@ pub struct TransferQuery {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransferState {
     InProgress { percent: f64 },
-    Paused,
+    Paused { reason: Option<String> },
     Completed { file_id: Option<String> },
     Failed { error: String },
 }
@@ -276,7 +276,9 @@ pub enum TransferOutcome {
     Failed {
         error: String,
     },
-    Paused,
+    Paused {
+        reason: Option<String>,
+    },
     /// The daemon accepted the job but no transfer record appeared in time.
     NotObserved,
 }
@@ -306,7 +308,9 @@ pub fn evaluate_transfers(transfers: &[Value], query: &TransferQuery) -> Option<
         "failed" => TransferState::Failed {
             error: t["error"].as_str().unwrap_or("unknown error").to_owned(),
         },
-        "paused" => TransferState::Paused,
+        "paused" => TransferState::Paused {
+            reason: t["error"].as_str().map(str::to_owned),
+        },
         _ => TransferState::InProgress {
             percent: t["percent_complete"].as_f64().unwrap_or(0.0),
         },
@@ -720,7 +724,9 @@ impl DaemonClient {
                 Some(TransferState::Failed { error }) => {
                     return Ok(TransferOutcome::Failed { error });
                 }
-                Some(TransferState::Paused) => return Ok(TransferOutcome::Paused),
+                Some(TransferState::Paused { reason }) => {
+                    return Ok(TransferOutcome::Paused { reason });
+                }
                 Some(TransferState::InProgress { percent }) => {
                     seen = true;
                     on_progress(percent);
@@ -825,6 +831,14 @@ mod tests {
             since: 0,
         };
         assert_eq!(evaluate_transfers(&list, &by_id), None);
+
+        let paused_list = vec![t("upload", "new", "paused", 100)];
+        assert_eq!(
+            evaluate_transfers(&paused_list, &q),
+            Some(TransferState::Paused {
+                reason: Some("boom".into())
+            })
+        );
     }
 
     #[tokio::test]

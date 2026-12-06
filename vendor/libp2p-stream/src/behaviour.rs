@@ -21,6 +21,10 @@ use crate::{Control, handler::Handler, shared::Shared};
 pub struct Behaviour {
     shared: Arc<Mutex<Shared>>,
     direct_only: bool,
+    /// Active relayed (`/p2p-circuit`) connections tracked in `direct_only` mode so we only
+    /// fast-fail `DialPeerConditionFalse` when a peer is actually relayed-only (not when an
+    /// independent direct dial is already in flight).
+    relayed_connections: std::collections::HashMap<ConnectionId, PeerId>,
 }
 
 fn is_relayed_addr(addr: &Multiaddr) -> bool {
@@ -73,6 +77,7 @@ impl Behaviour {
         Self {
             shared: Arc::new(Mutex::new(Shared::new())),
             direct_only: false,
+            relayed_connections: Default::default(),
         }
     }
 
@@ -82,6 +87,7 @@ impl Behaviour {
         Self {
             shared: Arc::new(Mutex::new(Shared::new())),
             direct_only: true,
+            relayed_connections: Default::default(),
         }
     }
 
@@ -160,11 +166,14 @@ impl NetworkBehaviour for Behaviour {
                 endpoint,
                 ..
             }) => {
-                if !self.direct_only || !is_relayed_addr(endpoint.get_remote_address()) {
+                if self.direct_only && is_relayed_addr(endpoint.get_remote_address()) {
+                    self.relayed_connections.insert(connection_id, peer_id);
+                } else {
                     Shared::lock(&self.shared).on_connection_established(connection_id, peer_id);
                 }
             }
             FromSwarm::ConnectionClosed(ConnectionClosed { connection_id, .. }) => {
+                self.relayed_connections.remove(&connection_id);
                 Shared::lock(&self.shared).on_connection_closed(connection_id)
             }
             FromSwarm::DialFailure(DialFailure {
@@ -181,6 +190,25 @@ impl NetworkBehaviour for Behaviour {
                 let reason = error.to_string(); // We can only forward the string repr but it is better than nothing.
 
                 Shared::lock(&self.shared).on_dial_failure(peer_id, reason)
+            }
+            FromSwarm::DialFailure(DialFailure {
+                peer_id: Some(peer_id),
+                error: DialError::DialPeerConditionFalse(_),
+                ..
+            }) if self.direct_only
+                && self.relayed_connections.values().any(|p| p == &peer_id) =>
+            {
+                // Direct-only mode never uses relayed `/p2p-circuit` connections for streams.
+                // Only fail fast when the peer actually holds a relayed connection and has no
+                // direct connection; if an independent direct dial is already in flight, let it
+                // complete normally.
+                let mut shared = Shared::lock(&self.shared);
+                if !shared.has_connection(&peer_id) {
+                    shared.on_dial_failure(
+                        peer_id,
+                        "no direct connection available (peer is relayed-only)".to_string(),
+                    );
+                }
             }
             _ => {}
         }

@@ -4,6 +4,35 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.11] - 2026-12-05
+
+### Added
+- **Linux UDP socket buffer startup advisory (`src/cli/node.rs`):** On Linux daemon startup, reads `/proc/sys/net/core/rmem_max` and `/proc/sys/net/core/wmem_max` (ignoring read errors) and logs a single concise tuning hint (`sudo sysctl -w net.core.rmem_max=7500000 net.core.wmem_max=7500000`) whenever either buffer is below `2.5 MB`.
+- **Proactive bootnode-to-community relay migration (`src/network/builder/setup.rs`, `event_loop.rs`):** Private nodes holding a Circuit Relay v2 reservation on a bootnode now reserve on discovered healthy, publicly reachable non-bootnode relay peers first, and drop the bootnode reservation once `ReservationReqAccepted` confirms the community relay active (keeping bootnodes strictly for bootstrap/fallback).
+- **CLI `--allow-degraded-hosts` option on `backdit recovery restore` (`src/cli/recovery_cmd.rs`):** Inherits the active `< 14`-peer switch (`BACKDIT_ALLOW_DEGRADED_OPEN_MESH` / `BACKDIT_ALLOW_DEGRADED_BACKUPS`) automatically on clean machines and can be explicitly overridden (`--allow-degraded-hosts true|false`).
+
+### Changed
+- **Central IP-family dial enforcement (`src/network/ip_family.rs`, `src/network/builder/swarm.rs`):** Wrapped the Swarm transport in `IpFamilyGuardTransport` so **every** internal libp2p behaviour (Kademlia, DCUtR, Identify, AutoNAT, cached reconnects, and `recovery restore`) rejects unroutable IP-family dials before touching a socket; also filters unroutable addresses before `PlacementRoutes` caching and reliable-peer persistence.
+- **Byte-based transfer progress (`src/metadata/types/transfers.rs`, `web/src/context/TransferContext.tsx`):** `TransferProgress::percent_complete()` and `eta_seconds()` now compute progress from `bytes_transferred / file_size` (clamped `0..=100`, handling 0-byte files cleanly) so multi-stripe transfers report true byte progress (e.g. `64.0 MB / 75.4 MB` = `84.9%` instead of `50.0%`).
+- **Documentation sync:** Updated version headers, Linux QUIC UDP buffer tuning (`7500000`), small-swarm vs. full-swarm disaster recovery behavior, bootnode relay migration, and active `PUBLIC -> PRIVATE` AutoNAT re-probing across `README.md`, `CITATION.cff`, `docs/ARCHITECTURE.md`, `docs/BOOTNODE_HOSTING.md`, `docs/QUICKSTART.md`, `docs/TESTING.md`, and `docs/THREAT_MODEL.md` to `v0.1.11`.
+
+### Fixed
+- **Disaster Recovery capsule switch parity, atomic DB creation, and duplicate DHT query (`src/recovery/segment/mod.rs`, `engine/publish.rs`, `engine/restore.rs`, `src/cli/recovery_cmd.rs`):**
+  - Gated `RecoveryRootBody::validate_with_options` / `unseal_root_capsule_with_options` on the exact same `allow_degraded_hosts` switch as the publisher while preserving strict 14-distinct-`AccountId` enforcement when the switch is OFF.
+  - Added round-robin healthy-host failover in `store_segment_erasure_coded_staged` when `allow_degraded_hosts` is enabled so `< 14`-peer recovery publishes no longer fail with `6/14..12/14 hosts` on a single peer rejection.
+  - Hydrated `backdit recovery restore` into a temporary staging DB (`metadata.redb.restore-*.tmp`) and atomically moved it into `metadata.redb` only on success, cleaning up temp files on error so failed restores never leave a partial `metadata.redb`.
+  - Eliminated the duplicate back-to-back DHT provider query pass in `run_restore`.
+- **Direct-only placement race aborting uploads (`vendor/libp2p-stream/src/behaviour.rs`, `src/controller/upload/distribute.rs`, `src/controller/repair/execute.rs`):**
+  - Fast-failed `libp2p-stream` outbound opens when a peer holds only a relayed `/p2p-circuit` connection (without interfering with in-flight direct dials).
+  - Classified `NetworkError::Protocol(_)` (`Peer does not support placement stream protocol`) and `NetworkError::PeerUnreachable(_)` as per-peer retryable failover errors in upload and repair coordinators, excluding the failed peer for the current stripe and retrying on a replacement host instead of aborting the upload.
+- **60-second DCUtR reconnect loop and `boot2` `ResourceLimitExceeded` (`src/network/relay_addr.rs`, `src/network/placement_routes/mod.rs`, `src/network/builder/event_loop.rs`):**
+  - Closed non-upgradeable relayed connections promptly on DCUtR failure when no direct connection exists.
+  - Added per-peer exponential circuit-dial backoff (`5m -> 15m -> 60m` with jitter, reset on direct connect, new direct addresses, or local NAT/IP-family change) and skipped cross-family `/p2p-circuit` dials (e.g., IPv4-only ↔ IPv6-only).
+- **Ephemeral NAT UDP port pollution (`src/network/support_behaviours.rs`, `src/network/events/handlers.rs`):** Scoped `FilteredIdentify` to the configured listen port and bounded `CandidateInjector::push_ephemeral` to the latest 2 recent UDP endpoints (NAT nodes only) so ephemeral NAT ports never pollute Identify external addresses or peer caches.
+- **Unresponsive `PUBLIC -> PRIVATE` AutoNAT demotion (`src/network/builder/swarm.rs`, `event_loop.rs`, `src/network/events/mod.rs`, `handlers.rs`):** Lowered AutoNAT v1 `refresh_interval` from 15m to 120s, added 150s periodic `PUBLIC` re-probing of confirmed external addresses, fixed `NatHysteresis` single-family demotion to clear stale `confirmed` entries and evict unreachable direct external addresses from the Swarm, and wired all AutoNAT v1/v2 demotion paths to downgrade Kademlia to `Client` (`partial`) and acquire a relay reservation immediately.
+- **Misleading CLI & Web UI pause/failure messages (`src/controller/upload/mod.rs`, `src/api/local_client.rs`, `src/cli/daemon_delegate.rs`, `web/src/components/TransferProgress.tsx`):** Propagated the daemon's real pause reason through `TransferState::Paused { reason }` to CLI `backdit put` and the Web UI transfers panel, preserved underlying error details instead of a generic fallback, and added `has_retained_source` so local-path direct backups never display the contradictory `"resume requires the original source"` message.
+- **Duplicate relay circuit logs & confirmed external addresses (`src/network/address_hygiene.rs`, `src/network/events/mod.rs`, `commands.rs`, `handlers.rs`):** Deduplicated `Advertising relay circuit address` info logs per `(relay_peer, ip_family)` across initial reservation and hourly renewals, and stripped trailing `/p2p/<local_peer_id>` from confirmed external addresses before tracking/advertising.
+
 ## [0.1.10] - 2026-12-05
 
 ### Changed

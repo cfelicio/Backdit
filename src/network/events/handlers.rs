@@ -460,6 +460,7 @@ pub(super) fn handle_identify_event(
                 .iter()
                 .any(|p| matches!(p, libp2p::multiaddr::Protocol::Tcp(_)));
         if !ctx.nat_hysteresis.is_bootstrap()
+            && ctx.nat_hysteresis.effective_status() != super::EffectiveNatStatus::Public
             && is_udp_quic
             && crate::network::address_hygiene::is_direct_routable_external_addr(
                 &info.observed_addr,
@@ -468,27 +469,30 @@ pub(super) fn handle_identify_event(
             debug!(
                 peer_id = %peer_id,
                 observed_addr = %info.observed_addr,
-                "Publishing raw NAT-mapped UDP/QUIC observed address as DCUtR hole-punch candidate"
+                "Publishing bounded NAT-mapped UDP/QUIC observed address as DCUtR hole-punch candidate"
             );
             swarm
                 .behaviour_mut()
                 .candidate_injector
-                .push(info.observed_addr.clone());
+                .push_ephemeral(info.observed_addr.clone());
         }
 
         let friend_allowed =
             ctx.network_mode != NetworkMode::FriendsOnly || ctx.trusted_peers.contains(&peer_id);
         if friend_allowed && !ctx.banned_peers.contains(&peer_id) {
             let allow_local = ctx.allow_local_addrs;
+            let ip_gate = crate::network::ip_family::global();
+            let now_inst = std::time::Instant::now();
             let raw_cache_addrs: Vec<Multiaddr> = info
                 .listen_addrs
                 .iter()
                 .filter(|addr| {
-                    if allow_local {
+                    let dialable = if allow_local {
                         crate::network::address_hygiene::is_dialable_addr_with_policy(addr, true)
                     } else {
                         crate::network::address_hygiene::is_routable_external_addr(addr)
-                    }
+                    };
+                    dialable && ip_gate.allows_addr(addr, now_inst)
                 })
                 .cloned()
                 .collect();
@@ -530,6 +534,32 @@ pub(super) fn handle_identify_event(
     }
 }
 
+fn evict_direct_external_addresses(
+    swarm: &mut Swarm<BackditBehaviour>,
+    nat_hysteresis: &mut super::NatHysteresis,
+) {
+    let stale: Vec<Multiaddr> = swarm
+        .external_addresses()
+        .filter(|addr| {
+            !addr
+                .iter()
+                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+        })
+        .cloned()
+        .collect();
+    for addr in &stale {
+        swarm.remove_external_address(addr);
+    }
+    nat_hysteresis.clear_confirmed();
+    if !stale.is_empty() {
+        info!(
+            evicted = stale.len(),
+            "Evicted unreachable direct external addresses after PUBLIC -> PRIVATE demotion"
+        );
+        log_external_addresses(swarm, "autonat_demoted_private");
+    }
+}
+
 pub(super) fn handle_autonat_event(
     swarm: &mut Swarm<BackditBehaviour>,
     event: autonat::Event,
@@ -541,15 +571,16 @@ pub(super) fn handle_autonat_event(
             address,
             ..
         }) => {
-            if ctx.nat_hysteresis.is_confirmable_public_addr(&address) {
+            let canonical = crate::network::address_hygiene::strip_trailing_p2p(&address);
+            if ctx.nat_hysteresis.is_confirmable_public_addr(&canonical) {
                 let is_bootnode = ctx.bootnode_peers.contains(&peer);
-                let promoted = ctx.nat_hysteresis.on_direct_probe_success(&address);
-                swarm.add_external_address(address.clone());
+                let promoted = ctx.nat_hysteresis.on_direct_probe_success(&canonical);
+                swarm.add_external_address(canonical.clone());
                 // Probe the sibling transport (TCP <-> QUIC) rather than blindly advertising it,
                 // so an unforwarded transport cannot pollute `external_addresses` and trigger
                 // false `Public -> Private` AutoNAT demotions.
                 if let Some(sibling) =
-                    crate::network::address_hygiene::sibling_transport_addr(&address)
+                    crate::network::address_hygiene::sibling_transport_addr(&canonical)
                     && !swarm.external_addresses().any(|a| a == &sibling)
                 {
                     swarm
@@ -566,7 +597,7 @@ pub(super) fn handle_autonat_event(
                     info!(
                         peer = %peer,
                         is_bootnode = is_bootnode,
-                        external_addr = %address,
+                        external_addr = %canonical,
                         "🌐 AutoNAT dial-back probe succeeded; confirming PUBLIC reachability"
                     );
                     log_external_addresses(swarm, "autonat_v1_probe_response");
@@ -592,9 +623,8 @@ pub(super) fn handle_autonat_event(
             if let Some(peer) = peer
                 && ctx.nat_hysteresis.on_probe_failure(peer)
             {
-                info!(
-                    "🔒 AutoNAT direct probes persistently failed with no confirmed direct address; demoting to PRIVATE"
-                );
+                info!("🔒 AutoNAT direct probes persistently failed; demoting PUBLIC -> PRIVATE");
+                evict_direct_external_addresses(swarm, ctx.nat_hysteresis);
                 swarm
                     .behaviour_mut()
                     .kademlia
@@ -603,11 +633,15 @@ pub(super) fn handle_autonat_event(
         }
         autonat::Event::StatusChanged { new, .. } => {
             if ctx.nat_hysteresis.is_bootstrap() {
-                if let autonat::NatStatus::Public(addr) = &new
-                    && crate::network::address_hygiene::is_direct_routable_external_addr(addr)
-                {
-                    swarm.add_external_address(addr.clone());
-                    ctx.nat_hysteresis.on_status_changed(&new, true);
+                if let autonat::NatStatus::Public(addr) = &new {
+                    let canonical = crate::network::address_hygiene::strip_trailing_p2p(addr);
+                    if crate::network::address_hygiene::is_direct_routable_external_addr(&canonical)
+                    {
+                        swarm.add_external_address(canonical);
+                        ctx.nat_hysteresis.on_status_changed(&new, true);
+                    } else {
+                        ctx.nat_hysteresis.on_status_changed(&new, false);
+                    }
                 } else {
                     ctx.nat_hysteresis.on_status_changed(&new, false);
                 }
@@ -633,11 +667,12 @@ pub(super) fn handle_autonat_event(
                         debug!(external_addr = %addr, "Ignoring non-global AutoNAT public address candidate");
                         return;
                     }
+                    let canonical = crate::network::address_hygiene::strip_trailing_p2p(&addr);
                     info!("🌐 NAT Status: PUBLIC - Node is directly dialable");
-                    info!("   Dialable address: {}", addr);
+                    info!("   Dialable address: {}", canonical);
                     // Add first, then list: the log must reflect the post-add address set.
-                    swarm.add_external_address(addr.clone());
-                    ctx.nat_hysteresis.note_confirmed(&addr);
+                    swarm.add_external_address(canonical.clone());
+                    ctx.nat_hysteresis.note_confirmed(&canonical);
                     log_external_addresses(swarm, "autonat_v1_status_public");
                     swarm
                         .behaviour_mut()
@@ -651,6 +686,7 @@ pub(super) fn handle_autonat_event(
                             "   For optimal performance, consider port-forwarding UDP+TCP port to this node."
                         );
                         info!("   Attempting relay fallback for inbound connections...");
+                        evict_direct_external_addresses(swarm, ctx.nat_hysteresis);
                         swarm
                             .behaviour_mut()
                             .kademlia
@@ -721,8 +757,9 @@ pub(super) fn handle_autonat_v2_event(
                 info!(
                     server = %server,
                     tested_addr = %tested_addr,
-                    "🔒 AutoNAT v2 direct probes persistently failed; demoting to PRIVATE"
+                    "🔒 AutoNAT v2 direct probes persistently failed; demoting PUBLIC -> PRIVATE"
                 );
+                evict_direct_external_addresses(swarm, ctx.nat_hysteresis);
                 swarm
                     .behaviour_mut()
                     .kademlia

@@ -42,7 +42,15 @@ impl Drop for UploadDriver {
     }
 }
 
+#[cfg(test)]
 pub(super) fn pause_message_for_error(error: &ControllerError) -> String {
+    pause_message_for_error_with_source(error, false)
+}
+
+pub(super) fn pause_message_for_error_with_source(
+    error: &ControllerError,
+    has_retained_source: bool,
+) -> String {
     use crate::network::{NetworkError, protocol::RemoteError};
     match error {
         ControllerError::InsufficientCredit { .. }
@@ -71,7 +79,13 @@ pub(super) fn pause_message_for_error(error: &ControllerError) -> String {
             "Paused: not enough eligible storage peers connected; resume once peers are available."
                 .into()
         }
-        _ => "Backup interrupted; resume requires the original source.".into(),
+        other => {
+            if has_retained_source {
+                format!("Paused: {other}")
+            } else {
+                format!("Paused: {other} (re-select the original source to resume)")
+            }
+        }
     }
 }
 pub(super) fn truncate_filename(name: &str, max_len: usize) -> String {
@@ -449,7 +463,11 @@ impl Controller {
             Ok(_) | Err(ControllerError::TransferCancelled) => {}
             Err(error) => {
                 transfer.status = TransferStatus::Paused;
-                transfer.error = Some(pause_message_for_error(error));
+                let has_retained_source = persist_local_source || transfer.source_path.is_some();
+                transfer.error = Some(pause_message_for_error_with_source(
+                    error,
+                    has_retained_source,
+                ));
                 transfer.updated_at =
                     crate::common::time::unix_timestamp()?.max(transfer.updated_at);
                 let progress = transfer.clone();

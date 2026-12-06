@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.10`)
+# Backdit Quickstart & Backup Workflows (`v0.1.11`)
 
 Backdit is a single self-contained binary with an embedded Web UI.
 
@@ -184,8 +184,11 @@ A `friends_only` private mesh is ideal when you want strict private backups amon
 If your machine or drive fails completely, you can recover your backed-up files on a clean machine using your **24-word BIP-39 recovery phrase**:
 
 1. Launch Backdit on the replacement machine (`backdit daemon --open` or `backdit init`), choose **Recover Existing Account**, and enter your 24-word phrase (plus your bootnodes if not using defaults).
-2. Backdit queries the DHT for your signed `RecoveryRootCapsule`, verifies its Ed25519 signature across confirming hosts, and atomically hydrates your file catalog and placement metadata (`metadata.redb`).
+2. Backdit queries the DHT once for your signed `RecoveryRootCapsule`, verifies its Ed25519 signature across confirming hosts, hydrates a temporary staging database, and atomically moves it into `metadata.redb` only after decode and hydration succeed (failed restores never leave a partial `metadata.redb`).
+   - **Small-swarm vs. full-swarm recovery:** In production (`>= 14` hosts / strict mode), both publisher and decoder enforce 14 distinct `AccountId`s per recovery segment. When restoring a capsule published on a small `< 14`-peer swarm (`BACKDIT_ALLOW_DEGRADED_OPEN_MESH=true` or `BACKDIT_ALLOW_DEGRADED_BACKUPS=true`), `backdit recovery restore` automatically honors the same switch (and accepts `--allow-degraded-hosts true|false` to override explicitly).
 3. Restore your files via the Web UI (**Files -> Restore**) or CLI (`backdit get <file_id> <output>`).
+
+**Linux QUIC WAN tuning:** On Linux hosts, raising UDP socket buffers to 7.5 MB (`sudo sysctl -w net.core.rmem_max=7500000 net.core.wmem_max=7500000`) significantly improves multi-region WAN upload/download throughput; the daemon logs a startup advisory if either sysctl is below `2.5 MB`.
 
 **What happens to your account after losing all hosted peer chunks?**
 - Your replacement machine generates a **new device `PeerId`** under the same `AccountId`. Peers whose shards were lost on your old drive will detect the missing shards on audit, repair them onto other hosts, and reduce your `AccountId`'s bilateral `GiB-hour` balance accordingly.
@@ -199,7 +202,7 @@ If your machine or drive fails completely, you can recover your backed-up files 
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.10"}
+  # {"profile":"desktop","status":"ok","version":"0.1.11"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash

@@ -363,8 +363,11 @@ pub struct TransferInfo {
     pub eta_seconds: Option<u64>,
     /// Unix timestamp when transfer started.
     pub started_at: u64,
-    /// Error message if failed.
+    /// Error message if failed or pause reason if paused.
     pub error: Option<String>,
+    /// True when the local source file path is retained on disk for direct resume.
+    #[serde(default)]
+    pub has_retained_source: bool,
 }
 
 /// Config status response (for init wizard).

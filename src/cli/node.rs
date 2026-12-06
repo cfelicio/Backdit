@@ -99,6 +99,9 @@ async fn run_owned_node_with_tray(
     )?);
     let hosted_store = Arc::new(build_hosted_store(runtime_config.clone(), workers.clone()).await?);
     let store = Arc::new(build_owned_store(&config, workers.clone()).await?);
+    #[cfg(target_os = "linux")]
+    log_linux_udp_buffer_advisory();
+
     let network = start_placement_network_runtime(
         bundle.clone(),
         runtime_config.clone(),
@@ -574,6 +577,41 @@ async fn run_owned_node_with_tray(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+const MIN_RECOMMENDED_LINUX_UDP_BUF_BYTES: u64 = 2_500_000;
+
+#[cfg(any(target_os = "linux", test))]
+fn udp_buffer_advisory_message(rmem_max: Option<u64>, wmem_max: Option<u64>) -> Option<String> {
+    let low_r = rmem_max.is_some_and(|v| v < MIN_RECOMMENDED_LINUX_UDP_BUF_BYTES);
+    let low_w = wmem_max.is_some_and(|v| v < MIN_RECOMMENDED_LINUX_UDP_BUF_BYTES);
+    if !low_r && !low_w {
+        return None;
+    }
+    Some(format!(
+        "Linux UDP socket buffers are below 2.5 MB (rmem_max={}, wmem_max={}); for optimal QUIC WAN throughput run: sudo sysctl -w net.core.rmem_max=7500000 net.core.wmem_max=7500000",
+        rmem_max
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        wmem_max
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn log_linux_udp_buffer_advisory() {
+    let read_u64 = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let rmem = read_u64("/proc/sys/net/core/rmem_max");
+    let wmem = read_u64("/proc/sys/net/core/wmem_max");
+    if let Some(msg) = udp_buffer_advisory_message(rmem, wmem) {
+        tracing::info!("{msg}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,5 +827,15 @@ mod tests {
             .drain(Duration::from_secs(10))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn linux_udp_buffer_advisory_triggers_below_threshold_and_stays_silent_above() {
+        let low = udp_buffer_advisory_message(Some(212_992), Some(212_992))
+            .expect("must advise when buffers are below 2.5 MB");
+        assert!(low.contains("net.core.rmem_max=7500000 net.core.wmem_max=7500000"));
+        assert!(udp_buffer_advisory_message(Some(7_500_000), Some(212_992)).is_some());
+        assert!(udp_buffer_advisory_message(Some(7_500_000), Some(7_500_000)).is_none());
+        assert!(udp_buffer_advisory_message(None, None).is_none());
     }
 }

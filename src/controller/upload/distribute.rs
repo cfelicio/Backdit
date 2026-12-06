@@ -1,13 +1,16 @@
 use super::*;
 use crate::account::AccountId;
 
-fn is_credit_or_pool_rejection(error: &ControllerError) -> bool {
+fn is_peer_failover_error(error: &ControllerError) -> bool {
     matches!(
         error,
-        ControllerError::Network(crate::network::NetworkError::PlacementRejected(
-            crate::network::protocol::RemoteError::InsufficientCredit
-                | crate::network::protocol::RemoteError::BootstrapOnly
-        ))
+        ControllerError::Network(
+            crate::network::NetworkError::PlacementRejected(
+                crate::network::protocol::RemoteError::InsufficientCredit
+                    | crate::network::protocol::RemoteError::BootstrapOnly
+            ) | crate::network::NetworkError::Protocol(_)
+                | crate::network::NetworkError::PeerUnreachable(_)
+        )
     )
 }
 
@@ -272,7 +275,8 @@ impl Controller {
         const MAX_CREDIT_FAILOVERS_PER_STRIPE: usize = 16;
         let spot_check_slot: u16 = rand::random_range(0..TOTAL_SHARDS as u16);
         let mut successful = 0;
-        let mut credit_failovers = 0usize;
+        let mut peer_failovers = 0usize;
+        let mut stripe_excluded_peers: HashSet<libp2p::PeerId> = HashSet::new();
         let cpu = PlacementCpu::with_workers(self.workers.clone());
         let mut pending_items = Vec::with_capacity(shards.len());
         for (shard, id) in shards.into_iter().zip(journals) {
@@ -340,12 +344,12 @@ impl Controller {
             .await;
             let mut wave_verified = Vec::new();
             let mut failure = None;
-            let mut credit_rejections = Vec::new();
+            let mut peer_rejections = Vec::new();
             for (item, result) in active_wave.into_iter().zip(results) {
                 match result {
                     Ok(verified) => wave_verified.push(verified),
-                    Err(error) if is_credit_or_pool_rejection(&error) => {
-                        credit_rejections.push((item, error));
+                    Err(error) if is_peer_failover_error(&error) => {
+                        peer_rejections.push((item, error));
                     }
                     Err(error) if failure.is_none() => failure = Some(error),
                     Err(_) => {}
@@ -362,27 +366,41 @@ impl Controller {
             if let Some(error) = failure {
                 return Err(error);
             }
-            if !credit_rejections.is_empty() {
-                let clients = self.owner_transfers.clients();
-                let credit_banned = clients.insufficient_credit_peers();
-                let bootstrap_banned = clients.bootstrap_only_peers();
-                verified_pool.retain(|h| {
-                    !credit_banned.contains(&h.peer) && !bootstrap_banned.contains(&h.peer)
-                });
-                let total_rejections = credit_rejections.len();
+            if !peer_rejections.is_empty() {
+                let total_rejections = peer_rejections.len();
                 for (offset, ((shard_idx, hash, source, old_jid), rejection_err)) in
-                    credit_rejections.into_iter().enumerate()
+                    peer_rejections.into_iter().enumerate()
                 {
-                    let _ = self.owner_transfers.abort_prepared_store(old_jid).await;
-                    if credit_failovers >= MAX_CREDIT_FAILOVERS_PER_STRIPE {
+                    if let Ok(Some(failed_peer)) =
+                        self.owner_transfers.abort_prepared_store(old_jid).await
+                    {
+                        stripe_excluded_peers.insert(failed_peer);
+                        tracing::warn!(
+                            peer = %failed_peer,
+                            shard_index = shard_idx,
+                            error = %rejection_err,
+                            "Per-peer placement failure; excluding peer for this stripe and failing over to replacement host"
+                        );
+                    }
+                    let clients = self.owner_transfers.clients();
+                    let credit_banned = clients.insufficient_credit_peers();
+                    let bootstrap_banned = clients.bootstrap_only_peers();
+                    verified_pool.retain(|h| {
+                        !credit_banned.contains(&h.peer)
+                            && !bootstrap_banned.contains(&h.peer)
+                            && !stripe_excluded_peers.contains(&h.peer)
+                    });
+                    hosts.retain(|h| !stripe_excluded_peers.contains(&h.peer));
+                    if peer_failovers >= MAX_CREDIT_FAILOVERS_PER_STRIPE {
                         return Err(rejection_err);
                     }
-                    credit_failovers += 1;
+                    peer_failovers += 1;
                     let host = match self
                         .next_backup_host_for_stripe(
                             backup,
                             &mut hosts,
                             &mut used,
+                            &stripe_excluded_peers,
                             total_rejections - offset,
                             verified_pool,
                         )
@@ -426,6 +444,7 @@ impl Controller {
         backup: &BackupIntent,
         hosts: &mut Vec<HostEndpoint>,
         used: &mut HashSet<AccountId>,
+        excluded_peers: &HashSet<libp2p::PeerId>,
         needed_more: usize,
         verified_pool: &mut Vec<HostEndpoint>,
     ) -> Result<HostEndpoint, ControllerError> {
@@ -438,6 +457,7 @@ impl Controller {
                 .find(|host| {
                     !credit_banned.contains(&host.peer)
                         && !bootstrap_banned.contains(&host.peer)
+                        && !excluded_peers.contains(&host.peer)
                         && !used_accounts.contains(&host.account)
                 })
                 .or_else(|| {
@@ -445,6 +465,7 @@ impl Controller {
                         candidates.iter().find(|host| {
                             !credit_banned.contains(&host.peer)
                                 && !bootstrap_banned.contains(&host.peer)
+                                && !excluded_peers.contains(&host.peer)
                         })
                     })?
                 })
@@ -595,5 +616,24 @@ mod eligibility_tests {
         assert!(msg.contains("0 eligible of 6 connected"));
         assert!(msg.contains("2 relayed-only"));
         assert!(msg.contains("1 insufficient credit/bootstrap"));
+    }
+
+    #[test]
+    fn protocol_and_relayed_only_errors_are_per_peer_failover_not_upload_abort() {
+        let proto_err = ControllerError::Network(crate::network::NetworkError::Protocol(
+            "Peer does not support placement stream protocol".into(),
+        ));
+        let relayed_err = ControllerError::Network(crate::network::NetworkError::PeerUnreachable(
+            "Peer is only reachable via circuit relay; direct connection required for storage data"
+                .into(),
+        ));
+        assert!(is_peer_failover_error(&proto_err));
+        assert!(is_peer_failover_error(&relayed_err));
+        assert!(!is_peer_failover_error(&ControllerError::TransferCancelled));
+
+        let retained_msg =
+            crate::controller::upload::pause_message_for_error_with_source(&proto_err, true);
+        assert!(retained_msg.contains("Peer does not support placement stream protocol"));
+        assert!(!retained_msg.contains("resume requires the original source"));
     }
 }

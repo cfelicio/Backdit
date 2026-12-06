@@ -1,4 +1,4 @@
-# Bootnode Hosting Guide (`v0.1.10`)
+# Bootnode Hosting Guide (`v0.1.11`)
 
 A Backdit **Bootstrap node** (`BACKDIT_NODE_PROFILE=bootstrap`, `BACKDIT_OFFERED_STORAGE_GB=0`) provides Kademlia DHT routing, `Identify`, `AutoNAT` reachability probing, and signaling-only `libp2p` Circuit Relay v2 (`128 KiB` / `60s` per circuit) while **refusing all incoming shard and capsule placements**. Zero user backup data ever touches a pure bootstrap node's disk, and the embedded Web UI is disabled automatically.
 
@@ -10,17 +10,18 @@ A Backdit **Bootstrap node** (`BACKDIT_NODE_PROFILE=bootstrap`, `BACKDIT_OFFERED
 - Expose **P2P port `9010` TCP and UDP** publicly (IPv4 and, if available, IPv6).
 - **Never** expose port `9011` (`BACKDIT_API_PORT`) to the internet. Keep `BACKDIT_API_BIND=127.0.0.1` and inspect status locally or via SSH tunnel (`ssh -L 9011:127.0.0.1:9011 user@host`).
 
-Tune UDP socket buffers for Quinn QUIC v1 (`/etc/sysctl.d/99-backdit-quic.conf`):
+Tune UDP socket buffers for Quinn QUIC v1 (`/etc/sysctl.d/99-backdit-quic.conf`) — raising `rmem_max` and `wmem_max` to `7500000` (7.5 MB) eliminates `UdpRcvbufErrors` and materially improves multi-region WAN QUIC throughput:
 ```bash
 sudo tee /etc/sysctl.d/99-backdit-quic.conf << 'EOF'
-net.core.rmem_max = 2500000
-net.core.wmem_max = 2500000
+net.core.rmem_max = 7500000
+net.core.wmem_max = 7500000
 net.core.somaxconn = 4096
 net.ipv4.tcp_max_syn_backlog = 4096
 net.ipv4.ip_local_port_range = 10240 65535
 EOF
 sudo sysctl --system
 ```
+Backdit also logs a startup advisory on Linux if `rmem_max` or `wmem_max` is below `2.5 MB`. Private nodes automatically migrate their Circuit Relay v2 reservations off bootnodes onto discovered non-bootnode public community relays once available, keeping bootnodes strictly for bootstrap and fallback signaling.
 
 ### Host Firewall (`ufw` + `iptables` / `ip6tables` `/64` Guards)
 Always use **`/64` masks (`--connlimit-mask 64`, `--hashlimit-srcmask 64`)** in `ip6tables` (never `/128`) so clients rotating temporary RFC 8981 SLAAC IPv6 addresses cannot bypass per-subnet connection limits.
@@ -140,5 +141,5 @@ Clients pin bootnodes by `<PeerId>` (for example `/dns/boot1.example.com/tcp/901
 
 ## 3. Monitoring
 
-- **Health probe:** `GET http://127.0.0.1:9011/healthz` -> `{"profile":"bootstrap","status":"ok","version":"0.1.10"}`
+- **Health probe:** `GET http://127.0.0.1:9011/healthz` -> `{"profile":"bootstrap","status":"ok","version":"0.1.11"}`
 - **Prometheus:** Scrape `http://127.0.0.1:9011/metrics/prometheus` using the Bearer token in `<config_dir>/api_token` (or opt in to `BACKDIT_PUBLIC_PROMETHEUS=true` on trusted loopback/private networks). Key bootnode metrics include `backdit_up`, `backdit_connected_peers`, `backdit_connections_in`, `backdit_connections_out`, `backdit_peer_upload_bytes_total`, and `backdit_peer_download_bytes_total`.

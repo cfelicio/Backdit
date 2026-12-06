@@ -31,6 +31,7 @@ export interface TransferItem {
   started_at: number;
   completed_at?: number;
   error: string | null;
+  has_retained_source?: boolean;
   destination?: string | null;
   stage_label?: string | null;
 }
@@ -300,8 +301,13 @@ export function TransferProvider({ children }: { children: ReactNode }) {
               t.file_size,
               t.status
             );
+            const percent_complete =
+              t.file_size > 0
+                ? Math.min(100, Math.max(0, (t.bytes_transferred / t.file_size) * 100))
+                : t.percent_complete;
             return {
               ...t,
+              percent_complete,
               speed_bps,
               eta_seconds: t.eta_seconds ?? eta_seconds,
             };

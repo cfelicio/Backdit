@@ -159,10 +159,16 @@ async fn store_segment_erasure_coded_staged(
     let mut ordered_slots: Vec<Option<(PlacementId, PlacementHost, StorageReceipt, [u8; 32])>> =
         vec![None; TOTAL_SHARDS];
     let mut failed_shards = Vec::new();
+    let mut failed_peers: HashSet<PeerId> = HashSet::new();
     for (shard_idx, res) in upload_results {
         match res {
             Ok(tuple) => ordered_slots[shard_idx] = Some(tuple),
             Err(err) => {
+                let failed_peer = cursor.distinct_hosts[primary_indices[shard_idx]]
+                    .0
+                    .endpoint()
+                    .peer;
+                failed_peers.insert(failed_peer);
                 if matches!(
                     err,
                     crate::network::NetworkError::PlacementRejected(
@@ -184,25 +190,47 @@ async fn store_segment_erasure_coded_staged(
             let mut stored = None;
             let data = &shards[shard_idx];
             let est_sealed = (data.len() as u64).saturating_add(72);
+            let mut tried_for_shard: HashSet<PeerId> = HashSet::new();
+            let mut degraded_wrapped = false;
 
             loop {
                 let host_idx = match fallback_queue.pop_front() {
                     Some(idx) => idx,
                     None => {
                         let newly_found = cursor.discover_next_distinct(pool, network).await;
-                        if newly_found.is_empty() {
+                        if !newly_found.is_empty() {
+                            fallback_queue.extend(newly_found);
+                            match fallback_queue.pop_front() {
+                                Some(idx) => idx,
+                                None => break,
+                            }
+                        } else if allow_degraded_hosts && !degraded_wrapped {
+                            degraded_wrapped = true;
+                            let total = cursor.distinct_hosts.len();
+                            for offset in 0..total {
+                                let idx = (segment_rotation + shard_idx + offset) % total;
+                                let peer = cursor.distinct_hosts[idx].0.endpoint().peer;
+                                if !failed_peers.contains(&peer)
+                                    && !tried_for_shard.contains(&peer)
+                                    && !pool.insufficient_credit_peers().contains(&peer)
+                                    && !pool.bootstrap_only_peers().contains(&peer)
+                                {
+                                    fallback_queue.push_back(idx);
+                                }
+                            }
+                            match fallback_queue.pop_front() {
+                                Some(idx) => idx,
+                                None => break,
+                            }
+                        } else {
                             break;
-                        }
-                        fallback_queue.extend(newly_found);
-                        match fallback_queue.pop_front() {
-                            Some(idx) => idx,
-                            None => break,
                         }
                     }
                 };
                 let (client, hints) = &cursor.distinct_hosts[host_idx];
                 let ep = client.endpoint();
-                if pool.insufficient_credit_peers().contains(&ep.peer)
+                if !tried_for_shard.insert(ep.peer)
+                    || pool.insufficient_credit_peers().contains(&ep.peer)
                     || pool.bootstrap_only_peers().contains(&ep.peer)
                 {
                     continue;
@@ -253,6 +281,7 @@ async fn store_segment_erasure_coded_staged(
                         break;
                     }
                     Err(err) => {
+                        failed_peers.insert(ep.peer);
                         if matches!(
                             err,
                             crate::network::NetworkError::PlacementRejected(

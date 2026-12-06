@@ -33,7 +33,8 @@ fn is_repair_store_failover_error(err: &NetworkError) -> bool {
             RemoteError::BootstrapOnly
                 | RemoteError::InsufficientCredit
                 | RemoteError::QuotaExceeded
-        )
+        ) | NetworkError::Protocol(_)
+            | NetworkError::PeerUnreachable(_)
     )
 }
 

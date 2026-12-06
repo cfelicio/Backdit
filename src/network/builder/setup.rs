@@ -138,6 +138,111 @@ pub(super) fn try_reserve_relay(
         }
     }
 }
+
+/// Proactively migrates a `PRIVATE` node off a bootnode relay onto a discovered healthy,
+/// publicly reachable, non-bootnode relay-capable peer.
+///
+/// Reserves on the non-bootnode relay FIRST while keeping the bootnode reservation active;
+/// once `ReservationReqAccepted` confirms the non-bootnode reservation, call
+/// [`drop_bootnode_relays_after_migration`] to release the bootnode slot.
+pub(super) fn try_migrate_bootnode_relay(
+    swarm: &mut Swarm<BackditBehaviour>,
+    headroom: &mut ConnectionHeadroom,
+    relay_listeners: &mut std::collections::HashMap<ListenerId, PeerId>,
+    failed_relay_peers: &mut std::collections::HashMap<PeerId, Instant>,
+    policy: RelayPolicy<'_>,
+) {
+    let RelayPolicy {
+        bootnode_peers,
+        banned_peers,
+        relays,
+        allow_local_addrs,
+    } = policy;
+    // Only migrate when we currently hold at least one bootnode reservation AND have no
+    // active/pending non-bootnode relay reservation yet.
+    if relay_listeners.is_empty()
+        || relay_listeners
+            .values()
+            .any(|p| !bootnode_peers.contains(p))
+    {
+        return;
+    }
+    let now = Instant::now();
+    failed_relay_peers.retain(|_, exp| *exp > now);
+    let candidates: Vec<PeerId> = swarm
+        .connected_peers()
+        .copied()
+        .filter(|p| {
+            !bootnode_peers.contains(p)
+                && !banned_peers.contains(p)
+                && !failed_relay_peers.contains_key(p)
+                && relays.is_hop_capable(p)
+        })
+        .collect();
+    let local_peer = *swarm.local_peer_id();
+    for relay_peer in candidates {
+        let Some(relay_addr) = relays.circuit_listen_addr(
+            relay_peer,
+            crate::network::ip_family::global(),
+            allow_local_addrs,
+            now,
+        ) else {
+            continue;
+        };
+        match swarm.listen_on(relay_addr.clone()) {
+            Ok(listener_id) => {
+                relay_listeners.insert(listener_id, relay_peer);
+                headroom.add_relay_reservation(relay_peer);
+                swarm.behaviour().keep_alive.pin(relay_peer);
+                info!(
+                    relay_peer = %relay_peer,
+                    relay_addr = %relay_addr,
+                    circuit = %format!("{relay_addr}/p2p/{local_peer}"),
+                    "Initiating relay migration from bootnode to public community relay"
+                );
+                break;
+            }
+            Err(error) => {
+                failed_relay_peers.insert(relay_peer, now + Duration::from_secs(60));
+                warn!(
+                    relay_peer = %relay_peer,
+                    relay_addr = %relay_addr,
+                    error = ?error,
+                    "Community relay migration listen attempt failed"
+                );
+            }
+        }
+    }
+}
+
+/// Drops any active bootnode relay reservations once a non-bootnode community relay reservation
+/// has been confirmed active via `ReservationReqAccepted`.
+pub(super) fn drop_bootnode_relays_after_migration(
+    swarm: &mut Swarm<BackditBehaviour>,
+    headroom: &mut ConnectionHeadroom,
+    relay_listeners: &mut std::collections::HashMap<ListenerId, PeerId>,
+    bootnode_peers: &HashSet<PeerId>,
+    confirmed_relay: PeerId,
+) {
+    if bootnode_peers.contains(&confirmed_relay) {
+        return;
+    }
+    let to_drop: Vec<(ListenerId, PeerId)> = relay_listeners
+        .iter()
+        .filter(|(_, peer)| bootnode_peers.contains(peer))
+        .map(|(lid, peer)| (*lid, *peer))
+        .collect();
+    for (lid, boot_peer) in to_drop {
+        let _ = swarm.remove_listener(lid);
+        relay_listeners.remove(&lid);
+        headroom.remove_relay_reservation(&boot_peer);
+        info!(
+            from_bootnode = %boot_peer,
+            to_relay = %confirmed_relay,
+            "Migrated Circuit Relay v2 reservation off bootnode to public community relay"
+        );
+    }
+}
 pub(super) struct ListenerSetup<'a> {
     pub(super) config: &'a NetworkConfig,
     pub(super) effective_bootnodes: &'a [String],

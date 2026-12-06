@@ -1,5 +1,6 @@
 use super::setup::{
-    BootnodeDialer, ListenerSetup, RelayPolicy, bind_listeners_and_bootnodes, prune_headroom,
+    BootnodeDialer, ListenerSetup, RelayPolicy, bind_listeners_and_bootnodes,
+    drop_bootnode_relays_after_migration, prune_headroom, try_migrate_bootnode_relay,
     try_reserve_relay,
 };
 use super::*;
@@ -262,6 +263,12 @@ pub(in crate::network) async fn run_network_loop_with_options(
     let mut capability_refresh = tokio::time::interval(CAPABILITY_REFRESH_INTERVAL);
     capability_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     capability_refresh.reset();
+    // Periodically re-probe confirmed direct external addresses while PUBLIC so closing a
+    // router port forward triggers prompt PUBLIC -> PRIVATE demotion (every 2.5 minutes).
+    const PUBLIC_REPROBE_INTERVAL: Duration = Duration::from_secs(150);
+    let mut public_reprobe = tokio::time::interval(PUBLIC_REPROBE_INTERVAL);
+    public_reprobe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    public_reprobe.reset();
     info!(
         ipv4_routable = ip_gate.is_routable(IpFamily::V4),
         ipv6_routable = ip_gate.is_routable(IpFamily::V6),
@@ -310,7 +317,43 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 break;
             }
             _ = placement_expiry.tick() => { placements.streams.expire_idle(); }
-            _ = capability_refresh.tick() => { ip_gate.refresh(config.enable_ipv6); }
+            _ = capability_refresh.tick() => {
+                let prev_v4 = ip_gate.is_routable(IpFamily::V4);
+                let prev_v6 = ip_gate.is_routable(IpFamily::V6);
+                ip_gate.refresh(config.enable_ipv6);
+                if ip_gate.is_routable(IpFamily::V4) != prev_v4
+                    || ip_gate.is_routable(IpFamily::V6) != prev_v6
+                {
+                    routes.clear_circuit_backoff();
+                    info!(
+                        ipv4_routable = ip_gate.is_routable(IpFamily::V4),
+                        ipv6_routable = ip_gate.is_routable(IpFamily::V6),
+                        "Local IP-family capabilities changed; cleared per-peer circuit backoff"
+                    );
+                }
+            }
+            _ = public_reprobe.tick() => {
+                if !nat_hysteresis.is_bootstrap()
+                    && nat_hysteresis.effective_status()
+                        == crate::network::events::EffectiveNatStatus::Public
+                {
+                    let confirmed = nat_hysteresis.confirmed_addrs();
+                    for addr in confirmed {
+                        swarm.behaviour_mut().autonat.probe_address(addr);
+                    }
+                } else if !nat_hysteresis.is_bootstrap()
+                    && nat_hysteresis.effective_status()
+                        == crate::network::events::EffectiveNatStatus::Private
+                {
+                    try_migrate_bootnode_relay(
+                        &mut swarm,
+                        &mut headroom,
+                        &mut relay_listeners,
+                        &mut failed_relay_peers,
+                        relay_policy!(),
+                    );
+                }
+            }
             Some(resolved) = bootnode_rx.recv() => {
                 bootnode_dialer.dial_resolved(&mut swarm, resolved, &banned_peers);
             }
@@ -945,10 +988,14 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         }
                     }
                 }
-                if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::Autonat(
-                    autonat::Event::StatusChanged { .. },
-                )) = &event
-                {
+                if matches!(
+                    &event,
+                    libp2p::swarm::SwarmEvent::Behaviour(
+                        BackditBehaviourEvent::Autonat(_)
+                            | BackditBehaviourEvent::AutonatV2Client(_)
+                    )
+                ) {
+                    let prev_nat = nat_hysteresis.effective_status();
                     let mut ctx = EventHandlerContext {
                         pow_difficulty: config.pow_difficulty,
                         pending: &mut pending,
@@ -976,9 +1023,12 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             &mut ctx,
                         );
                     }
+                    let new_nat = nat_hysteresis.effective_status();
+                    if new_nat != prev_nat {
+                        routes.clear_circuit_backoff();
+                    }
                     if !nat_hysteresis.is_bootstrap()
-                        && nat_hysteresis.effective_status()
-                            == crate::network::events::EffectiveNatStatus::Private
+                        && new_nat == crate::network::events::EffectiveNatStatus::Private
                     {
                         headroom.set_nat_private(true);
                         try_reserve_relay(
@@ -988,10 +1038,48 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             &mut failed_relay_peers,
                             relay_policy!(),
                         );
-                    } else {
+                    } else if new_nat == crate::network::events::EffectiveNatStatus::Public {
                         headroom.set_nat_private(false);
                     }
                     continue;
+                }
+                if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::Dcutr(
+                    ref dcutr_ev,
+                )) = event
+                    && dcutr_ev.result.is_err()
+                {
+                    let peer = dcutr_ev.remote_peer_id;
+                    let backoff = routes.record_dcutr_failure(peer, Instant::now());
+                    let has_direct = peer_conn_addrs.get(&peer).is_some_and(|conns| {
+                        conns.iter().any(|(_, _, addr)| {
+                            !addr
+                                .iter()
+                                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+                        })
+                    });
+                    if !has_direct {
+                        let relayed_conns: Vec<libp2p::swarm::ConnectionId> = peer_conn_addrs
+                            .get(&peer)
+                            .map(|conns| {
+                                conns
+                                    .iter()
+                                    .filter(|(_, _, addr)| {
+                                        addr.iter()
+                                            .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+                                    })
+                                    .map(|(cid, _, _)| *cid)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for cid in relayed_conns {
+                            let _ = swarm.close_connection(cid);
+                        }
+                        info!(
+                            peer_id = %peer,
+                            backoff_secs = backoff.as_secs(),
+                            "Closed non-upgradeable relayed connection after DCUtR failure; circuit redials backed off"
+                        );
+                    }
                 }
                 let mut identify_from: Option<PeerId> = None;
                 if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(
@@ -1005,7 +1093,15 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
                 )) = &event
                 {
-                    headroom.add_relay_reservation(*relay_peer_id);
+                    let confirmed_relay = *relay_peer_id;
+                    headroom.add_relay_reservation(confirmed_relay);
+                    drop_bootnode_relays_after_migration(
+                        &mut swarm,
+                        &mut headroom,
+                        &mut relay_listeners,
+                        &bootnode_peers,
+                        confirmed_relay,
+                    );
                 }
                 if let libp2p::swarm::SwarmEvent::Behaviour(BackditBehaviourEvent::RelayServer(
                     ref server_ev,
@@ -1059,13 +1155,21 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             }
                         }
                     }
-                    // Relay capability is only known after Identify: retry the reservation now.
+                    // Relay capability is only known after Identify: retry the reservation now,
+                    // or proactively migrate off a bootnode relay onto a public community relay.
                     if !nat_hysteresis.is_bootstrap()
                         && nat_hysteresis.effective_status()
                             == crate::network::events::EffectiveNatStatus::Private
                     {
                         headroom.set_nat_private(true);
                         try_reserve_relay(
+                            &mut swarm,
+                            &mut headroom,
+                            &mut relay_listeners,
+                            &mut failed_relay_peers,
+                            relay_policy!(),
+                        );
+                        try_migrate_bootnode_relay(
                             &mut swarm,
                             &mut headroom,
                             &mut relay_listeners,

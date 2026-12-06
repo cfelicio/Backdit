@@ -63,8 +63,13 @@ fn addr_matches_listen_port(addr: &Multiaddr, listen_port: u16) -> bool {
 #[derive(Default)]
 pub struct CandidateInjector {
     queue: VecDeque<Multiaddr>,
+    /// Strictly bounded history of recent ephemeral NAT-mapped UDP endpoints (max 2) so
+    /// Identify exchanges do not re-emit or accumulate unbounded ephemeral NAT ports.
+    recent_ephemeral: VecDeque<Multiaddr>,
     waker: Option<Waker>,
 }
+
+const MAX_EPHEMERAL_CANDIDATES: usize = 2;
 
 impl CandidateInjector {
     pub fn push(&mut self, addr: Multiaddr) {
@@ -79,6 +84,22 @@ impl CandidateInjector {
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
+    }
+
+    /// Queues an ephemeral NAT-mapped UDP endpoint for DCUtR hole-punching, strictly bounded to
+    /// the latest 2 distinct endpoints so stale NAT ports never accumulate.
+    pub fn push_ephemeral(&mut self, addr: Multiaddr) {
+        if !is_direct_routable_external_addr(&addr) {
+            return;
+        }
+        if self.recent_ephemeral.contains(&addr) {
+            return;
+        }
+        if self.recent_ephemeral.len() >= MAX_EPHEMERAL_CANDIDATES {
+            self.recent_ephemeral.pop_front();
+        }
+        self.recent_ephemeral.push_back(addr.clone());
+        self.push(addr);
     }
 }
 
@@ -262,14 +283,17 @@ impl libp2p::swarm::ConnectionHandler for PinnedKeepAliveHandler {
 ///    translations, and bare `/p2p/<self>` addresses).
 pub struct FilteredIdentify {
     inner: identify::Behaviour,
+    /// Local P2P listen port (`0` disables ephemeral-port filtering in unit tests).
+    listen_port: u16,
     /// Currently advertised canonical circuit listen address per relay peer.
     circuit_by_relay: HashMap<PeerId, (ListenerId, u8, Multiaddr)>,
 }
 
 impl FilteredIdentify {
-    pub fn new(inner: identify::Behaviour) -> Self {
+    pub fn new(inner: identify::Behaviour, listen_port: u16) -> Self {
         Self {
             inner,
+            listen_port,
             circuit_by_relay: HashMap::new(),
         }
     }
@@ -277,6 +301,11 @@ impl FilteredIdentify {
     /// Filter a `ToSwarm::NewExternalAddrCandidate` emitted by `libp2p-identify`.
     pub fn should_forward_external_candidate(addr: &Multiaddr) -> bool {
         is_direct_routable_external_addr(addr)
+    }
+
+    fn allows_external_candidate(&self, addr: &Multiaddr) -> bool {
+        Self::should_forward_external_candidate(addr)
+            && addr_matches_listen_port(addr, self.listen_port)
     }
 
     #[cfg(test)]
@@ -385,6 +414,17 @@ impl NetworkBehaviour for FilteredIdentify {
                     .retain(|_, (lid, _, _)| *lid != closed.listener_id);
                 self.inner.on_swarm_event(FromSwarm::ListenerClosed(closed));
             }
+            FromSwarm::NewExternalAddrCandidate(libp2p::swarm::NewExternalAddrCandidate {
+                addr,
+            }) if !self.allows_external_candidate(addr) => {
+                // Keep ephemeral NAT-mapped UDP ports (e.g. :1024, :52914) scoped to DCUtR / NAT
+                // probing so they never pollute Identify external-address advertisements.
+                tracing::trace!(
+                    addr = %addr,
+                    listen_port = self.listen_port,
+                    "FilteredIdentify suppressed ephemeral/invalid external address candidate"
+                );
+            }
             other => self.inner.on_swarm_event(other),
         }
     }
@@ -406,11 +446,11 @@ impl NetworkBehaviour for FilteredIdentify {
         loop {
             match self.inner.poll(cx) {
                 Poll::Ready(ToSwarm::NewExternalAddrCandidate(addr))
-                    if !Self::should_forward_external_candidate(&addr) =>
+                    if !self.allows_external_candidate(&addr) =>
                 {
                     tracing::debug!(
                         addr = %addr,
-                        "Dropped invalid/circuit external address candidate from identify"
+                        "Dropped invalid/circuit/ephemeral external address candidate from identify"
                     );
                 }
                 other => return other,
@@ -846,7 +886,7 @@ mod tests {
         let kp = libp2p::identity::Keypair::generate_ed25519();
         let identify =
             identify::Behaviour::new(identify::Config::new("/backdit/test".into(), kp.public()));
-        let mut filtered = FilteredIdentify::new(identify);
+        let mut filtered = FilteredIdentify::new(identify, 0);
         let relay = PeerId::random();
         let self_peer = kp.public().to_peer_id();
         let lid = ListenerId::next();
@@ -872,5 +912,33 @@ mod tests {
             advertised[0].to_string(),
             format!("/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{self_peer}")
         );
+    }
+
+    #[test]
+    fn filtered_identify_and_candidate_injector_contain_ephemeral_nat_ports() {
+        let kp = libp2p::identity::Keypair::generate_ed25519();
+        let identify =
+            identify::Behaviour::new(identify::Config::new("/backdit/1.2.0".into(), kp.public()));
+        let filtered = FilteredIdentify::new(identify, 9010);
+
+        let listen_port_addr: Multiaddr = "/ip4/34.4.210.149/udp/9010/quic-v1".parse().unwrap();
+        let ephemeral_1024: Multiaddr = "/ip4/34.4.210.149/udp/1024/quic-v1".parse().unwrap();
+        let ephemeral_52914: Multiaddr = "/ip4/34.4.210.149/udp/52914/quic-v1".parse().unwrap();
+        assert!(filtered.allows_external_candidate(&listen_port_addr));
+        assert!(!filtered.allows_external_candidate(&ephemeral_1024));
+        assert!(!filtered.allows_external_candidate(&ephemeral_52914));
+
+        // CandidateInjector bounds ephemeral NAT ports to the latest 2 distinct endpoints.
+        let mut injector = CandidateInjector::default();
+        let e1: Multiaddr = "/ip4/34.4.210.149/udp/1024/quic-v1".parse().unwrap();
+        let e2: Multiaddr = "/ip4/34.4.210.149/udp/1025/quic-v1".parse().unwrap();
+        let e3: Multiaddr = "/ip4/34.4.210.149/udp/52914/quic-v1".parse().unwrap();
+        injector.push_ephemeral(e1.clone());
+        injector.push_ephemeral(e1); // duplicate ignored
+        injector.push_ephemeral(e2.clone());
+        injector.push_ephemeral(e3.clone());
+        assert_eq!(injector.recent_ephemeral.len(), 2);
+        assert_eq!(injector.recent_ephemeral[0], e2);
+        assert_eq!(injector.recent_ephemeral[1], e3);
     }
 }

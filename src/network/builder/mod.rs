@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use libp2p::{
-    Multiaddr, PeerId, Swarm, SwarmBuilder, autonat,
+    Multiaddr, PeerId, Swarm, autonat,
     core::transport::ListenerId,
     identify,
     identity::Keypair,

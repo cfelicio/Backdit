@@ -7,14 +7,14 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use backdit::config::BackditConfig;
+use backdit::config::{BackditConfig, NetworkMode};
 use backdit::identity::IdentityBundle;
 use backdit::metadata::MetadataDb;
 use backdit::network::start_network_runtime;
 use backdit::paths;
 use backdit::recovery::{
-    RecoveryCapsule, discover_recovery_capsule, next_capsule_sequence,
-    restore_clean_machine_with_options,
+    RecoveryCapsule, RecoveryRestoreOptions, next_capsule_sequence,
+    restore_clean_machine_with_config,
 };
 use backdit::runtime_config::RuntimeConfig;
 
@@ -53,6 +53,12 @@ pub enum RecoveryAction {
         /// or behind the local metadata monotonic sequence floor
         #[arg(long, default_value_t = false)]
         allow_stale_capsule: bool,
+
+        /// Allow restoring capsules published under the `< 14`-peer relaxation switch
+        /// (`BACKDIT_ALLOW_DEGRADED_OPEN_MESH` / `BACKDIT_ALLOW_DEGRADED_BACKUPS`).
+        /// When omitted, inherits the active config/environment switch.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        allow_degraded_hosts: Option<bool>,
     },
 }
 
@@ -65,7 +71,15 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
             data_dir,
             peer,
             allow_stale_capsule,
-        } => run_restore(mnemonic, mnemonic_file, data_dir, peer, allow_stale_capsule),
+            allow_degraded_hosts,
+        } => run_restore(
+            mnemonic,
+            mnemonic_file,
+            data_dir,
+            peer,
+            allow_stale_capsule,
+            allow_degraded_hosts,
+        ),
     }
 }
 
@@ -139,6 +153,7 @@ fn run_restore(
     data_dir: Option<PathBuf>,
     peers: Vec<String>,
     allow_stale_capsule: bool,
+    allow_degraded_hosts_flag: Option<bool>,
 ) -> Result<()> {
     let words = Zeroizing::new(if let Some(m) = mnemonic {
         let m = Zeroizing::new(m);
@@ -169,23 +184,44 @@ fn run_restore(
     };
     std::fs::create_dir_all(&resolved_data_dir)?;
 
+    let config_path = BackditConfig::try_default_config_path()
+        .unwrap_or_else(|_| resolved_data_dir.join("config.toml"));
     let mut config = BackditConfig::load().unwrap_or_else(|_| {
         let mut cfg = BackditConfig::default();
         cfg.storage.data_dir = resolved_data_dir.clone();
-        cfg
+        cfg.normalized_for(&config_path).unwrap_or(cfg)
     });
     // Use an ephemeral listen port for one-shot recovery restore so port is not held in TIME_WAIT
     config.network.port = 0;
     apply_recovery_peers(&mut config, peers);
 
+    let allow_degraded_hosts = allow_degraded_hosts_flag.unwrap_or_else(|| {
+        (config.network.mode == NetworkMode::Open && config.network.allow_degraded_open_mesh)
+            || (config.network.mode == NetworkMode::FriendsOnly
+                && config.network.allow_degraded_backups)
+    });
+
     let db_path = resolved_data_dir.join("metadata.redb");
-    let db = Arc::new(
+    let existing_sequence_floor = if db_path.exists() {
         MetadataDb::open(&db_path, &config.metadata)
-            .context("Failed to open or create metadata database")?,
+            .ok()
+            .and_then(|existing| existing.last_published_capsule_seq().ok())
+            .filter(|&seq| seq > 0)
+    } else {
+        None
+    };
+
+    // Hydrate into a temporary staging database and atomically move it into `metadata.redb`
+    // only after decode and hydration succeed, so failed restores never leave a dirty DB.
+    let staging_db_path = resolved_data_dir.join(format!(
+        "metadata.redb.restore-{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    let staging_db = Arc::new(
+        MetadataDb::open(&staging_db_path, &config.metadata)
+            .context("Failed to open staging metadata database")?,
     );
 
-    let config_path = BackditConfig::try_default_config_path()
-        .unwrap_or_else(|_| resolved_data_dir.join("config.toml"));
     let runtime_config = Arc::new(RuntimeConfig::new(config, &config_path)?);
 
     let now = backdit::common::time::unix_timestamp().unwrap_or(0);
@@ -200,44 +236,61 @@ fn run_restore(
     let node_keypair = identity.device_keypair().clone();
     let cancel = CancellationToken::new();
 
+    let restore_options = RecoveryRestoreOptions {
+        allow_stale: allow_stale_capsule,
+        allow_degraded_hosts,
+        min_sequence_floor: existing_sequence_floor,
+    };
+
     let rt = tokio::runtime::Runtime::new()?;
-    let (header, payload) = rt.block_on(async {
-        let network = start_network_runtime(
-            node_keypair,
-            runtime_config,
-            Some(db.clone()),
-            cancel.clone(),
-        )
-        .await?;
+    let restore_res = rt.block_on(async {
+        let network =
+            start_network_runtime(node_keypair, runtime_config, None, cancel.clone()).await?;
 
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-        if let Ok(summary) = discover_recovery_capsule(&identity, &network.handle, None).await {
-            println!(
-                "Discovered Recovery Capsule #{} · Published {} · Confirmed across {} hosts",
-                summary.capsule_sequence, summary.capsule_published_unix, summary.confirming_hosts
-            );
-            if summary.equivocation_detected {
-                eprintln!(
-                    "WARNING: Capsule equivocation detected — multiple valid signed capsules share sequence #{} (timestamp {}).",
-                    summary.capsule_sequence, summary.capsule_published_unix
-                );
-            }
-        }
-
-        let res = restore_clean_machine_with_options(
+        let res = restore_clean_machine_with_config(
             &identity,
-            &db,
+            &staging_db,
             &network.handle,
             None,
-            allow_stale_capsule,
+            restore_options,
         )
         .await;
 
         cancel.cancel();
         let _ = network.task.await;
         res
-    })?;
+    });
+
+    // Release the redb file handle before cleaning up or renaming `staging_db_path`.
+    drop(staging_db);
+
+    let (header, payload, discovery_summary) = match restore_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staging_db_path);
+            return Err(err.into());
+        }
+    };
+
+    if let Err(err) = replace_file_atomically(&staging_db_path, &db_path) {
+        let _ = std::fs::remove_file(&staging_db_path);
+        return Err(err).context("Failed to move hydrated staging database into place");
+    }
+
+    if let Some(summary) = discovery_summary {
+        println!(
+            "Discovered Recovery Capsule #{} · Published {} · Confirmed across {} hosts",
+            summary.capsule_sequence, summary.capsule_published_unix, summary.confirming_hosts
+        );
+        if summary.equivocation_detected {
+            eprintln!(
+                "WARNING: Capsule equivocation detected — multiple valid signed capsules share sequence #{} (timestamp {}).",
+                summary.capsule_sequence, summary.capsule_published_unix
+            );
+        }
+    }
 
     // Ensure the restored identity bundle is persisted in the config dir
     if let Ok(bundle_path) = paths::try_identity_bundle_path()
@@ -276,6 +329,19 @@ fn apply_recovery_peers(config: &mut BackditConfig, peers: Vec<String>) {
     config.network.bootnodes.extend(peers);
 }
 
+fn replace_file_atomically(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if dst.exists() => {
+            // Windows `std::fs::rename` does not overwrite an existing destination file.
+            let _ = err;
+            std::fs::remove_file(dst)?;
+            std::fs::rename(src, dst)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +355,24 @@ mod tests {
         apply_recovery_peers(&mut config, vec![peer_multiaddr.clone()]);
         assert_eq!(config.network.bootnodes, vec![peer_multiaddr]);
         assert!(config.network.friends.is_empty());
+    }
+
+    #[test]
+    fn atomic_restore_replace_cleans_up_staging_and_replaces_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("metadata.redb");
+        let staging = dir.path().join("metadata.redb.restore-test.tmp");
+        std::fs::write(&staging, b"hydrated-db").unwrap();
+
+        replace_file_atomically(&staging, &dst).unwrap();
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hydrated-db");
+
+        // Overwriting an existing metadata.redb also succeeds cleanly on Windows & Unix.
+        let staging2 = dir.path().join("metadata.redb.restore-test2.tmp");
+        std::fs::write(&staging2, b"hydrated-db-v2").unwrap();
+        replace_file_atomically(&staging2, &dst).unwrap();
+        assert!(!staging2.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hydrated-db-v2");
     }
 }

@@ -243,7 +243,11 @@ pub fn handle_swarm_event(
                 .iter()
                 .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
             {
-                info!(circuit_addr = %address, "Advertising relay circuit address (reachable via relay)");
+                if ctx.nat_hysteresis.should_log_relay_circuit(&address) {
+                    info!(circuit_addr = %address, "Advertising relay circuit address (reachable via relay)");
+                } else {
+                    debug!(circuit_addr = %address, "Suppressing duplicate/renewal relay circuit listen address log");
+                }
             } else {
                 info!("Listening on {}", address);
                 // Publish global unicast listen addresses (e.g., global IPv6 on dual-stack VMs)
@@ -251,6 +255,14 @@ pub fn handle_swarm_event(
                 if crate::network::address_hygiene::is_routable_external_addr(&address) {
                     swarm.behaviour_mut().candidate_injector.push(address);
                 }
+            }
+        }
+        SwarmEvent::ExpiredListenAddr { address, .. } => {
+            if address
+                .iter()
+                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+            {
+                ctx.nat_hysteresis.clear_relay_circuit(&address);
             }
         }
         SwarmEvent::ExternalAddrConfirmed { address } => {
@@ -406,7 +418,7 @@ pub fn handle_swarm_event(
                 warn!(
                     peer_id = %event.remote_peer_id,
                     error = ?error,
-                    "Direct connection upgrade through relay (DCUtR) failed; staying on relayed connection"
+                    "Direct connection upgrade through relay (DCUtR) failed"
                 );
             }
         },

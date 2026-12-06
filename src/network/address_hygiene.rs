@@ -262,6 +262,16 @@ pub fn allow_local_network(config: &NetworkConfig) -> bool {
         })
 }
 
+/// Strips any trailing `/p2p/<peer_id>` component from a multiaddr so local external
+/// addresses are tracked and deduplicated canonically by `(ip, proto, port)`.
+pub fn strip_trailing_p2p(addr: &Multiaddr) -> Multiaddr {
+    let mut out = addr.clone();
+    while matches!(out.iter().last(), Some(Protocol::P2p(_))) {
+        let _ = out.pop();
+    }
+    out
+}
+
 /// Extracts the global unicast IP from a non-relayed multiaddr, if present.
 pub fn extract_global_ip(addr: &Multiaddr) -> Option<IpAddr> {
     if !is_routable_external_addr(addr) {
