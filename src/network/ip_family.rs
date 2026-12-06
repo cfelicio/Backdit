@@ -42,7 +42,7 @@ impl IpFamily {
         }
     }
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::V4 => 0,
             Self::V6 => 1,
@@ -81,11 +81,19 @@ fn dial_ip(addr: &Multiaddr) -> Option<IpAddr> {
     })
 }
 
+/// Soft (timeout-based) suppression is never triggered while a family has any active direct
+/// connection or succeeded within this recent grace window.
+const RECENT_SUCCESS_GRACE: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Health {
     consecutive_failures: u32,
     /// A dial over this family has ever succeeded since the last suppression decision.
     ever_succeeded: bool,
+    /// Number of currently open direct global-unicast connections on this family.
+    active_direct_conns: usize,
+    /// Most recent timestamp a direct connection succeeded on this family.
+    last_success: Option<Instant>,
     suppressed_until: Option<Instant>,
     suppressions: u32,
 }
@@ -236,19 +244,66 @@ impl IpFamilyGate {
         }
         let family = IpFamily::of_ip(ip);
         if ok {
-            self.record_success(family);
+            self.record_success_at(family, now);
             None
         } else {
             self.record_failure(family, hard, now).then_some(family)
         }
     }
 
+    /// Track an established direct global-unicast connection (outbound or inbound).
+    /// Relayed and non-global addresses are ignored.
+    pub fn note_connection_opened(&self, addr: &Multiaddr, now: Instant) {
+        if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+            return;
+        }
+        let Some(ip) = dial_ip(addr) else {
+            return;
+        };
+        if !is_global_unicast_ip(ip) {
+            return;
+        }
+        let family = IpFamily::of_ip(ip);
+        let mut state = self.lock();
+        let health = &mut state.health[family.index()];
+        health.active_direct_conns = health.active_direct_conns.saturating_add(1);
+        health.consecutive_failures = 0;
+        health.ever_succeeded = true;
+        health.last_success = Some(now);
+        health.suppressed_until = None;
+        health.suppressions = 0;
+    }
+
+    /// Track closure of a direct global-unicast connection previously passed to
+    /// [`Self::note_connection_opened`].
+    pub fn note_connection_closed(&self, addr: &Multiaddr) {
+        if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+            return;
+        }
+        let Some(ip) = dial_ip(addr) else {
+            return;
+        };
+        if !is_global_unicast_ip(ip) {
+            return;
+        }
+        let family = IpFamily::of_ip(ip);
+        let mut state = self.lock();
+        let health = &mut state.health[family.index()];
+        health.active_direct_conns = health.active_direct_conns.saturating_sub(1);
+    }
+
     /// A direct connection over `family` succeeded: clear failures and any suppression.
     pub fn record_success(&self, family: IpFamily) {
+        self.record_success_at(family, Instant::now());
+    }
+
+    /// Timestamped variant of [`Self::record_success`] (useful for deterministic tests).
+    pub fn record_success_at(&self, family: IpFamily, now: Instant) {
         let mut state = self.lock();
         let health = &mut state.health[family.index()];
         health.consecutive_failures = 0;
         health.ever_succeeded = true;
+        health.last_success = Some(now);
         health.suppressed_until = None;
         health.suppressions = 0;
     }
@@ -256,6 +311,10 @@ impl IpFamilyGate {
     /// A direct dial over `family` failed. `hard` failures (`ENETUNREACH`/`EHOSTUNREACH`) count as
     /// a full strike budget; soft ones (timeouts) need repeating. Suppression only starts while the
     /// other family is demonstrably working, so a fully offline host never blackholes itself.
+    ///
+    /// Soft failures (`hard == false`) NEVER suppress a family that currently has any active
+    /// direct connection or succeeded within `RECENT_SUCCESS_GRACE`, preventing timeouts against
+    /// firewalled NAT peers from disabling a working IP family on dual-stack hosts.
     ///
     /// Returns `true` when this call started (or extended) a suppression window.
     pub fn record_failure(&self, family: IpFamily, hard: bool, now: Instant) -> bool {
@@ -265,6 +324,17 @@ impl IpFamilyGate {
         let health = &mut state.health[family.index()];
         if health.suppressed_until.is_some_and(|until| until > now) {
             return false;
+        }
+        if !hard {
+            if health.active_direct_conns > 0 {
+                return false;
+            }
+            if health
+                .last_success
+                .is_some_and(|t| now.saturating_duration_since(t) < RECENT_SUCCESS_GRACE)
+            {
+                return false;
+            }
         }
         health.consecutive_failures = health.consecutive_failures.saturating_add(if hard {
             SUPPRESS_AFTER_FAILURES
@@ -462,5 +532,56 @@ mod tests {
         let (_, v6) = detect_capabilities(false);
         assert!(!v6);
         let _ = detect_capabilities(true);
+    }
+
+    #[test]
+    fn active_direct_conn_or_recent_success_prevents_false_soft_suppression() {
+        let gate = IpFamilyGate::with_capabilities(true, true);
+        let t0 = Instant::now();
+        gate.record_success_at(IpFamily::V6, t0);
+        // Dual-stack NAT node has an active direct IPv4 connection (e.g. to boot1/boot2).
+        let boot_v4 = ma("/ip4/198.51.100.1/udp/9010/quic-v1");
+        gate.note_connection_opened(&boot_v4, t0);
+
+        // Repeated soft timeouts dialing unreachable/firewalled IPv4 peers must NOT suppress IPv4.
+        let firewalled_v4 = ma("/ip4/35.212.150.76/udp/9010/quic-v1");
+        for i in 0..10 {
+            let t = t0 + Duration::from_secs(i * 60);
+            assert!(
+                gate.note_dial_result(&firewalled_v4, false, false, t)
+                    .is_none(),
+                "active direct IPv4 connection must prevent soft suppression"
+            );
+            assert!(gate.allows(IpFamily::V4, t));
+        }
+
+        // Even right after closing the direct IPv4 connection, recent success within 15 min
+        // prevents soft suppression.
+        gate.note_connection_closed(&boot_v4);
+        let t_recent = t0 + Duration::from_secs(5 * 60);
+        for _ in 0..5 {
+            assert!(
+                gate.note_dial_result(&firewalled_v4, false, false, t_recent)
+                    .is_none()
+            );
+            assert!(gate.allows(IpFamily::V4, t_recent));
+        }
+
+        // Once there are 0 active direct IPv4 connections AND the recent-success grace has expired,
+        // repeated soft timeouts DO suppress IPv4 (catching a broken/blackholed IPv4 route).
+        let t_stale = t0 + RECENT_SUCCESS_GRACE + Duration::from_secs(1);
+        assert!(
+            gate.note_dial_result(&firewalled_v4, false, false, t_stale)
+                .is_none()
+        );
+        assert!(
+            gate.note_dial_result(&firewalled_v4, false, false, t_stale)
+                .is_none()
+        );
+        assert_eq!(
+            gate.note_dial_result(&firewalled_v4, false, false, t_stale),
+            Some(IpFamily::V4)
+        );
+        assert!(gate.is_suppressed(IpFamily::V4, t_stale));
     }
 }

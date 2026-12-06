@@ -1,7 +1,7 @@
-# Backdit Threat Model (`v0.1.9`)
+# Backdit Threat Model (`v0.1.10`)
 
 > [!WARNING]
-> Backdit `v0.1.9` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
+> Backdit `v0.1.10` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
 
 ---
 
@@ -54,14 +54,14 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
   - **Tiny-Shard ("Dust") Object-Count Cap:** Preserves exact byte-for-byte `bytes_hosted_for_peer` conservation while capping non-trusted accounts at `MAX_UNBACKED_OBJECTS_PER_ACCOUNT = 256` objects while relying on unbacked debt, and `256.max((bytes_hosted_for_peer + incoming_len) / 65_536)` globally (`64 KiB` average object floor past `256` objects).
   - **Per-Peer RPC Rate Limiting (`PeerRpcRateLimiter`, `2,048`-peer LRU):** Token-bucket throttling before disk/Merkle reads (`Audit`: `30` burst, `5/sec`; `Get`: `64` burst, `30/sec`; `[[economy.trusted_accounts]]` exempted), rejecting excess bursts with `RemoteError::ResourceUnavailable` (which Sentinel treats as `Unreachable` with no `-10` corruption penalty).
 - **Bounded Framing & Deserialization:** `PlacementStreams` control frames use strict `serde_json` (`#[serde(deny_unknown_fields)]`) capped at `MAX_CONTROL_BYTES = 16,384` (`16 KiB`) with binary payloads capped at `MAX_SEALED_BYTES = 64 MiB`, while persisted `redb` records and Recovery Capsules use `postcard` with explicit pre-decode `MAX_*` byte limits and trailing-byte checks.
-- **Signaling-Only Relays:** `Bootstrap`/`Seed` relays enforce `256 KiB` / `120s` per-circuit limits, blocking bulk storage amplification through relay servers.
+- **Signaling-Only Relays & Direct-Only Data:** `Bootstrap`/`Seed` relays enforce `128 KiB` / `60s` per-circuit limits, and storage streams (`libp2p_stream::Behaviour::new_direct_only()` + `HostService`) unconditionally reject `/p2p-circuit`, blocking bulk storage amplification through relay servers.
 - **Active Merkle Proof-of-Storage Audits:** Challenges request random `64 KiB` (`BLOCK_BYTES`) blocks plus `rs_merkle` proofs against signed `StorageReceipt.sealed_audit_root`, with `300s` replay protection (`MAX_CHALLENGE_AGE_SECS`) and full-fetch spot checks.
 - **Anti-Sybil Placement Diversity:** `open` mode enforces `14` distinct `AccountId`s per `8+6` stripe, caps observed remote `ConnectedPoint` public subnets at `<= 2` shards per IPv4 `/24` or IPv6 `/48` (with dedicated `Relayed` bucketing and loopback bypass when `allow_local_network = true`), applies soft tenure preference (`successful_audits > 0`), and prefers `;pool=open` hosts on cold start.
 - **Local API Hardening:** Binds `127.0.0.1:9011` by default, requires a 256-bit `Bearer` token (`api_token`), enforces strict same-origin CORS + `Content-Security-Policy: default-src 'self'; script-src 'self'`, and keeps unauthenticated `/healthz` free of secrets or PII.
 
 ---
 
-## 4. Known Limits & Residual Risks (`v0.1.9`)
+## 4. Known Limits & Residual Risks (`v0.1.10`)
 
 1. **Unaudited Cryptography & Codebase:** No external security audit has been performed yet.
 2. **Cold-Recovery Rollback & Eclipse Limits:**
@@ -72,7 +72,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
    - Bilateral `GiB-hour` ledgers (`balance_byte_seconds`) are computed locally from `StorageReceipt` timestamps and system wall-clock time (`unix_timestamp()`). There is no global consensus or multi-party clock oracle.
    - Significant system clock skew or local DB loss resets/skews a node's bilateral ledger view (though `RecoveryCapsule` preserves ledger state across clean-machine restores).
 4. **No Native Account-Level Sybil Proof Beyond PoW & Subnet Diversity:**
-   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.9` and are deferred to `v0.2.0`.
+   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.10` and are deferred to `v0.2.0`.
    - Use `friends_only` mode for a high-trust private mesh.
 5. **External Network Exposure:**
    - If you change `BACKDIT_API_BIND` to `0.0.0.0` (e.g. inside Docker), publish port `9011` strictly to `127.0.0.1:9011` or put it behind an authenticated TLS reverse proxy. Never expose raw port `9011` to the internet.
@@ -81,7 +81,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ## 5. Threat vs. Protection Summary
 
-| Threat | Protection in `v0.1.9` | Residual Limit |
+| Threat | Protection in `v0.1.10` | Residual Limit |
 | --- | --- | --- |
 | **Curious or malicious storage host reading user files** | Client-side `Zstd` + `XChaCha20-Poly1305` (`file_root`) with unique per-stripe nonces; encrypted `PackIndex`. | Host still sees approximate shard byte size and timing; use Restic/Borg/Kopia for uniform/extra wrapping. |
 | **Malicious uploader pushing unencrypted/abusive bytes to host disk** | Host-side Proof-of-Possession + RFC 9180 HPKE sealing in `LockedBuffer` RAM before disk write (`BKDTSEAL`); reachability-gated per-subnet `64 MiB` starter cap (`v0.1.6` `/backdit/1.2.0` & `/backdit/placement-stream/1.2.0`), Intern `-25` instant SoftBan + prepaid credit slash + unconditional ban eviction, `4`-account / `1%` (`32-512 MiB`) unbacked capsule cap, `256`-object / `64 KiB` dust cap, and `PeerRpcRateLimiter`. | Multi-subnet rented botnets and ASN diversity remain open for `v0.2.0`; use `friends_only` to restrict uploaders completely. |
@@ -89,5 +89,5 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 | **Local path leakage to P2P swarm** | `TABLE_LOCAL_SOURCES` is strictly local to `redb` and excluded from Recovery Capsules. | Local machine compromise exposes `metadata.redb` unless disk is encrypted (BitLocker/LUKS). |
 | **`download-local` overwriting Backdit config/keys** | Canonical prefix check blocks `data_dir`, `chunks_dir`, and config dir (`403 Forbidden`), plus `..` and overwrite guards. | Can still overwrite non-Backdit files if `overwrite = true` is explicitly passed. |
 | **Browser XSS / CSRF / DNS rebinding against `:9011`** | `127.0.0.1` bind, 256-bit Bearer token, same-origin CORS, `script-src 'self'` CSP, `X-Frame-Options: DENY`. | Anyone with local filesystem read access to `api_token` can control the daemon. |
-| **Relay bandwidth amplification** | Signaling-only Circuit Relay v2 (`256 KiB` / `120s` per circuit, `64` concurrent circuits). | Relay operators still serve signaling metadata and small handshakes. |
+| **Relay bandwidth amplification** | Signaling-only Circuit Relay v2 (`128 KiB` / `60s` per circuit, `64` concurrent circuits) + direct-only storage streams. | Relay operators still serve signaling metadata and small handshakes. |
 | **Oversized or malformed P2P frames / DB blobs** | `MAX_FRAME_BYTES = 262,144`, `postcard` pre-decode length bounds, trailing-byte rejection, no `.unwrap()`/`.panic!()` in prod. | Software is unaudited alpha; fuzzing coverage is in `tests/protocol_fuzzing_test.rs`. |

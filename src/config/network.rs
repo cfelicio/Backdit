@@ -69,14 +69,11 @@ pub const BOOTSTRAP_MAX_READY_SESSIONS: usize = 512;
 pub const MAX_CONFIGURABLE_READY_SESSIONS: usize = 512;
 
 /// Circuit Relay v2 server caps enforced on `Bootstrap` / `Seed` profiles (and any node with the
-/// relay server enabled). Circuits primarily carry Identify + DCUtR hole-punch coordination.
-///
-/// Symmetric NAT <-> Symmetric NAT peers cannot hole-punch and must keep working over the relay,
-/// so a circuit may live long enough (and carry enough data) for placement RPCs and modest
-/// transfers instead of being cut after 2 minutes / 256 KiB. Bulk traffic stays bounded by the
-/// per-peer circuit limit and the global circuit cap.
-pub const RELAY_MAX_CIRCUIT_DURATION_SECS: u64 = 15 * 60;
-pub const RELAY_MAX_CIRCUIT_BYTES: u64 = 64 * 1024 * 1024;
+/// relay server enabled). Circuits are strictly signaling-only (Noise + Yamux + Identify + DCUtR
+/// `CONNECT`/`SYNC` hole-punch coordination + margin); bulk storage data is enforced direct-only
+/// and must never traverse `/p2p-circuit`.
+pub const RELAY_MAX_CIRCUIT_DURATION_SECS: u64 = 60;
+pub const RELAY_MAX_CIRCUIT_BYTES: u64 = 128 * 1024;
 /// Reservation lifetime advertised by relays; clients renew automatically before expiry.
 pub const RELAY_RESERVATION_DURATION_SECS: u64 = 60 * 60;
 pub const RELAY_MAX_RESERVATIONS: usize = 256;

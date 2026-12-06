@@ -681,12 +681,19 @@ impl Controller {
         for peer in &connected_peers {
             clients.clear_unreachable(peer);
         }
+        let relayed_only_peers = self.network.relayed_only_peers().await;
+        let zero_storage_peers = self.network.zero_storage_peers().await;
+        let bootstrap_only_peers = clients.bootstrap_only_peers();
+        let insufficient_credit_peers = clients.insufficient_credit_peers();
+        let quota_exceeded_peers = clients.quota_exceeded_peers();
+        let unreachable_peers = clients.unreachable_peers();
         banned_peers.extend(db_banned);
-        banned_peers.extend(self.network.zero_storage_peers().await);
-        banned_peers.extend(clients.bootstrap_only_peers());
-        banned_peers.extend(clients.insufficient_credit_peers());
-        banned_peers.extend(clients.quota_exceeded_peers());
-        banned_peers.extend(clients.unreachable_peers());
+        banned_peers.extend(relayed_only_peers);
+        banned_peers.extend(zero_storage_peers);
+        banned_peers.extend(bootstrap_only_peers);
+        banned_peers.extend(insufficient_credit_peers);
+        banned_peers.extend(quota_exceeded_peers);
+        banned_peers.extend(unreachable_peers);
         let mut pool_closed_peers = self.network.pool_closed_peers().await;
         pool_closed_peers.extend(clients.pool_closed_peers());
         let peer_tiers = self.network.peer_capacity_tiers().await;

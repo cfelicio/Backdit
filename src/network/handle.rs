@@ -242,6 +242,20 @@ impl NetworkHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// Get connected peers whose active connections are all `/p2p-circuit` (no direct connection).
+    pub async fn relayed_only_peers(&self) -> HashSet<PeerId> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(NetworkCommand::GetRelayedOnlyPeers { response: tx })
+            .await
+            .is_err()
+        {
+            return HashSet::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
     /// Best-effort non-blocking update of a peer's live `pool_open` status.
     pub fn try_record_peer_pool_status(&self, peer: PeerId, pool_open: Option<bool>) {
         let _ = self

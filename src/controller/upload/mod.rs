@@ -58,6 +58,14 @@ pub(super) fn pause_message_for_error(error: &ControllerError) -> String {
             ),
         ) => "Paused: remote hosts reached quota or trial limits; resume once capacity opens."
             .into(),
+        ControllerError::InsufficientPeersWithBreakdown {
+            have,
+            connected,
+            breakdown,
+            ..
+        } => format!(
+            "Paused: not enough eligible storage peers connected ({have} eligible of {connected} connected: {breakdown}); resume once peers are available."
+        ),
         ControllerError::InsufficientPeers { .. }
         | ControllerError::Network(NetworkError::NoProviders) => {
             "Paused: not enough eligible storage peers connected; resume once peers are available."

@@ -21,6 +21,7 @@ pub struct Handler {
     remote: PeerId,
     connection_id: ConnectionId,
     shared: Arc<Mutex<Shared>>,
+    allow_inbound: bool,
 
     receiver: mpsc::Receiver<NewStream>,
     pending_upgrade: Option<(
@@ -38,7 +39,24 @@ impl Handler {
     ) -> Self {
         Self {
             shared,
+            allow_inbound: true,
             receiver,
+            pending_upgrade: None,
+            remote,
+            connection_id,
+        }
+    }
+
+    pub(crate) fn new_relayed_disabled(
+        remote: PeerId,
+        connection_id: ConnectionId,
+        shared: Arc<Mutex<Shared>>,
+    ) -> Self {
+        let (_tx, rx) = mpsc::channel(0);
+        Self {
+            shared,
+            allow_inbound: false,
+            receiver: rx,
             pending_upgrade: None,
             remote,
             connection_id,
@@ -61,9 +79,14 @@ impl ConnectionHandler for Handler {
     type OutboundOpenInfo = ();
 
     fn listen_protocol(&self) -> swarm::SubstreamProtocol<Self::InboundProtocol> {
+        let supported_protocols = if self.allow_inbound {
+            Shared::lock(&self.shared).supported_inbound_protocols()
+        } else {
+            Vec::new()
+        };
         swarm::SubstreamProtocol::new(
             Upgrade {
-                supported_protocols: Shared::lock(&self.shared).supported_inbound_protocols(),
+                supported_protocols,
             },
             (),
         )

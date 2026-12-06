@@ -530,7 +530,8 @@ async fn test_inbound_subnet_starter_pool_cap_and_local_bypass() {
     let reply_9 = roundtrip_with_addr(&f.service, &accounts[9], req_9, Some(&public_addr)).await;
     stored(reply_9);
 
-    // Relayed (/p2p-circuit) unbacked accounts are denied free starter loans (0 MiB reachability gate).
+    // Relayed (/p2p-circuit) bulk storage operations are unconditionally denied under the
+    // direct-only data policy (circuit relay is strictly signaling-only).
     let relay_addr: libp2p::Multiaddr = format!(
         "/ip4/198.51.100.1/tcp/9010/p2p/{}/p2p-circuit",
         libp2p::PeerId::random()
@@ -548,7 +549,7 @@ async fn test_inbound_subnet_starter_pool_cap_and_local_bypass() {
     );
     let relay_reply =
         roundtrip_with_addr(&f.service, &relay_acct, relay_req, Some(&relay_addr)).await;
-    assert_error(relay_reply, RemoteError::InsufficientCredit);
+    assert_error(relay_reply, RemoteError::Unauthorized);
 
     // Loopback with allow_local_network = true bypasses the per-subnet cap across all 10 accounts.
     let mut local_cfg = BackditConfig::default();

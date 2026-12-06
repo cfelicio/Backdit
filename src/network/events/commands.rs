@@ -20,9 +20,26 @@ pub fn handle_command(
             )));
         }
         NetworkCommand::Dial { addr, response } => {
-            let result = swarm
-                .dial(addr)
-                .map_err(|e| NetworkError::Dial(e.to_string()));
+            let is_circuit = addr
+                .iter()
+                .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit));
+            let target_peer = match addr.iter().last() {
+                Some(libp2p::multiaddr::Protocol::P2p(peer)) => Some(peer),
+                _ => None,
+            };
+            let result = if is_circuit && let Some(target_peer) = target_peer {
+                let opts = libp2p::swarm::dial_opts::DialOpts::peer_id(target_peer)
+                    .condition(libp2p::swarm::dial_opts::PeerCondition::DisconnectedAndNotDialing)
+                    .addresses(vec![addr])
+                    .build();
+                swarm
+                    .dial(opts)
+                    .map_err(|e| NetworkError::Dial(e.to_string()))
+            } else {
+                swarm
+                    .dial(addr)
+                    .map_err(|e| NetworkError::Dial(e.to_string()))
+            };
             let _ = response.send(result);
         }
         NetworkCommand::LocalPeerId { response } => {
@@ -102,6 +119,9 @@ pub fn handle_command(
             let _ = response.send(false);
         }
         NetworkCommand::GetPoolClosedPeers { response } => {
+            let _ = response.send(HashSet::new());
+        }
+        NetworkCommand::GetRelayedOnlyPeers { response } => {
             let _ = response.send(HashSet::new());
         }
         NetworkCommand::PlacementAddresses { response, .. } => {

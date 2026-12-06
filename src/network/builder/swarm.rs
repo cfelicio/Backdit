@@ -92,7 +92,9 @@ pub(in crate::network) fn build_swarm_with_options(
                 .with_agent_version(agent_version)
                 .with_interval(Duration::from_secs(240))
                 .with_push_listen_addr_updates(true);
-            let identify = identify::Behaviour::new(identify_config);
+            let identify = crate::network::support_behaviours::FilteredIdentify::new(
+                identify::Behaviour::new(identify_config),
+            );
 
             // AutoNAT v1 for NAT detection: fast 5s boot delay, 2-peer confidence (matches dual
             // bootnodes), 30s server throttle, and a 30s retry interval (default 90s) so a
@@ -106,16 +108,31 @@ pub(in crate::network) fn build_swarm_with_options(
                 throttle_server_period: std::time::Duration::from_secs(30),
                 ..autonat::Config::default()
             };
-            let autonat = autonat::Behaviour::new(peer_id, autonat_config);
-
-            // AutoNAT v2 probes every candidate address independently, so a dual-stack host
-            // confirms IPv4 and IPv6 separately (v1 stops at the first address that dials back).
-            let autonat_v2_client = autonat::v2::client::Behaviour::new(
-                rand::make_rng::<rand::rngs::StdRng>(),
-                autonat::v2::client::Config::default().with_probe_interval(Duration::from_secs(15)),
+            let autonat = crate::network::support_behaviours::FilteredAutoNatV1::new(
+                autonat::Behaviour::new(peer_id, autonat_config),
+                config.port,
             );
+
+            // AutoNAT v2 probes every direct candidate address independently, so a dual-stack host
+            // confirms IPv4 and IPv6 separately (v1 stops at the first address that dials back).
+            let autonat_v2_client =
+                crate::network::support_behaviours::FilteredAutoNatV2Client::new(
+                    autonat::v2::client::Behaviour::new(
+                        rand::make_rng::<rand::rngs::StdRng>(),
+                        autonat::v2::client::Config::default()
+                            .with_probe_interval(Duration::from_secs(15)),
+                    ),
+                    config.port,
+                );
+            let enable_autonat_v2_server = config.profile != crate::config::NetworkProfile::Desktop
+                || config.effective_enable_relay_server()
+                || !config.external_addresses.is_empty();
             let autonat_v2_server =
-                autonat::v2::server::Behaviour::new(rand::make_rng::<rand::rngs::StdRng>());
+                crate::network::support_behaviours::FilteredAutoNatV2Server::new(
+                    enable_autonat_v2_server.then(|| {
+                        autonat::v2::server::Behaviour::new(rand::make_rng::<rand::rngs::StdRng>())
+                    }),
+                );
 
             // DCUtR for hole punching
             let dcutr = libp2p::dcutr::Behaviour::new(peer_id);
@@ -138,7 +155,7 @@ pub(in crate::network) fn build_swarm_with_options(
 
             Ok(BackditBehaviour {
                 kademlia,
-                placement_streams: libp2p_stream::Behaviour::new(),
+                placement_streams: libp2p_stream::Behaviour::new_direct_only(),
                 identify,
                 autonat,
                 autonat_v2_client,

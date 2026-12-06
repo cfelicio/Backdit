@@ -4,6 +4,24 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.10] - 2026-12-05
+
+### Changed
+- **Signaling-only Circuit Relay v2 + Direct-Only Data Enforcement:**
+  - Tightened Circuit Relay v2 server caps (`src/config/network.rs`, `src/network/builder/mod.rs`) to strictly signaling-only limits: `RELAY_MAX_CIRCUIT_BYTES = 128 KiB` (down from `64 MiB`) and `RELAY_MAX_CIRCUIT_DURATION_SECS = 60s` (down from `900s`), while keeping `RELAY_RESERVATION_DURATION_SECS = 3600s`.
+  - Enforced direct-only data for all Backdit storage protocols (`Store`, `Get`, `Audit`, `StoreCapsule`, `GetCapsule`, `GetCapsuleHeader`) across 4 layers: `libp2p_stream::Behaviour::new_direct_only()` (never selects or accepts `/p2p-circuit` connections), Swarm `NetworkCommand::Placement` dispatch (3s DCUtR upgrade grace window before rejecting relayed-only peers), `HostService` defense-in-depth rejection on `SubnetPrefix::Relayed`, and candidate host selection (`NetworkHandle::relayed_only_peers()`).
+  - Updated `try_reserve_relay` (`src/network/builder/setup.rs`) to prefer discovered non-bootnode public hop-capable peers for relay reservations, falling back to bootnodes only for initial signaling.
+- **Documentation sync:** Updated version headers, relay caps (`128 KiB` / `60s`), `InsufficientCredit`/`QuotaExceeded` backoff TTL (`2m`), and `/healthz` examples across `README.md`, `CITATION.cff`, `docs/ARCHITECTURE.md`, `docs/BOOTNODE_HOSTING.md`, `docs/QUICKSTART.md`, `docs/TESTING.md`, and `docs/THREAT_MODEL.md` to `v0.1.10`.
+
+### Fixed
+- **Circuit address explosion (5x duplicate circuits & relay queue saturation):** Added `relay_peer_id`, `circuit_addr_rank`, and `deduplicate_circuit_addrs` (`src/network/relay_addr.rs`) plus `FilteredIdentify` (`src/network/support_behaviours.rs`) so nodes advertise and dial at most **1 canonical `/p2p-circuit` address per relay** (preferring literal-IP QUIC in a locally reachable IP family), and deduplicated concurrent outbound `/p2p-circuit` dials per target peer (`PeerCondition::DisconnectedAndNotDialing`).
+- **False `PUBLIC` / `DHT: full` promotion on NAT'd nodes, hybrid circuit multiaddrs, AutoNAT v2 timeouts, and AutoNAT v1 `UnexpectedEof`:**
+  - Added `FilteredIdentify`, `FilteredAutoNatV1` (strictly filtering `/p2p-circuit`, bare `/p2p/<id>`, ephemeral ports, and capping v1 candidates at 6 to stay within `libp2p-autonat`'s 1024-byte `DialRequest` frame limit), `FilteredAutoNatV2Client`, and `FilteredAutoNatV2Server` (disabled on `Desktop` nodes without explicit external addresses).
+  - Restricted `CandidateInjector` to direct UDP/QUIC `observed_addr`s only, and hardened `NatHysteresis` so `/p2p-circuit`, ephemeral Cone-NAT ports, and empty-family confirmations never promote to `PUBLIC` and persistent direct failures demote cleanly to `PRIVATE`.
+- **`IpFamilyGate` false soft-suppression on dual-stack NAT nodes:** Tracked active direct connections (`note_connection_opened` / `note_connection_closed`) and recent dial success (`15 min` grace) per IP family in `src/network/ip_family.rs`, and deduplicated soft dial errors per family per `OutgoingConnectionError` so timeouts against firewalled NAT peers never suppress a working IP family.
+- **Upload peer-eligibility misclassification (`Insufficient peers: need 1, have 0`) & error diagnostics:** Fixed degraded-mode credit checks (`src/controller/upload/distribute.rs`) to compare against `required = 1` rather than `TOTAL_SHARDS` (14), reduced `INSUFFICIENT_CREDIT_TTL_SECS` and `QUOTA_EXCEEDED_TTL_SECS` from `15m` to `2m`, cleared stale peer role/pool/tier flags on disconnect in `BuildHashState::remove_peer`, and added structured rejection breakdown diagnostics (`relayed-only`, `insufficient credit/bootstrap`, `quota/zero-storage`, `cooldown/unidentified`) in logs and Web UI pause messages.
+- **Delegated `backdit get` file ownership/permissions:** Updated `DaemonClient::get_file` (`src/api/local_client.rs`) to stream `GET /api/v1/files/{id}/download` directly into `<output>` from the CLI process itself (inheriting the invoking user's UID/GID and normal umask instead of daemon-owned `0600`).
+
 ## [0.1.9] - 2026-12-03
 
 ### Fixed

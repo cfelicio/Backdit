@@ -92,6 +92,10 @@ pub enum NetworkCommand {
     GetPoolClosedPeers {
         response: oneshot::Sender<HashSet<PeerId>>,
     },
+    /// Get connected peers whose active connections are all `/p2p-circuit` (no direct connection).
+    GetRelayedOnlyPeers {
+        response: oneshot::Sender<HashSet<PeerId>>,
+    },
     /// Update a peer's observed `;pool=open|closed` status from a live placement handshake or rejection.
     RecordPeerPoolStatus {
         peer: PeerId,

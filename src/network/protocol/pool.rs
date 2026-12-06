@@ -21,10 +21,10 @@ const MAX_ROUTES: usize = 256;
 pub const MAX_PEER_ACCOUNT_CACHE: usize = 4_096;
 /// Cache TTL (`6h`) for peers that rejected storage operations with `RemoteError::BootstrapOnly`.
 pub const BOOTSTRAP_ONLY_TTL_SECS: u64 = 6 * 60 * 60;
-/// Cache TTL (`15m`) for peers that rejected storage operations with `RemoteError::InsufficientCredit`.
-pub const INSUFFICIENT_CREDIT_TTL_SECS: u64 = 15 * 60;
-/// Cache TTL (`15m`) for peers that rejected storage operations with `RemoteError::QuotaExceeded`.
-pub const QUOTA_EXCEEDED_TTL_SECS: u64 = 15 * 60;
+/// Cache TTL (`2m`) for peers that rejected storage operations with `RemoteError::InsufficientCredit`.
+pub const INSUFFICIENT_CREDIT_TTL_SECS: u64 = 2 * 60;
+/// Cache TTL (`2m`) for peers that rejected storage operations with `RemoteError::QuotaExceeded`.
+pub const QUOTA_EXCEEDED_TTL_SECS: u64 = 2 * 60;
 /// Cache TTL (`10m`) for peers that recently timed out or failed transport dial/handshake.
 pub const UNREACHABLE_DIAL_TTL_SECS: u64 = 10 * 60;
 const MAX_REJECTION_CACHE: usize = 4_096;

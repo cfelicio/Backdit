@@ -3,21 +3,55 @@
 // `libp2p::core::util::unreachable` is the idiomatic way to discharge `Infallible` events.
 #![allow(unreachable_code)]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 
-use libp2p::PeerId;
+use libp2p::core::transport::ListenerId;
 use libp2p::core::upgrade::DeniedUpgrade;
 use libp2p::core::{Endpoint, Multiaddr, transport::PortUse};
+use libp2p::multiaddr::Protocol;
+use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::handler::{ConnectionEvent, FullyNegotiatedInbound, FullyNegotiatedOutbound};
 use libp2p::swarm::{
     ConnectionDenied, ConnectionHandlerEvent, ConnectionId, FromSwarm, NetworkBehaviour,
     SubstreamProtocol, THandler, THandlerInEvent, THandlerOutEvent, ToSwarm,
 };
+use libp2p::{PeerId, autonat, identify};
+
+use super::address_hygiene::{is_direct_routable_external_addr, is_valid_autonat_candidate};
+use super::ip_family;
+use super::relay_addr::{circuit_addr_rank, relay_peer_id};
 
 const MAX_QUEUED_CANDIDATES: usize = 64;
+/// Upstream `libp2p-autonat` v1 uses a hardcoded 1024-byte protobuf frame for `DialRequest`.
+/// Bounding candidate addresses fed into v1 prevents `UnexpectedEof` -> `NoServer` storms.
+const MAX_AUTONAT_V1_CANDIDATES: usize = 6;
+
+fn is_circuit_addr(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| p == Protocol::P2pCircuit)
+}
+
+fn addr_matches_listen_port(addr: &Multiaddr, listen_port: u16) -> bool {
+    if listen_port == 0 {
+        return true;
+    }
+    let mut saw_port = false;
+    for proto in addr.iter() {
+        match proto {
+            Protocol::Tcp(p) | Protocol::Udp(p) => {
+                saw_port = true;
+                if p != listen_port {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_port
+}
 
 /// Injects raw external-address *candidates* into the swarm.
 ///
@@ -34,6 +68,10 @@ pub struct CandidateInjector {
 
 impl CandidateInjector {
     pub fn push(&mut self, addr: Multiaddr) {
+        // Never inject /p2p-circuit or bare /p2p/<id> addresses as external candidates.
+        if !is_direct_routable_external_addr(&addr) {
+            return;
+        }
         if self.queue.len() >= MAX_QUEUED_CANDIDATES || self.queue.contains(&addr) {
             return;
         }
@@ -215,6 +253,456 @@ impl libp2p::swarm::ConnectionHandler for PinnedKeepAliveHandler {
     }
 }
 
+/// Wrapper around `identify::Behaviour` that:
+/// 1. Deduplicates `/p2p-circuit` listen addresses forwarded to `identify` to at most **1
+///    canonical circuit address per relay** (preferring literal-IP QUIC in a reachable IP family),
+///    preventing 5x circuit address explosion when a relay advertises IPv4/IPv6/DNS/TCP/QUIC.
+/// 2. Drops invalid `ToSwarm::NewExternalAddrCandidate` emissions produced by `libp2p-identify`
+///    (specifically `/p2p-circuit` addresses, hybrid `<local_ip>/.../p2p/<relay>/p2p-circuit`
+///    translations, and bare `/p2p/<self>` addresses).
+pub struct FilteredIdentify {
+    inner: identify::Behaviour,
+    /// Currently advertised canonical circuit listen address per relay peer.
+    circuit_by_relay: HashMap<PeerId, (ListenerId, u8, Multiaddr)>,
+}
+
+impl FilteredIdentify {
+    pub fn new(inner: identify::Behaviour) -> Self {
+        Self {
+            inner,
+            circuit_by_relay: HashMap::new(),
+        }
+    }
+
+    /// Filter a `ToSwarm::NewExternalAddrCandidate` emitted by `libp2p-identify`.
+    pub fn should_forward_external_candidate(addr: &Multiaddr) -> bool {
+        is_direct_routable_external_addr(addr)
+    }
+
+    #[cfg(test)]
+    fn advertised_circuit_addrs(&self) -> Vec<Multiaddr> {
+        self.circuit_by_relay
+            .values()
+            .map(|(_, _, addr)| addr.clone())
+            .collect()
+    }
+}
+
+impl NetworkBehaviour for FilteredIdentify {
+    type ConnectionHandler = <identify::Behaviour as NetworkBehaviour>::ConnectionHandler;
+    type ToSwarm = <identify::Behaviour as NetworkBehaviour>::ToSwarm;
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: Endpoint,
+        port_use: PortUse,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm) {
+        match event {
+            FromSwarm::NewListenAddr(libp2p::swarm::NewListenAddr { listener_id, addr })
+                if is_circuit_addr(addr) =>
+            {
+                let gate = ip_family::global();
+                let now = Instant::now();
+                let family_ok = gate.allows_addr(addr, now)
+                    && ip_family::dial_family(addr).is_none_or(|f| gate.allows(f, now));
+                if !family_ok {
+                    return;
+                }
+                let rank = circuit_addr_rank(addr);
+                if let Some(relay_id) = relay_peer_id(addr) {
+                    if let Some((old_lid, old_rank, old_addr)) =
+                        self.circuit_by_relay.get(&relay_id)
+                    {
+                        if rank >= *old_rank {
+                            return;
+                        }
+                        let old_lid = *old_lid;
+                        let old_addr = old_addr.clone();
+                        self.inner.on_swarm_event(FromSwarm::ExpiredListenAddr(
+                            libp2p::swarm::ExpiredListenAddr {
+                                listener_id: old_lid,
+                                addr: &old_addr,
+                            },
+                        ));
+                    }
+                    self.circuit_by_relay
+                        .insert(relay_id, (listener_id, rank, addr.clone()));
+                }
+                self.inner
+                    .on_swarm_event(FromSwarm::NewListenAddr(libp2p::swarm::NewListenAddr {
+                        listener_id,
+                        addr,
+                    }));
+            }
+            FromSwarm::ExpiredListenAddr(libp2p::swarm::ExpiredListenAddr {
+                listener_id,
+                addr,
+            }) if is_circuit_addr(addr) => {
+                if let Some(relay_id) = relay_peer_id(addr) {
+                    let matches_current = self
+                        .circuit_by_relay
+                        .get(&relay_id)
+                        .is_some_and(|(lid, _, cur)| *lid == listener_id && cur == addr);
+                    if !matches_current {
+                        return;
+                    }
+                    self.circuit_by_relay.remove(&relay_id);
+                }
+                self.inner.on_swarm_event(FromSwarm::ExpiredListenAddr(
+                    libp2p::swarm::ExpiredListenAddr { listener_id, addr },
+                ));
+            }
+            FromSwarm::ListenerClosed(closed) => {
+                self.circuit_by_relay
+                    .retain(|_, (lid, _, _)| *lid != closed.listener_id);
+                self.inner.on_swarm_event(FromSwarm::ListenerClosed(closed));
+            }
+            other => self.inner.on_swarm_event(other),
+        }
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        event: THandlerOutEvent<Self>,
+    ) {
+        self.inner
+            .on_connection_handler_event(peer_id, connection_id, event);
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        loop {
+            match self.inner.poll(cx) {
+                Poll::Ready(ToSwarm::NewExternalAddrCandidate(addr))
+                    if !Self::should_forward_external_candidate(&addr) =>
+                {
+                    tracing::debug!(
+                        addr = %addr,
+                        "Dropped invalid/circuit external address candidate from identify"
+                    );
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+/// Wrapper around `autonat::Behaviour` (v1) that strictly excludes `/p2p-circuit`, bare
+/// `/p2p/<id>`, and ephemeral-port candidates, and caps total unique candidates to stay well
+/// within `libp2p-autonat`'s hardcoded 1024-byte `DialRequest` protobuf frame.
+pub struct FilteredAutoNatV1 {
+    inner: autonat::Behaviour,
+    listen_port: u16,
+    candidates: HashSet<Multiaddr>,
+}
+
+impl FilteredAutoNatV1 {
+    pub fn new(inner: autonat::Behaviour, listen_port: u16) -> Self {
+        Self {
+            inner,
+            listen_port,
+            candidates: HashSet::new(),
+        }
+    }
+
+    pub fn nat_status(&self) -> autonat::NatStatus {
+        self.inner.nat_status()
+    }
+
+    pub fn add_server(&mut self, peer: PeerId, addr: Option<Multiaddr>) {
+        self.inner.add_server(peer, addr);
+    }
+
+    pub fn probe_address(&mut self, addr: Multiaddr) {
+        if !self.accept_candidate(&addr) {
+            return;
+        }
+        self.inner.probe_address(addr);
+    }
+
+    fn accept_candidate(&mut self, addr: &Multiaddr) -> bool {
+        if !is_valid_autonat_candidate(addr, self.listen_port)
+            || !addr_matches_listen_port(addr, self.listen_port)
+        {
+            return false;
+        }
+        if self.candidates.contains(addr) {
+            return true;
+        }
+        if self.candidates.len() >= MAX_AUTONAT_V1_CANDIDATES {
+            return false;
+        }
+        self.candidates.insert(addr.clone());
+        true
+    }
+}
+
+impl NetworkBehaviour for FilteredAutoNatV1 {
+    type ConnectionHandler = <autonat::Behaviour as NetworkBehaviour>::ConnectionHandler;
+    type ToSwarm = <autonat::Behaviour as NetworkBehaviour>::ToSwarm;
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: Endpoint,
+        port_use: PortUse,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm) {
+        match event {
+            FromSwarm::NewListenAddr(ref e) if is_circuit_addr(e.addr) => {}
+            FromSwarm::ExpiredListenAddr(ref e) if is_circuit_addr(e.addr) => {}
+            FromSwarm::NewExternalAddrCandidate(ref e) => {
+                if self.accept_candidate(e.addr) {
+                    self.inner.on_swarm_event(event);
+                }
+            }
+            FromSwarm::ExternalAddrConfirmed(ref e) if is_circuit_addr(e.addr) => {}
+            FromSwarm::ExternalAddrExpired(ref e) if is_circuit_addr(e.addr) => {}
+            other => self.inner.on_swarm_event(other),
+        }
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        event: THandlerOutEvent<Self>,
+    ) {
+        self.inner
+            .on_connection_handler_event(peer_id, connection_id, event);
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        self.inner.poll(cx)
+    }
+}
+
+/// Wrapper around `autonat::v2::client::Behaviour` that strictly excludes `/p2p-circuit`,
+/// bare `/p2p/<id>`, and ephemeral outbound TCP/UDP source ports from AutoNAT v2 dial-back probes.
+pub struct FilteredAutoNatV2Client {
+    inner: autonat::v2::client::Behaviour,
+    listen_port: u16,
+}
+
+impl FilteredAutoNatV2Client {
+    pub fn new(inner: autonat::v2::client::Behaviour, listen_port: u16) -> Self {
+        Self { inner, listen_port }
+    }
+
+    pub fn should_probe(&self, addr: &Multiaddr) -> bool {
+        is_valid_autonat_candidate(addr, self.listen_port)
+            && addr_matches_listen_port(addr, self.listen_port)
+    }
+}
+
+impl NetworkBehaviour for FilteredAutoNatV2Client {
+    type ConnectionHandler =
+        <autonat::v2::client::Behaviour as NetworkBehaviour>::ConnectionHandler;
+    type ToSwarm = <autonat::v2::client::Behaviour as NetworkBehaviour>::ToSwarm;
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: Endpoint,
+        port_use: PortUse,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm) {
+        match event {
+            FromSwarm::NewListenAddr(ref e) if is_circuit_addr(e.addr) => {}
+            FromSwarm::ExpiredListenAddr(ref e) if is_circuit_addr(e.addr) => {}
+            FromSwarm::NewExternalAddrCandidate(ref e) => {
+                if self.should_probe(e.addr) {
+                    self.inner.on_swarm_event(event);
+                }
+            }
+            FromSwarm::ExternalAddrConfirmed(ref e) if is_circuit_addr(e.addr) => {}
+            FromSwarm::ExternalAddrExpired(ref e) if is_circuit_addr(e.addr) => {}
+            other => self.inner.on_swarm_event(other),
+        }
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        event: THandlerOutEvent<Self>,
+    ) {
+        self.inner
+            .on_connection_handler_event(peer_id, connection_id, event);
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        self.inner.poll(cx)
+    }
+}
+
+/// Wrapper around `Toggle<autonat::v2::server::Behaviour>` that:
+/// 1. Disables AutoNAT v2 server on non-public (`Desktop`) nodes so private nodes never answer
+///    dial-back requests and time out for 10s.
+/// 2. Immediately rejects dial-back attempts targeting `/p2p-circuit` or a locally unroutable
+///    IP family (e.g. IPv6 dial-back on an IPv4-only server) with `DialError::Aborted` instead
+///    of hanging until the hardcoded 10s handler timeout.
+pub struct FilteredAutoNatV2Server {
+    inner: Toggle<autonat::v2::server::Behaviour>,
+}
+
+impl FilteredAutoNatV2Server {
+    pub fn new(inner: Option<autonat::v2::server::Behaviour>) -> Self {
+        Self {
+            inner: Toggle::from(inner),
+        }
+    }
+}
+
+impl NetworkBehaviour for FilteredAutoNatV2Server {
+    type ConnectionHandler =
+        <Toggle<autonat::v2::server::Behaviour> as NetworkBehaviour>::ConnectionHandler;
+    type ToSwarm = <Toggle<autonat::v2::server::Behaviour> as NetworkBehaviour>::ToSwarm;
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_inbound_connection(
+            connection_id,
+            peer,
+            local_addr,
+            remote_addr,
+        )
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        peer: PeerId,
+        addr: &Multiaddr,
+        role_override: Endpoint,
+        port_use: PortUse,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        self.inner.handle_established_outbound_connection(
+            connection_id,
+            peer,
+            addr,
+            role_override,
+            port_use,
+        )
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm) {
+        self.inner.on_swarm_event(event);
+    }
+
+    fn on_connection_handler_event(
+        &mut self,
+        peer_id: PeerId,
+        connection_id: ConnectionId,
+        event: THandlerOutEvent<Self>,
+    ) {
+        self.inner
+            .on_connection_handler_event(peer_id, connection_id, event);
+    }
+
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        self.inner.poll(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +738,139 @@ mod tests {
             );
         }
         assert_eq!(injector.queue.len(), MAX_QUEUED_CANDIDATES);
+    }
+
+    #[test]
+    fn injector_and_filtered_identify_reject_circuit_hybrid_and_bare_p2p_candidates() {
+        let relay = PeerId::random();
+        let self_peer = PeerId::random();
+        let circuit: Multiaddr =
+            format!("/dns/boot2.backdit.org/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+                .parse()
+                .unwrap();
+        let hybrid: Multiaddr =
+            format!("/ip4/50.68.114.30/tcp/9010/p2p/{relay}/p2p-circuit/p2p/{self_peer}")
+                .parse()
+                .unwrap();
+        let bare: Multiaddr = format!("/p2p/{self_peer}").parse().unwrap();
+        let valid_direct: Multiaddr = "/ip4/50.68.114.30/udp/9010/quic-v1".parse().unwrap();
+
+        let mut injector = CandidateInjector::default();
+        injector.push(circuit.clone());
+        injector.push(hybrid.clone());
+        injector.push(bare.clone());
+        assert!(injector.queue.is_empty());
+
+        assert!(!FilteredIdentify::should_forward_external_candidate(
+            &circuit
+        ));
+        assert!(!FilteredIdentify::should_forward_external_candidate(
+            &hybrid
+        ));
+        assert!(!FilteredIdentify::should_forward_external_candidate(&bare));
+        assert!(FilteredIdentify::should_forward_external_candidate(
+            &valid_direct
+        ));
+    }
+
+    #[test]
+    fn autonat_filters_reject_circuit_bare_and_ephemeral_ports() {
+        let relay = PeerId::random();
+        let self_peer = PeerId::random();
+        let client = FilteredAutoNatV2Client::new(
+            autonat::v2::client::Behaviour::new(
+                rand::make_rng::<rand::rngs::StdRng>(),
+                autonat::v2::client::Config::default(),
+            ),
+            9010,
+        );
+
+        let circuit: Multiaddr =
+            format!("/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+                .parse()
+                .unwrap();
+        let bare: Multiaddr = format!("/p2p/{self_peer}").parse().unwrap();
+        let ephemeral_tcp: Multiaddr = "/ip4/203.0.113.5/tcp/54484".parse().unwrap();
+        let ephemeral_udp: Multiaddr = "/ip4/203.0.113.5/udp/38554/quic-v1".parse().unwrap();
+        let listen_tcp: Multiaddr = "/ip4/203.0.113.5/tcp/9010".parse().unwrap();
+        let listen_udp: Multiaddr = "/ip4/203.0.113.5/udp/9010/quic-v1".parse().unwrap();
+
+        assert!(!client.should_probe(&circuit));
+        assert!(!client.should_probe(&bare));
+        assert!(!client.should_probe(&ephemeral_tcp));
+        assert!(!client.should_probe(&ephemeral_udp));
+        assert!(client.should_probe(&listen_tcp));
+        assert!(client.should_probe(&listen_udp));
+    }
+
+    #[test]
+    fn nat_hysteresis_never_promotes_on_circuit_or_ephemeral_and_demotes_cleanly() {
+        use crate::config::NetworkProfile;
+        use crate::network::events::{EffectiveNatStatus, NatHysteresis};
+
+        let relay = PeerId::random();
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+
+        // Circuit address (even with DNS or IPv4) must never promote or record families.
+        let dns_circuit: Multiaddr =
+            format!("/dns/boot2.backdit.org/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+                .parse()
+                .unwrap();
+        let ip_circuit: Multiaddr =
+            format!("/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+                .parse()
+                .unwrap();
+        let ephemeral_udp: Multiaddr = "/ip4/203.0.113.5/udp/54321/quic-v1".parse().unwrap();
+
+        assert!(!h.on_direct_probe_success(&dns_circuit));
+        assert!(!h.on_direct_probe_success(&ip_circuit));
+        assert!(!h.on_direct_probe_success(&ephemeral_udp));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Unknown);
+        assert!(h.confirmed_families().is_empty());
+
+        // Direct listen-port address promotes to PUBLIC and records IPv4 family.
+        let direct_v4: Multiaddr = "/ip4/203.0.113.5/udp/9010/quic-v1".parse().unwrap();
+        assert!(h.on_direct_probe_success(&direct_v4));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+        assert!(!h.confirmed_families().is_empty());
+
+        // When direct address expires and 2 distinct servers report failure, demotes to PRIVATE.
+        h.note_expired(&direct_v4);
+        assert!(!h.on_probe_failure(PeerId::random()));
+        assert!(h.on_probe_failure(PeerId::random()));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Private);
+    }
+
+    #[test]
+    fn filtered_identify_dedups_circuit_listeners_per_relay() {
+        let kp = libp2p::identity::Keypair::generate_ed25519();
+        let identify =
+            identify::Behaviour::new(identify::Config::new("/backdit/test".into(), kp.public()));
+        let mut filtered = FilteredIdentify::new(identify);
+        let relay = PeerId::random();
+        let self_peer = kp.public().to_peer_id();
+        let lid = ListenerId::next();
+
+        for s in [
+            format!("/dns/boot2.backdit.org/tcp/9010/p2p/{relay}/p2p-circuit/p2p/{self_peer}"),
+            format!(
+                "/dns/boot2.backdit.org/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{self_peer}"
+            ),
+            format!("/ip4/198.51.100.2/tcp/9010/p2p/{relay}/p2p-circuit/p2p/{self_peer}"),
+            format!("/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{self_peer}"),
+        ] {
+            let addr: Multiaddr = s.parse().unwrap();
+            filtered.on_swarm_event(FromSwarm::NewListenAddr(libp2p::swarm::NewListenAddr {
+                listener_id: lid,
+                addr: &addr,
+            }));
+        }
+
+        let advertised = filtered.advertised_circuit_addrs();
+        assert_eq!(advertised.len(), 1);
+        assert_eq!(
+            advertised[0].to_string(),
+            format!("/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{self_peer}")
+        );
     }
 }

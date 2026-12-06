@@ -100,12 +100,47 @@ impl NatHysteresis {
         }
     }
 
-    /// Record an externally confirmed (dial-back verified) address.
-    pub fn note_confirmed(&mut self, addr: &Multiaddr) {
+    /// Returns `true` if `addr` is a direct, globally routable address with a concrete IP family
+    /// that is eligible to confirm `PUBLIC` reachability (rejecting `/p2p-circuit`, bare
+    /// `/p2p/<id>`, and ephemeral Cone-NAT ports that do not match our listening port).
+    pub fn is_confirmable_public_addr(&self, addr: &Multiaddr) -> bool {
+        if !crate::network::address_hygiene::is_direct_routable_external_addr(addr) {
+            return false;
+        }
+        if crate::network::ip_family::dial_family(addr).is_none() {
+            return false;
+        }
+        if self.listen_port != 0 && !self.has_explicit_external {
+            let mut saw_port = false;
+            for proto in addr.iter() {
+                match proto {
+                    libp2p::multiaddr::Protocol::Tcp(p) | libp2p::multiaddr::Protocol::Udp(p) => {
+                        saw_port = true;
+                        if p != self.listen_port {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !saw_port {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Record an externally confirmed (dial-back verified) direct address.
+    /// Returns `true` if the address was accepted as a direct confirmable address.
+    pub fn note_confirmed(&mut self, addr: &Multiaddr) -> bool {
         const MAX_CONFIRMED: usize = 16;
+        if !self.is_confirmable_public_addr(addr) {
+            return false;
+        }
         if self.confirmed.len() < MAX_CONFIRMED {
             self.confirmed.insert(addr.clone());
         }
+        true
     }
 
     /// Forget an address whose confirmation expired (`ExternalAddrExpired`).
@@ -140,7 +175,12 @@ impl NatHysteresis {
         const MAX_TRACKED_OBSERVED_IPS: usize = 16;
         const MAX_PROBED_CANDIDATES: usize = 8;
 
-        if self.is_bootstrap() || self.listen_port == 0 {
+        if self.is_bootstrap()
+            || self.listen_port == 0
+            || observed_addr
+                .iter()
+                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+        {
             return Vec::new();
         }
         let Some(ip) = crate::network::address_hygiene::extract_global_ip(observed_addr) else {
@@ -213,6 +253,16 @@ impl NatHysteresis {
         }
     }
 
+    /// Record a successful AutoNAT outbound dial-back probe for `addr`.
+    /// Rejects `/p2p-circuit`, ephemeral Cone-NAT ports, and addresses with no concrete IP family.
+    /// Returns `true` if the node transitioned into `Public`.
+    pub fn on_direct_probe_success(&mut self, addr: &Multiaddr) -> bool {
+        if !self.note_confirmed(addr) || self.confirmed_families().is_empty() {
+            return false;
+        }
+        self.on_probe_success()
+    }
+
     /// Record a successful AutoNAT outbound dial-back probe from a remote peer.
     /// Returns `true` if the node transitioned into `Public`.
     pub fn on_probe_success(&mut self) -> bool {
@@ -223,10 +273,21 @@ impl NatHysteresis {
     }
 
     /// Record a failed AutoNAT outbound dial-back probe from a specific remote peer.
-    pub fn on_probe_failure(&mut self, peer: PeerId) {
+    /// Returns `true` if persistent failures with zero confirmed direct addresses demoted `Public`
+    /// back to `Private`.
+    pub fn on_probe_failure(&mut self, peer: PeerId) -> bool {
         if !self.is_bootstrap() {
             self.private_failure_peers.insert(peer);
+            if !self.has_explicit_external
+                && self.confirmed.is_empty()
+                && self.effective == EffectiveNatStatus::Public
+                && self.private_failure_peers.len() >= 2
+            {
+                self.effective = EffectiveNatStatus::Private;
+                return true;
+            }
         }
+        false
     }
 
     /// Record a routable UPnP external address mapping.
@@ -531,6 +592,9 @@ impl BuildHashState {
 
     pub fn remove_peer(&mut self, peer_id: &PeerId) {
         self.logged_provenance.remove(peer_id);
+        self.zero_storage_peers.remove(peer_id);
+        self.pool_closed_peers.remove(peer_id);
+        self.peer_capacity_tiers.remove(peer_id);
         if let Some(prev) = self.trusted_peer_hashes.remove(peer_id)
             && let Some(count) = self.hash_counts.get_mut(&prev)
         {
@@ -957,5 +1021,25 @@ mod tests {
         let decoded = decode_provenance_hex(&extracted_hex).expect("valid utf8 json");
         let parsed: serde_json::Value = serde_json::from_str(&decoded).unwrap();
         assert_eq!(parsed["crate_version"].as_str(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn build_hash_state_clears_peer_eligibility_metadata_on_disconnect_for_clean_rehydration() {
+        let peer = PeerId::random();
+        let mut state = BuildHashState::default();
+        state.record_peer_storage_role(peer, true);
+        state.record_peer_pool_status(peer, Some(false));
+        state.record_peer_capacity_tier(peer, Some(crate::network::pow::CapacityTier::Medium));
+        assert!(state.zero_storage_peers().contains(&peer));
+        assert!(state.pool_closed_peers().contains(&peer));
+        assert_eq!(
+            state.peer_capacity_tiers().get(&peer),
+            Some(&crate::network::pow::CapacityTier::Medium)
+        );
+
+        state.remove_peer(&peer);
+        assert!(!state.zero_storage_peers().contains(&peer));
+        assert!(!state.pool_closed_peers().contains(&peer));
+        assert!(!state.peer_capacity_tiers().contains_key(&peer));
     }
 }

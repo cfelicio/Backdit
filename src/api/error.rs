@@ -133,6 +133,7 @@ fn classify(mut cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
             use crate::controller::ControllerError as C;
             match error {
                 C::InsufficientPeers { .. }
+                | C::InsufficientPeersWithBreakdown { .. }
                 | C::FriendsOnlyNoTrustedPeers { .. }
                 | C::UploadFailed { .. }
                 | C::DownloadFailed { .. } => return Some(InsufficientPeers),

@@ -164,6 +164,34 @@ pub fn is_routable_external_addr(addr: &Multiaddr) -> bool {
     matches!(validate_transport_structure(addr), Some(true))
 }
 
+/// Returns `true` if `addr` is a globally routable **direct** external multiaddress (strictly
+/// excluding `/p2p-circuit` relayed addresses). Used for AutoNAT reachability, `PUBLIC` /
+/// `DHT: full` promotion, and direct external-address confirmation.
+pub fn is_direct_routable_external_addr(addr: &Multiaddr) -> bool {
+    !addr.iter().any(|p| p == Protocol::P2pCircuit) && is_routable_external_addr(addr)
+}
+
+/// Returns `true` if `addr` is a valid direct candidate for AutoNAT v1/v2 dial-back probing:
+/// - must NOT contain `/p2p-circuit`
+/// - must have an IP/DNS + transport layer (rejects bare `/p2p/<id>`)
+/// - must NOT be an ephemeral outbound TCP source port (`Tcp(port)` where `listen_port != 0`
+///   and `port != listen_port`)
+pub fn is_valid_autonat_candidate(addr: &Multiaddr, local_listen_port: u16) -> bool {
+    if !is_direct_routable_external_addr(addr) {
+        return false;
+    }
+    if local_listen_port != 0 {
+        for proto in addr.iter() {
+            if let Protocol::Tcp(port) = proto
+                && port != local_listen_port
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Validates whether `addr` is dialable/storable under the active network policy.
 ///
 /// Unconditionally rejects link-local (`fe80::/10`, `169.254/16`), multicast (`ff00::/8`,
@@ -466,17 +494,34 @@ pub fn prioritize_and_bound_multiaddrs(
 
     let mut clean: Vec<(Multiaddr, bool)> = Vec::new();
     let mut seen = HashSet::new();
+    let mut best_circuit_by_relay: std::collections::HashMap<libp2p::PeerId, (u8, usize)> =
+        std::collections::HashMap::new();
     let mut any_global = false;
     for addr in addrs {
         let Some(is_global) = validate_transport_structure(&addr) else {
             continue;
         };
-        if seen.insert(addr.clone()) {
-            if is_global {
-                any_global = true;
-            }
-            clean.push((addr, is_global));
+        if !seen.insert(addr.clone()) {
+            continue;
         }
+        if let Some(relay_id) = super::relay_addr::relay_peer_id(&addr) {
+            let rank = super::relay_addr::circuit_addr_rank(&addr);
+            if let Some((cur_rank, idx)) = best_circuit_by_relay.get_mut(&relay_id) {
+                if rank < *cur_rank {
+                    *cur_rank = rank;
+                    clean[*idx] = (addr, is_global);
+                    if is_global {
+                        any_global = true;
+                    }
+                }
+                continue;
+            }
+            best_circuit_by_relay.insert(relay_id, (rank, clean.len()));
+        }
+        if is_global {
+            any_global = true;
+        }
+        clean.push((addr, is_global));
     }
 
     let filtered: Vec<Multiaddr> = if any_global {

@@ -175,6 +175,10 @@ async fn production_file_same_account_devices_cannot_satisfy_public_host_diversi
             Err(crate::controller::ControllerError::InsufficientPeers {
                 needed: 14,
                 have: 1
+            } | crate::controller::ControllerError::InsufficientPeersWithBreakdown {
+                needed: 14,
+                have: 1,
+                ..
             })
         ));
         assert!(owner.db.list_files().unwrap().is_empty());

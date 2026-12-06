@@ -242,9 +242,10 @@ pub struct NetworkRuntime {
 
 /// Build Circuit Relay v2 server config for Bootstrap/Seed relays.
 ///
-/// Limits are sized so Identify + DCUtR coordination always fits and Symmetric-NAT peers that
-/// cannot hole-punch can still complete placement RPCs and modest transfers over the circuit
-/// (see `RELAY_MAX_CIRCUIT_*` in `config`), while per-peer and global caps bound abuse.
+/// Limits are strictly signaling-only: sized for Noise + Yamux + Identify + DCUtR
+/// `CONNECT`/`SYNC` hole-punch coordination with margin (128 KiB / 60s), while preventing
+/// bulk shard data from traversing `/p2p-circuit`. Reservations stay long-lived (3600s) so
+/// private peers maintain cheap signaling reachability.
 pub fn build_relay_server_config() -> relay::Config {
     relay::Config {
         max_reservations: crate::config::RELAY_MAX_RESERVATIONS,

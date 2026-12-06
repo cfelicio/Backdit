@@ -33,6 +33,16 @@ pub enum ControllerError {
     InsufficientPeers { needed: usize, have: usize },
 
     #[error(
+        "Insufficient peers: need {needed}, have {have} ({have} eligible of {connected} connected peers: {breakdown})"
+    )]
+    InsufficientPeersWithBreakdown {
+        needed: usize,
+        have: usize,
+        connected: usize,
+        breakdown: String,
+    },
+
+    #[error(
         "Insufficient storage credit across available peers: need {needed} eligible hosts, have {eligible} ({credit_limited} credit-limited)"
     )]
     InsufficientCredit {

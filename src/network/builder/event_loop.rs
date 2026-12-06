@@ -234,6 +234,19 @@ pub(in crate::network) async fn run_network_loop_with_options(
         PeerId,
         Vec<(libp2p::swarm::ConnectionId, bool, Multiaddr)>,
     > = std::collections::HashMap::new();
+    let mut relayed_only_since: std::collections::HashMap<PeerId, Instant> =
+        std::collections::HashMap::new();
+    struct PendingDirectPlacement {
+        peer: PeerId,
+        request: crate::network::protocol::Request,
+        host_revocations: Vec<crate::device::DeviceRevocation>,
+        response:
+            tokio::sync::oneshot::Sender<Result<crate::network::protocol::Response, NetworkError>>,
+        deadline: Instant,
+    }
+    const DCUTR_UPGRADE_GRACE: Duration = Duration::from_secs(3);
+    const MAX_PENDING_DIRECT_PLACEMENTS: usize = 64;
+    let mut pending_direct_placements: Vec<PendingDirectPlacement> = Vec::new();
     let mut upnp_unavailable_logged = false;
     let mut ipv4_listeners: HashSet<ListenerId> = HashSet::new();
     let mut ipv6_listeners: HashSet<ListenerId> = HashSet::new();
@@ -310,6 +323,36 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 pending_inbound_streams.retain(|(peer, _, arrived)| {
                     !banned_peers.contains(peer) && arrived.elapsed() < PENDING_INBOUND_GRACE
                 });
+                let now = Instant::now();
+                let mut still_pending = Vec::with_capacity(pending_direct_placements.len());
+                for item in pending_direct_placements.drain(..) {
+                    if item.response.is_closed() {
+                        continue;
+                    }
+                    let has_direct = peer_conn_addrs.get(&item.peer).is_some_and(|conns| {
+                        conns.iter().any(|(_, _, addr)| {
+                            !addr
+                                .iter()
+                                .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+                        })
+                    });
+                    if has_direct {
+                        placements.send(
+                            &mut swarm,
+                            item.peer,
+                            item.request,
+                            item.host_revocations,
+                            item.response,
+                        );
+                    } else if now >= item.deadline {
+                        let _ = item.response.send(Err(NetworkError::PeerUnreachable(
+                            "Peer is only reachable via circuit relay; direct connection required for storage data".into(),
+                        )));
+                    } else {
+                        still_pending.push(item);
+                    }
+                }
+                pending_direct_placements = still_pending;
                 let timed_out: Vec<PeerId> = unverified_connected_at
                     .iter()
                     .filter_map(|(peer, connected_at)| {
@@ -447,6 +490,21 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     NetworkCommand::GetPoolClosedPeers { response } => {
                         let _ = response.send(build_hash_state.pool_closed_peers());
                     }
+                    NetworkCommand::GetRelayedOnlyPeers { response } => {
+                        let relayed: HashSet<PeerId> = peer_conn_addrs
+                            .iter()
+                            .filter_map(|(peer, conns)| {
+                                (!conns.is_empty()
+                                    && conns.iter().all(|(_, _, addr)| {
+                                        addr.iter().any(|p| {
+                                            matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)
+                                        })
+                                    }))
+                                .then_some(*peer)
+                            })
+                            .collect();
+                        let _ = response.send(relayed);
+                    }
                     NetworkCommand::GetPeerCapacityTiers { response } => {
                         let _ = response.send(build_hash_state.peer_capacity_tiers());
                     }
@@ -471,8 +529,37 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             || (config.mode == crate::config::NetworkMode::FriendsOnly && !trusted_peers.contains(&peer)) {
                             let _ = response.send(Err(NetworkError::PlacementRejected(crate::network::protocol::RemoteError::Unauthorized)));
                         } else {
-                            headroom.touch(peer, Instant::now());
-                            placements.send(&mut swarm, peer, *request, host_revocations, response);
+                            let is_relayed_only = peer_conn_addrs.get(&peer).is_some_and(|conns| {
+                                !conns.is_empty()
+                                    && conns.iter().all(|(_, _, addr)| {
+                                        addr.iter().any(|p| {
+                                            matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)
+                                        })
+                                    })
+                            });
+                            if is_relayed_only {
+                                let now = Instant::now();
+                                let since = *relayed_only_since.entry(peer).or_insert(now);
+                                let deadline = since + DCUTR_UPGRADE_GRACE;
+                                if now < deadline
+                                    && pending_direct_placements.len() < MAX_PENDING_DIRECT_PLACEMENTS
+                                {
+                                    pending_direct_placements.push(PendingDirectPlacement {
+                                        peer,
+                                        request: *request,
+                                        host_revocations,
+                                        response,
+                                        deadline,
+                                    });
+                                } else {
+                                    let _ = response.send(Err(NetworkError::PeerUnreachable(
+                                        "Peer is only reachable via circuit relay; direct connection required for storage data".into(),
+                                    )));
+                                }
+                            } else {
+                                headroom.touch(peer, Instant::now());
+                                placements.send(&mut swarm, peer, *request, host_revocations, response);
+                            }
                         }
                     }
                     NetworkCommand::DisconnectPeer { peer } => {
@@ -515,7 +602,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     NetworkCommand::GetDhtMode { response } => {
                         let has_routable_external = swarm
                             .external_addresses()
-                            .any(crate::network::address_hygiene::is_routable_external_addr);
+                            .any(crate::network::address_hygiene::is_direct_routable_external_addr);
                         let has_connected = swarm.connected_peers().next().is_some();
                         let mode = nat_hysteresis
                             .effective_dht_mode(has_routable_external, has_connected)
@@ -638,7 +725,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     && !has_configured_global_anchor
                     && !swarm
                         .external_addresses()
-                        .any(crate::network::address_hygiene::is_routable_external_addr);
+                        .any(crate::network::address_hygiene::is_direct_routable_external_addr);
                 if let libp2p::swarm::SwarmEvent::ConnectionEstablished {
                     peer_id,
                     endpoint,
@@ -647,14 +734,6 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 } = &event
                 {
                     placements.streams.note_connection();
-                    if endpoint.is_dialer() {
-                        ip_gate.note_dial_result(
-                            endpoint.get_remote_address(),
-                            true,
-                            false,
-                            Instant::now(),
-                        );
-                    }
                     relay_directory.note_connection(
                         *peer_id,
                         endpoint.get_remote_address(),
@@ -683,6 +762,10 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         }
                         let conns = peer_conn_addrs.entry(*peer_id).or_default();
                         if conns.len() < 16 {
+                            ip_gate.note_connection_opened(
+                                endpoint.get_remote_address(),
+                                Instant::now(),
+                            );
                             conns.push((
                                 *connection_id,
                                 endpoint.is_listener(),
@@ -702,6 +785,39 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             .get_remote_address()
                             .iter()
                             .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit));
+                        if is_relayed {
+                            let has_direct = peer_conn_addrs.get(peer_id).is_some_and(|conns| {
+                                conns.iter().any(|(_, _, addr)| {
+                                    !addr.iter().any(|p| {
+                                        matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)
+                                    })
+                                })
+                            });
+                            if !has_direct {
+                                relayed_only_since.entry(*peer_id).or_insert_with(Instant::now);
+                            }
+                        } else {
+                            relayed_only_since.remove(peer_id);
+                            if !pending_direct_placements.is_empty() {
+                                let mut remaining =
+                                    Vec::with_capacity(pending_direct_placements.len());
+                                for item in pending_direct_placements.drain(..) {
+                                    if item.peer == *peer_id {
+                                        headroom.touch(item.peer, Instant::now());
+                                        placements.send(
+                                            &mut swarm,
+                                            item.peer,
+                                            item.request,
+                                            item.host_revocations,
+                                            item.response,
+                                        );
+                                    } else {
+                                        remaining.push(item);
+                                    }
+                                }
+                                pending_direct_placements = remaining;
+                            }
+                        }
                         headroom.on_established_with_relay(
                             *peer_id,
                             *connection_id,
@@ -739,7 +855,18 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     }
                 }
                 if let libp2p::swarm::SwarmEvent::OutgoingConnectionError { error, .. } = &event {
+                    // Count at most one soft failure per IP family per OutgoingConnectionError so
+                    // multi-address fanout to a single unreachable peer does not burn 3 strikes at once.
+                    let mut counted_soft_family = [false; 2];
                     for (addr, hard) in ip_family::classify_dial_error(error) {
+                        if !hard
+                            && let Some(fam) = ip_family::dial_family(&addr)
+                        {
+                            if counted_soft_family[fam.index()] {
+                                continue;
+                            }
+                            counted_soft_family[fam.index()] = true;
+                        }
                         if let Some(family) =
                             ip_gate.note_dial_result(&addr, false, hard, Instant::now())
                         {
@@ -763,12 +890,20 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 {
                     headroom.on_closed(*connection_id);
                     inbound_subnet_guard.on_closed(*connection_id);
+                    if let Some(conns) = peer_conn_addrs.get(peer_id)
+                        && let Some((_, _, closed_addr)) =
+                            conns.iter().find(|(cid, _, _)| cid == connection_id)
+                    {
+                        ip_gate.note_connection_closed(closed_addr);
+                    }
                     if *num_established == 0 {
                         peer_conn_addrs.remove(peer_id);
+                        relayed_only_since.remove(peer_id);
                     } else if let Some(conns) = peer_conn_addrs.get_mut(peer_id) {
                         conns.retain(|(cid, _, _)| cid != connection_id);
                         if conns.is_empty() {
                             peer_conn_addrs.remove(peer_id);
+                            relayed_only_since.remove(peer_id);
                         }
                     }
                     if let Some(conns) = loopback_conns.get_mut(peer_id) {
@@ -777,6 +912,12 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             loopback_conns.remove(peer_id);
                             loopback_peers.remove(peer_id);
                         }
+                    }
+                    if let Some(conns) = peer_conn_addrs.get(peer_id)
+                        && let Some((_, _, closed_addr)) =
+                            conns.iter().find(|(cid, _, _)| cid == connection_id)
+                    {
+                        ip_gate.note_connection_closed(closed_addr);
                     }
                     if *num_established == 0 {
                         pow_verified_peers.remove(peer_id);

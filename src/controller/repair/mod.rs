@@ -93,7 +93,10 @@ impl Controller {
                     result.new_peer_assignments += published;
                 }
                 Ok(RepairOutcome::AlreadyHealthy | RepairOutcome::DeferredLocalPressure) => {}
-                Err(ControllerError::InsufficientPeers { .. }) => {
+                Err(
+                    ControllerError::InsufficientPeers { .. }
+                    | ControllerError::InsufficientPeersWithBreakdown { .. },
+                ) => {
                     tracing::warn!(?key, "Insufficient peers to repair stripe");
                 }
                 Err(e) => return Err(e),

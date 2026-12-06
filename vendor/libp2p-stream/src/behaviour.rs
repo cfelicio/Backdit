@@ -20,6 +20,12 @@ use crate::{Control, handler::Handler, shared::Shared};
 /// A generic behaviour for stream-oriented protocols.
 pub struct Behaviour {
     shared: Arc<Mutex<Shared>>,
+    direct_only: bool,
+}
+
+fn is_relayed_addr(addr: &Multiaddr) -> bool {
+    addr.iter()
+        .any(|p| matches!(p, libp2p_core::multiaddr::Protocol::P2pCircuit))
 }
 
 #[cfg(test)]
@@ -66,6 +72,16 @@ impl Behaviour {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(Mutex::new(Shared::new())),
+            direct_only: false,
+        }
+    }
+
+    /// Create a behaviour that refuses inbound and outbound streams over `/p2p-circuit`
+    /// relayed connections, ensuring bulk data streams only traverse direct connections.
+    pub fn new_direct_only() -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(Shared::new())),
+            direct_only: true,
         }
     }
 
@@ -96,8 +112,15 @@ impl NetworkBehaviour for Behaviour {
         connection_id: ConnectionId,
         peer: PeerId,
         _: &Multiaddr,
-        _: &Multiaddr,
+        remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
+        if self.direct_only && is_relayed_addr(remote_addr) {
+            return Ok(Handler::new_relayed_disabled(
+                peer,
+                connection_id,
+                self.shared.clone(),
+            ));
+        }
         Ok(Handler::new(
             peer,
             connection_id,
@@ -110,10 +133,17 @@ impl NetworkBehaviour for Behaviour {
         &mut self,
         connection_id: ConnectionId,
         peer: PeerId,
-        _: &Multiaddr,
+        remote_addr: &Multiaddr,
         _: Endpoint,
         _: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
+        if self.direct_only && is_relayed_addr(remote_addr) {
+            return Ok(Handler::new_relayed_disabled(
+                peer,
+                connection_id,
+                self.shared.clone(),
+            ));
+        }
         Ok(Handler::new(
             peer,
             connection_id,
@@ -127,8 +157,13 @@ impl NetworkBehaviour for Behaviour {
             FromSwarm::ConnectionEstablished(ConnectionEstablished {
                 peer_id,
                 connection_id,
+                endpoint,
                 ..
-            }) => Shared::lock(&self.shared).on_connection_established(connection_id, peer_id),
+            }) => {
+                if !self.direct_only || !is_relayed_addr(endpoint.get_remote_address()) {
+                    Shared::lock(&self.shared).on_connection_established(connection_id, peer_id);
+                }
+            }
             FromSwarm::ConnectionClosed(ConnectionClosed { connection_id, .. }) => {
                 Shared::lock(&self.shared).on_connection_closed(connection_id)
             }
@@ -202,6 +237,41 @@ mod drop_cleanup_tests {
         assert!(
             !Shared::lock(&behaviour.shared).has_sender(conn_id),
             "Handler::drop must remove connection sender from Shared::senders"
+        );
+    }
+
+    #[test]
+    fn direct_only_ignores_relayed_connections() {
+        let mut behaviour = Behaviour::new_direct_only();
+        let peer = libp2p_identity::Keypair::ed25519_from_bytes([9u8; 32])
+            .expect("ed25519")
+            .public()
+            .to_peer_id();
+        let relay = libp2p_identity::Keypair::ed25519_from_bytes([8u8; 32])
+            .expect("ed25519")
+            .public()
+            .to_peer_id();
+        let relayed_conn = ConnectionId::new_unchecked(100);
+        let direct_conn = ConnectionId::new_unchecked(101);
+        let local_addr: Multiaddr = "/ip4/127.0.0.1/tcp/9010".parse().expect("valid multiaddr");
+        let relayed_addr: Multiaddr = format!("/ip4/198.51.100.1/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+            .parse()
+            .expect("valid relayed multiaddr");
+
+        let _relayed_handler = behaviour
+            .handle_established_inbound_connection(relayed_conn, peer, &local_addr, &relayed_addr)
+            .expect("relayed handler");
+        assert!(
+            !Shared::lock(&behaviour.shared).has_sender(relayed_conn),
+            "relayed connection must not register a stream sender in direct_only mode"
+        );
+
+        let _direct_handler = behaviour
+            .handle_established_inbound_connection(direct_conn, peer, &local_addr, &local_addr)
+            .expect("direct handler");
+        assert!(
+            Shared::lock(&behaviour.shared).has_sender(direct_conn),
+            "direct connection must register a stream sender in direct_only mode"
         );
     }
 }

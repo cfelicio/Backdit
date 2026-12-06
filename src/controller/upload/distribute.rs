@@ -109,9 +109,17 @@ impl Controller {
             {
                 let clients = self.owner_transfers.clients();
                 let credit_banned = clients.insufficient_credit_peers();
+                let quota_banned = clients.quota_exceeded_peers();
                 let bootstrap_banned = clients.bootstrap_only_peers();
                 let pool_closed = clients.pool_closed_peers();
+                let relayed_only = self.network.relayed_only_peers().await;
+                let zero_storage = self.network.zero_storage_peers().await;
                 let connected = self.network.get_connected_peers().await.unwrap_or_default();
+                let connected_count = connected.len();
+                let relayed_count = connected
+                    .iter()
+                    .filter(|p| relayed_only.contains(p))
+                    .count();
                 let credit_limited = connected
                     .iter()
                     .filter(|p| {
@@ -120,22 +128,50 @@ impl Controller {
                             || pool_closed.contains(p)
                     })
                     .count();
+                let quota_or_zero = connected
+                    .iter()
+                    .filter(|p| quota_banned.contains(p) || zero_storage.contains(p))
+                    .count();
                 let needed = if backup.policy == BackupPolicy::IndependentHosts {
                     TOTAL_SHARDS
                 } else {
                     1
                 };
+                let required = if backup.policy == BackupPolicy::IndependentHosts {
+                    missing
+                } else {
+                    1
+                };
                 let eligible = used.len() + available;
-                if credit_limited > 0 && available + credit_limited >= missing {
+                let breakdown = format_peer_eligibility_breakdown(
+                    connected_count,
+                    eligible,
+                    relayed_count,
+                    credit_limited,
+                    quota_or_zero,
+                );
+                tracing::warn!(
+                    needed = needed,
+                    eligible = eligible,
+                    connected = connected_count,
+                    relayed_only = relayed_count,
+                    credit_limited = credit_limited,
+                    quota_or_zero = quota_or_zero,
+                    breakdown = %breakdown,
+                    "Insufficient eligible storage peers for upload placement"
+                );
+                if credit_limited > 0 && available + credit_limited >= required {
                     return Err(ControllerError::InsufficientCredit {
                         needed,
                         eligible,
                         credit_limited,
                     });
                 }
-                return Err(ControllerError::InsufficientPeers {
+                return Err(ControllerError::InsufficientPeersWithBreakdown {
                     needed,
                     have: eligible,
+                    connected: connected_count,
+                    breakdown,
                 });
             }
         }
@@ -353,7 +389,10 @@ impl Controller {
                         .await
                     {
                         Ok(h) => h,
-                        Err(ControllerError::InsufficientPeers { .. }) => {
+                        Err(
+                            ControllerError::InsufficientPeers { .. }
+                            | ControllerError::InsufficientPeersWithBreakdown { .. },
+                        ) => {
                             return Err(rejection_err);
                         }
                         Err(err) => return Err(err),
@@ -499,5 +538,62 @@ impl Controller {
             })
             .await
             .map_err(|_| ControllerError::Internal("Source verification worker failed".into()))?
+    }
+}
+
+pub(crate) fn format_peer_eligibility_breakdown(
+    connected: usize,
+    eligible: usize,
+    relayed_only: usize,
+    credit_limited: usize,
+    quota_or_zero: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if relayed_only > 0 {
+        parts.push(format!("{relayed_only} relayed-only"));
+    }
+    if credit_limited > 0 {
+        parts.push(format!("{credit_limited} insufficient credit/bootstrap"));
+    }
+    if quota_or_zero > 0 {
+        parts.push(format!("{quota_or_zero} quota/zero-storage"));
+    }
+    let accounted = eligible
+        .saturating_add(relayed_only)
+        .saturating_add(credit_limited)
+        .saturating_add(quota_or_zero);
+    let other = connected.saturating_sub(accounted);
+    if other > 0 {
+        parts.push(format!("{other} cooldown/unidentified"));
+    }
+    if parts.is_empty() {
+        "no connected peers".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod eligibility_tests {
+    use super::*;
+    use crate::controller::upload::pause_message_for_error;
+
+    #[test]
+    fn breakdown_formats_distinct_rejection_reasons() {
+        let s = format_peer_eligibility_breakdown(6, 0, 2, 1, 1);
+        assert_eq!(
+            s,
+            "2 relayed-only, 1 insufficient credit/bootstrap, 1 quota/zero-storage, 2 cooldown/unidentified"
+        );
+        let err = ControllerError::InsufficientPeersWithBreakdown {
+            needed: 1,
+            have: 0,
+            connected: 6,
+            breakdown: s.clone(),
+        };
+        let msg = pause_message_for_error(&err);
+        assert!(msg.contains("0 eligible of 6 connected"));
+        assert!(msg.contains("2 relayed-only"));
+        assert!(msg.contains("1 insufficient credit/bootstrap"));
     }
 }

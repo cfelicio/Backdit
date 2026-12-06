@@ -445,23 +445,30 @@ pub(super) fn handle_identify_event(
             }
         }
 
-        // `libp2p-identify` rewrites the observed port of QUIC/TCP addresses to our listen port
+        // `libp2p-identify` rewrites the observed port of QUIC addresses to our listen port
         // (`_address_translation`, e.g. `:1024` -> `:9010`) before reporting them, and
         // `libp2p-dcutr` only learns hole-punch candidates from `NewExternalAddrCandidate`.
-        // Cone-NAT hole punching needs the unmodified NAT-mapped source port, so republish the
-        // raw observed address as an additional candidate. (The synthesized `:listen_port`
-        // candidates above remain AutoNAT-only; relay `/p2p-circuit` addresses are untouched.)
-        if !ctx.nat_hysteresis.is_bootstrap()
-            && crate::network::address_hygiene::extract_global_ip(&info.observed_addr).is_some()
+        // Cone-NAT hole punching needs the unmodified NAT-mapped UDP/QUIC source port (`port_use:
+        // Reuse`), so republish ONLY raw UDP/QUIC observed addresses here. Ephemeral outbound TCP
+        // source ports and `/p2p-circuit` addresses are strictly excluded.
+        let is_udp_quic = info
+            .observed_addr
+            .iter()
+            .any(|p| matches!(p, libp2p::multiaddr::Protocol::Udp(_)))
             && !info
                 .observed_addr
                 .iter()
-                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+                .any(|p| matches!(p, libp2p::multiaddr::Protocol::Tcp(_)));
+        if !ctx.nat_hysteresis.is_bootstrap()
+            && is_udp_quic
+            && crate::network::address_hygiene::is_direct_routable_external_addr(
+                &info.observed_addr,
+            )
         {
             debug!(
                 peer_id = %peer_id,
                 observed_addr = %info.observed_addr,
-                "Publishing raw NAT-mapped observed address as DCUtR hole-punch candidate"
+                "Publishing raw NAT-mapped UDP/QUIC observed address as DCUtR hole-punch candidate"
             );
             swarm
                 .behaviour_mut()
@@ -510,9 +517,14 @@ pub(super) fn handle_identify_event(
             }
         }
 
-        // Add verified routable peer addresses to Kademlia
+        // Add verified routable peer addresses to Kademlia (deduplicating /p2p-circuit per relay).
         let allow_peer_loopback = ctx.allow_auto_loopback && ctx.loopback_peers.contains(&peer_id);
-        for addr in info.listen_addrs {
+        let deduped_listen_addrs = crate::network::relay_addr::deduplicate_circuit_addrs(
+            info.listen_addrs,
+            crate::network::ip_family::global(),
+            std::time::Instant::now(),
+        );
+        for addr in deduped_listen_addrs {
             try_add_kad_address(swarm, ctx, peer_id, addr, allow_peer_loopback);
         }
     }
@@ -529,11 +541,10 @@ pub(super) fn handle_autonat_event(
             address,
             ..
         }) => {
-            if crate::network::address_hygiene::is_routable_external_addr(&address) {
+            if ctx.nat_hysteresis.is_confirmable_public_addr(&address) {
                 let is_bootnode = ctx.bootnode_peers.contains(&peer);
-                let promoted = ctx.nat_hysteresis.on_probe_success();
+                let promoted = ctx.nat_hysteresis.on_direct_probe_success(&address);
                 swarm.add_external_address(address.clone());
-                ctx.nat_hysteresis.note_confirmed(&address);
                 // Probe the sibling transport (TCP <-> QUIC) rather than blindly advertising it,
                 // so an unforwarded transport cannot pollute `external_addresses` and trigger
                 // false `Public -> Private` AutoNAT demotions.
@@ -578,14 +589,22 @@ pub(super) fn handle_autonat_event(
                     "AutoNAT outbound dial-back probe failed"
                 );
             }
-            if let Some(peer) = peer {
-                ctx.nat_hysteresis.on_probe_failure(peer);
+            if let Some(peer) = peer
+                && ctx.nat_hysteresis.on_probe_failure(peer)
+            {
+                info!(
+                    "🔒 AutoNAT direct probes persistently failed with no confirmed direct address; demoting to PRIVATE"
+                );
+                swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .set_mode(Some(KadMode::Client));
             }
         }
         autonat::Event::StatusChanged { new, .. } => {
             if ctx.nat_hysteresis.is_bootstrap() {
                 if let autonat::NatStatus::Public(addr) = &new
-                    && crate::network::address_hygiene::is_routable_external_addr(addr)
+                    && crate::network::address_hygiene::is_direct_routable_external_addr(addr)
                 {
                     swarm.add_external_address(addr.clone());
                     ctx.nat_hysteresis.on_status_changed(&new, true);
@@ -603,7 +622,7 @@ pub(super) fn handle_autonat_event(
             let routable_public = matches!(
                 &new,
                 autonat::NatStatus::Public(addr)
-                    if crate::network::address_hygiene::is_routable_external_addr(addr)
+                    if ctx.nat_hysteresis.is_confirmable_public_addr(addr)
             );
             let prev = ctx.nat_hysteresis.effective_status();
             let effective = ctx.nat_hysteresis.on_status_changed(&new, routable_public);
@@ -668,12 +687,20 @@ pub(super) fn handle_autonat_v2_event(
     } = event;
     match result {
         Ok(()) => {
-            if !crate::network::address_hygiene::is_routable_external_addr(&tested_addr) {
+            if !ctx.nat_hysteresis.is_confirmable_public_addr(&tested_addr) {
+                debug!(
+                    server = %server,
+                    external_addr = %tested_addr,
+                    "Ignoring non-direct or ephemeral-port AutoNAT v2 confirmation"
+                );
                 return;
             }
             // The v2 client already emitted `ExternalAddrConfirmed`; keep our state in sync.
-            let promoted = ctx.nat_hysteresis.on_probe_success();
-            ctx.nat_hysteresis.note_confirmed(&tested_addr);
+            let promoted = ctx.nat_hysteresis.on_direct_probe_success(&tested_addr);
+            let families = ctx.nat_hysteresis.confirmed_families();
+            if families.is_empty() {
+                return;
+            }
             swarm
                 .behaviour_mut()
                 .kademlia
@@ -682,11 +709,25 @@ pub(super) fn handle_autonat_v2_event(
                 server = %server,
                 external_addr = %tested_addr,
                 promoted = promoted,
-                families = ?ctx.nat_hysteresis.confirmed_families(),
+                families = ?families,
                 "AutoNAT v2 confirmed address as publicly reachable"
             );
         }
         Err(error) => {
+            // If a previously confirmed direct address failed dial-back, drop it from `confirmed`
+            // so persistent failures can demote cleanly to PRIVATE.
+            ctx.nat_hysteresis.note_expired(&tested_addr);
+            if ctx.nat_hysteresis.on_probe_failure(server) {
+                info!(
+                    server = %server,
+                    tested_addr = %tested_addr,
+                    "🔒 AutoNAT v2 direct probes persistently failed; demoting to PRIVATE"
+                );
+                swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .set_mode(Some(KadMode::Client));
+            }
             // A single failed address says nothing about the other families/transports.
             debug!(
                 server = %server,

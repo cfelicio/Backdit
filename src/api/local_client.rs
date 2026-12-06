@@ -169,6 +169,86 @@ fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, DaemonClientError> {
     }
 }
 
+/// Stream an HTTP/1.1 `Transfer-Encoding: chunked` body into `file` without buffering the whole
+/// payload in RAM.
+async fn stream_chunked_to_file(
+    initial: &[u8],
+    stream: &mut tokio::net::TcpStream,
+    file: &mut tokio::fs::File,
+) -> Result<(), DaemonClientError> {
+    let bad = |msg: &str| DaemonClientError::Protocol(msg.into());
+    let mut buf = initial.to_vec();
+    let mut tmp = [0u8; 64 * 1024];
+
+    async fn fill_until(
+        buf: &mut Vec<u8>,
+        stream: &mut tokio::net::TcpStream,
+        tmp: &mut [u8],
+        min_bytes: usize,
+    ) -> Result<(), DaemonClientError> {
+        while buf.len() < min_bytes {
+            let n = stream.read(tmp).await?;
+            if n == 0 {
+                return Err(DaemonClientError::Protocol(
+                    "truncated chunked download body".into(),
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(())
+    }
+
+    loop {
+        let eol = loop {
+            if let Some(pos) = find(&buf, b"\r\n") {
+                break pos;
+            }
+            if buf.len() > 1024 {
+                return Err(bad("chunk header too long"));
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(bad("truncated chunk header"));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let size_str = std::str::from_utf8(&buf[..eol])
+            .map_err(|_| bad("non-UTF-8 chunk size"))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).map_err(|_| bad("invalid chunk size"))?;
+        buf.drain(..eol + 2);
+        if size == 0 {
+            return Ok(());
+        }
+
+        let mut remaining = size;
+        while remaining > 0 {
+            if !buf.is_empty() {
+                let take = remaining.min(buf.len());
+                file.write_all(&buf[..take]).await?;
+                buf.drain(..take);
+                remaining -= take;
+            } else {
+                let want = remaining.min(tmp.len());
+                let n = stream.read(&mut tmp[..want]).await?;
+                if n == 0 {
+                    return Err(bad("truncated chunk payload"));
+                }
+                file.write_all(&tmp[..n]).await?;
+                remaining -= n;
+            }
+        }
+        fill_until(&mut buf, stream, &mut tmp, 2).await?;
+        if &buf[..2] != b"\r\n" {
+            return Err(bad("missing chunk CRLF terminator"));
+        }
+        buf.drain(..2);
+    }
+}
+
 /// Which transfer record to follow after queueing a background job.
 #[derive(Debug, Clone)]
 pub struct TransferQuery {
@@ -416,15 +496,17 @@ impl DaemonClient {
             .await
     }
 
-    /// Restore `file_id` to `output` through the daemon and follow the transfer.
+    /// Restore `file_id` to `output` by streaming `GET /api/v1/files/{id}/download` from the
+    /// daemon so the **CLI process itself** creates and owns `output` with the invoking user's
+    /// UID/GID and normal umask (never daemon-owned `0600`).
     pub async fn get_file(
         &self,
         file_id: Uuid,
         output: &Path,
         overwrite: bool,
-        appear_grace: Duration,
+        _appear_grace: Duration,
         poll: Duration,
-        on_progress: impl FnMut(f64),
+        mut on_progress: impl FnMut(f64),
     ) -> Result<TransferOutcome, DaemonClientError> {
         let abs = std::path::absolute(output)?;
         let (dir, name) = match (abs.parent(), abs.file_name()) {
@@ -436,19 +518,184 @@ impl DaemonClient {
                 )));
             }
         };
-        // The API requires an existing destination directory.
+        if !overwrite && std::fs::symlink_metadata(&abs).is_ok() {
+            return Err(DaemonClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("Output file already exists: {}", abs.display()),
+            )));
+        }
         std::fs::create_dir_all(&dir)?;
+
         let since = unix_now().saturating_sub(1);
-        self.download_local(file_id, &dir, Some(&name), overwrite)
-            .await?;
+        let mut stream =
+            match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(self.addr))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    return Err(DaemonClientError::Unreachable {
+                        port: self.addr.port(),
+                    });
+                }
+            };
+        let path = format!("/api/v1/files/{file_id}/download");
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nAccept: application/octet-stream, application/json\r\nConnection: close\r\n\r\n",
+            self.token
+        );
+        stream.write_all(req.as_bytes()).await?;
+
+        // Read HTTP response headers incrementally while polling `/api/v1/transfers` for live
+        // reconstruction progress (the daemon reconstructs and verifies the file before sending
+        // response headers).
+        const MAX_HEADER_BYTES: usize = 64 * 1024;
+        let mut head_buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 4096];
+        let mut ticker = tokio::time::interval(poll.max(Duration::from_millis(50)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_pct: Option<f64> = None;
         let query = TransferQuery {
             direction: "download",
             file_id: Some(file_id.to_string()),
             file_name: None,
             since,
         };
-        self.wait_for_transfer(&query, appear_grace, poll, on_progress)
-            .await
+        let header_end = loop {
+            if let Some(pos) = find(&head_buf, b"\r\n\r\n") {
+                break pos;
+            }
+            if head_buf.len() >= MAX_HEADER_BYTES {
+                return Err(DaemonClientError::Protocol(
+                    "response headers exceeded limit".into(),
+                ));
+            }
+            tokio::select! {
+                res = stream.read(&mut chunk) => {
+                    let n = res?;
+                    if n == 0 {
+                        return Err(DaemonClientError::Protocol(
+                            "unexpected EOF while reading response headers".into(),
+                        ));
+                    }
+                    head_buf.extend_from_slice(&chunk[..n]);
+                }
+                _ = ticker.tick() => {
+                    if let Ok(list) = self.transfers().await
+                        && let Some(TransferState::InProgress { percent }) =
+                            evaluate_transfers(&list, &query)
+                        && last_pct.is_none_or(|p| (percent - p).abs() > 0.1)
+                    {
+                        last_pct = Some(percent);
+                        on_progress(percent);
+                    }
+                }
+            }
+        };
+
+        let head = std::str::from_utf8(&head_buf[..header_end])
+            .map_err(|_| DaemonClientError::Protocol("non-UTF-8 headers".into()))?;
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| DaemonClientError::Protocol("invalid status line".into()))?;
+        let (mut chunked, mut content_length) = (false, None::<u64>);
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let v = v.trim();
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
+                    "content-length" => content_length = v.parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+        }
+        let leftover = &head_buf[header_end + 4..];
+
+        if !(200..300).contains(&status) {
+            const MAX_ERR_BYTES: usize = 64 * 1024;
+            let mut err_raw = leftover.to_vec();
+            if err_raw.len() < MAX_ERR_BYTES {
+                let remaining = (MAX_ERR_BYTES - err_raw.len()) as u64;
+                let _ = (&mut stream)
+                    .take(remaining)
+                    .read_to_end(&mut err_raw)
+                    .await;
+            }
+            let body = if chunked {
+                decode_chunked(&err_raw).unwrap_or(err_raw)
+            } else {
+                err_raw
+            };
+            return Err(api_error(status, &body));
+        }
+
+        // Write into a sibling temp file owned by the invoking user (normal process umask),
+        // then atomically rename into `abs`.
+        let temp_path = dir.join(format!(".{name}.partial.{}", Uuid::new_v4()));
+        struct PartialCleanup(Option<PathBuf>);
+        impl Drop for PartialCleanup {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut cleanup = PartialCleanup(Some(temp_path.clone()));
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .await?;
+
+        if chunked {
+            stream_chunked_to_file(leftover, &mut stream, &mut file).await?;
+        } else {
+            let mut written = 0u64;
+            if !leftover.is_empty() {
+                let take = content_length
+                    .map(|len| (leftover.len() as u64).min(len) as usize)
+                    .unwrap_or(leftover.len());
+                file.write_all(&leftover[..take]).await?;
+                written += take as u64;
+            }
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if let Some(expected) = content_length
+                    && written >= expected
+                {
+                    break;
+                }
+                let n = stream.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                let to_write = content_length
+                    .map(|expected| (n as u64).min(expected.saturating_sub(written)) as usize)
+                    .unwrap_or(n);
+                file.write_all(&buf[..to_write]).await?;
+                written += to_write as u64;
+            }
+            if let Some(expected) = content_length
+                && written != expected
+            {
+                return Err(DaemonClientError::Protocol(format!(
+                    "truncated download body: received {written} of {expected} bytes"
+                )));
+            }
+        }
+
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+
+        crate::common::fs::persist_temp_file(&temp_path, &abs)?;
+        cleanup.0 = None;
+        on_progress(100.0);
+        Ok(TransferOutcome::Completed {
+            file_id: Some(file_id.to_string()),
+        })
     }
 
     /// Follow a queued background transfer until it ends.
@@ -590,5 +837,91 @@ mod tests {
         assert!(matches!(err, DaemonClientError::Unreachable { .. }));
         let msg = err.to_string();
         assert!(msg.contains("backdit daemon") && msg.contains("--direct"));
+    }
+
+    #[tokio::test]
+    async fn streaming_get_file_writes_content_length_and_chunked_owned_by_caller() {
+        let payload = vec![0xABu8; 128 * 1024 + 37];
+        let payload_cl = payload.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            // Connection 1: Content-Length response
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_cl.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&payload_cl).await;
+            }
+            // Connection 2: Transfer-Encoding: chunked response
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                let head =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(head.as_bytes()).await;
+                for piece in payload_cl.chunks(16 * 1024) {
+                    let hdr = format!("{:x}\r\n", piece.len());
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(piece).await;
+                    let _ = s.write_all(b"\r\n").await;
+                }
+                let _ = s.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DaemonClient::new(port, "tok");
+        let file_id = Uuid::new_v4();
+
+        let out1 = dir.path().join("sub").join("restored_cl.bin");
+        let outcome = client
+            .get_file(
+                file_id,
+                &out1,
+                false,
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TransferOutcome::Completed { .. }));
+        assert_eq!(std::fs::read(&out1).unwrap(), payload);
+
+        // Overwrite = false must refuse existing output without clobbering.
+        let exists_err = client
+            .get_file(
+                file_id,
+                &out1,
+                false,
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(exists_err, DaemonClientError::Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+
+        let out2 = dir.path().join("restored_chunked.bin");
+        let outcome2 = client
+            .get_file(
+                file_id,
+                &out2,
+                false,
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome2, TransferOutcome::Completed { .. }));
+        assert_eq!(std::fs::read(&out2).unwrap(), payload);
     }
 }

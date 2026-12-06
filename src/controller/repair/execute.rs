@@ -20,6 +20,7 @@ pub(crate) fn is_remote_repair_failure(err: &ControllerError) -> bool {
     matches!(
         err,
         ControllerError::InsufficientPeers { .. }
+            | ControllerError::InsufficientPeersWithBreakdown { .. }
             | ControllerError::DownloadFailed { .. }
             | ControllerError::Network(_)
     )

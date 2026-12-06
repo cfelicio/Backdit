@@ -93,8 +93,9 @@ pub(super) fn try_reserve_relay(
                 && relays.is_hop_capable(p)
         })
         .collect();
-    // Prefer configured bootnodes first since they run signaling-only relay servers.
-    candidates.sort_by_key(|p| !bootnode_peers.contains(p));
+    // Prefer non-bootnode public hop-capable peers once discovered, falling back to configured
+    // bootnodes only for initial signaling.
+    candidates.sort_by_key(|p| bootnode_peers.contains(p));
     let local_peer = *swarm.local_peer_id();
     for relay_peer in candidates {
         let Some(relay_addr) = relays.circuit_listen_addr(

@@ -7,14 +7,13 @@ async fn test_relay_server_enforces_signaling_only_circuit_byte_and_duration_cap
     };
     use crate::network::headroom::{ConnectionHeadroom, IDLE_PRUNE_GRACE, Watermarks};
 
-    // 1. Verify relay server caps: roomy enough for Symmetric-NAT peers that cannot hole-punch
-    //    (placement RPCs / modest transfers over the circuit), yet still bounded.
+    // 1. Verify relay server caps: strictly signaling-only (Identify + DCUtR hole-punch
+    //    coordination), never bulk shard forwarding.
     let relay_cfg = build_relay_server_config();
     assert_eq!(relay_cfg.max_circuit_bytes, RELAY_MAX_CIRCUIT_BYTES);
     assert!(
-        relay_cfg.max_circuit_bytes >= 16 * 1024 * 1024
-            && relay_cfg.max_circuit_bytes <= 1024 * 1024 * 1024,
-        "relay max_circuit_bytes must allow modest transfers without being unbounded: {}",
+        relay_cfg.max_circuit_bytes >= 64 * 1024 && relay_cfg.max_circuit_bytes <= 256 * 1024,
+        "relay max_circuit_bytes must be strictly signaling-only (64-256 KiB): {}",
         relay_cfg.max_circuit_bytes
     );
     assert_eq!(
@@ -22,9 +21,9 @@ async fn test_relay_server_enforces_signaling_only_circuit_byte_and_duration_cap
         Duration::from_secs(RELAY_MAX_CIRCUIT_DURATION_SECS)
     );
     assert!(
-        relay_cfg.max_circuit_duration >= Duration::from_secs(5 * 60)
-            && relay_cfg.max_circuit_duration <= Duration::from_secs(60 * 60),
-        "relay max_circuit_duration out of range: {:?}",
+        relay_cfg.max_circuit_duration >= Duration::from_secs(30)
+            && relay_cfg.max_circuit_duration <= Duration::from_secs(120),
+        "relay max_circuit_duration must be strictly signaling-only (30-120s): {:?}",
         relay_cfg.max_circuit_duration
     );
     assert_eq!(relay_cfg.reservation_duration, Duration::from_secs(60 * 60));

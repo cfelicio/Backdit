@@ -6,7 +6,7 @@
 #![allow(unreachable_code)]
 
 use libp2p::{
-    autonat, connection_limits, dcutr, identify,
+    connection_limits, dcutr,
     kad::{self, store::MemoryStore},
     relay,
     swarm::NetworkBehaviour,
@@ -41,18 +41,17 @@ pub struct BackditBehaviour {
     pub kademlia: kad::Behaviour<MemoryStore>,
     /// Persistent placement exchanges, with bounded ownership in the runtime.
     pub placement_streams: libp2p_stream::Behaviour,
-    /// Identify protocol for peer info exchange.
-    /// Agent version contains POW nonce for Sybil resistance.
-    pub identify: identify::Behaviour,
-    /// AutoNAT for NAT type detection.
-    /// Determines if we need relay/hole-punching.
-    pub autonat: autonat::Behaviour,
-    /// AutoNAT v2 client: confirms each candidate address (IPv4 and IPv6) independently and
-    /// emits `ExternalAddrConfirmed`. Needs v2-capable servers (redeployed bootnodes / new
-    /// peers); v1 above remains for older servers.
-    pub autonat_v2_client: autonat::v2::client::Behaviour,
-    /// AutoNAT v2 server so other new nodes can probe individual addresses through us.
-    pub autonat_v2_server: autonat::v2::server::Behaviour,
+    /// Identify protocol for peer info exchange (wrapped to deduplicate `/p2p-circuit` listen
+    /// addresses per relay and drop invalid/hybrid circuit external candidates).
+    pub identify: crate::network::support_behaviours::FilteredIdentify,
+    /// AutoNAT v1 for NAT type detection (wrapped to exclude `/p2p-circuit`, bare `/p2p/<id>`,
+    /// ephemeral ports, and bound candidate count below upstream's 1024-byte frame limit).
+    pub autonat: crate::network::support_behaviours::FilteredAutoNatV1,
+    /// AutoNAT v2 client: confirms each direct candidate address (IPv4 and IPv6) independently.
+    pub autonat_v2_client: crate::network::support_behaviours::FilteredAutoNatV2Client,
+    /// AutoNAT v2 server (enabled on Bootstrap/Seed/explicit-public nodes, with fast-fail for
+    /// unroutable IP families and `/p2p-circuit`).
+    pub autonat_v2_server: crate::network::support_behaviours::FilteredAutoNatV2Server,
     /// Republishes raw NAT-mapped observed addresses as DCUtR hole-punch candidates.
     pub candidate_injector: crate::network::support_behaviours::CandidateInjector,
     /// Keeps bootnode/relay connections from idling out.

@@ -374,9 +374,12 @@ impl PlacementRoutes {
         // Skip global addresses of an IP family this host cannot route (or that keeps failing
         // while the other family works): they only burn the full transport dial timeout.
         // /p2p-circuit addresses are judged by their relay hop, never the destination family.
-        let addresses = super::ip_family::global()
-            .filter_dial_addrs(addresses, Instant::now())
-            .addrs;
+        let now = Instant::now();
+        let ip_gate = super::ip_family::global();
+        let addresses = ip_gate.filter_dial_addrs(addresses, now).addrs;
+        // Deduplicate /p2p-circuit addresses to at most 1 canonical circuit per relay so Swarm
+        // never opens 5 parallel circuits through the same relay.
+        let addresses = super::relay_addr::deduplicate_circuit_addrs(addresses, ip_gate, now);
         let options = DialOpts::peer_id(peer)
             // An independently active dial may succeed for these waiters too.
             // Do not reject just because a behaviour already began dialing.

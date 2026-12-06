@@ -50,6 +50,19 @@ impl HostService {
         let body = request.control.body.clone();
         let owner = request.permit.as_ref().ok_or_else(denied)?.owner();
         let recipient = request.permit.as_ref().ok_or_else(denied)?.recipient();
+        if matches!(observed_subnet, Some(SubnetPrefix::Relayed))
+            && matches!(
+                body,
+                RequestOperation::Store { .. }
+                    | RequestOperation::Get { .. }
+                    | RequestOperation::Audit { .. }
+                    | RequestOperation::StoreCapsule { .. }
+                    | RequestOperation::GetCapsule { .. }
+                    | RequestOperation::GetCapsuleHeader { .. }
+            )
+        {
+            return Err(denied());
+        }
         match body {
             RequestOperation::Store {
                 placement, length, ..

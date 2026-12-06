@@ -36,6 +36,106 @@ fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| p == Protocol::P2pCircuit)
 }
 
+/// Extract the relay `PeerId` immediately preceding `/p2p-circuit` in a circuit multiaddr.
+pub fn relay_peer_id(addr: &Multiaddr) -> Option<PeerId> {
+    let mut prev_p2p: Option<PeerId> = None;
+    for proto in addr.iter() {
+        match proto {
+            Protocol::P2p(peer) => prev_p2p = Some(peer),
+            Protocol::P2pCircuit => return prev_p2p,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Rank a relay/circuit transport address: literal-IP QUIC (0) < literal-IP TCP (1) <
+/// DNS QUIC (2) < DNS TCP (3).
+pub fn circuit_addr_rank(addr: &Multiaddr) -> u8 {
+    let mut is_dns = false;
+    let mut is_quic = false;
+    for proto in addr.iter() {
+        match proto {
+            Protocol::P2pCircuit => break,
+            Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_) => {
+                is_dns = true;
+            }
+            Protocol::Quic | Protocol::QuicV1 => is_quic = true,
+            _ => {}
+        }
+    }
+    match (is_dns, is_quic) {
+        (false, true) => 0,
+        (false, false) => 1,
+        (true, true) => 2,
+        (true, false) => 3,
+    }
+}
+
+/// Deduplicate `/p2p-circuit` addresses to at most **1 canonical address per relay `PeerId`**.
+///
+/// Non-circuit addresses are preserved in order. For each relay `PeerId`, addresses whose relay
+/// hop belongs to a locally unreachable/suppressed IP family are skipped when a reachable variant
+/// exists, and the best-ranked transport (literal-IP QUIC > literal-IP TCP > DNS QUIC > DNS TCP)
+/// is kept so Swarm never advertises or dials 5 parallel circuits through the same relay.
+pub fn deduplicate_circuit_addrs(
+    addrs: impl IntoIterator<Item = Multiaddr>,
+    gate: &IpFamilyGate,
+    now: Instant,
+) -> Vec<Multiaddr> {
+    let mut direct = Vec::new();
+    let mut best_per_relay: HashMap<PeerId, (bool, u8, Multiaddr)> = HashMap::new();
+    let mut relay_order: Vec<PeerId> = Vec::new();
+    let mut anonymous_circuit: Option<(bool, u8, Multiaddr)> = None;
+
+    for addr in addrs {
+        if !is_relayed(&addr) {
+            direct.push(addr);
+            continue;
+        }
+        let family_ok =
+            gate.allows_addr(&addr, now) && dial_family(&addr).is_none_or(|f| gate.allows(f, now));
+        let rank = circuit_addr_rank(&addr);
+        if let Some(relay_id) = relay_peer_id(&addr) {
+            match best_per_relay.entry(relay_id) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    relay_order.push(relay_id);
+                    slot.insert((family_ok, rank, addr));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let (cur_ok, cur_rank, _) = *slot.get();
+                    if (family_ok && !cur_ok) || (family_ok == cur_ok && rank < cur_rank) {
+                        slot.insert((family_ok, rank, addr));
+                    }
+                }
+            }
+        } else {
+            let replace = anonymous_circuit
+                .as_ref()
+                .is_none_or(|(cur_ok, cur_rank, _)| {
+                    (family_ok && !cur_ok) || (family_ok == *cur_ok && rank < *cur_rank)
+                });
+            if replace {
+                anonymous_circuit = Some((family_ok, rank, addr));
+            }
+        }
+    }
+
+    for relay_id in relay_order {
+        if let Some((family_ok, _, addr)) = best_per_relay.remove(&relay_id)
+            && family_ok
+        {
+            direct.push(addr);
+        }
+    }
+    if let Some((family_ok, _, addr)) = anonymous_circuit
+        && family_ok
+    {
+        direct.push(addr);
+    }
+    direct
+}
+
 /// Remove trailing `/p2p/<id>` so exactly one is appended when building circuit addresses.
 fn strip_p2p_suffix(mut addr: Multiaddr) -> Multiaddr {
     while matches!(addr.iter().last(), Some(Protocol::P2p(_))) {
@@ -198,6 +298,30 @@ mod tests {
                 .filter(|p| matches!(p, Protocol::P2p(_)))
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn deduplicate_circuit_addrs_emits_one_canonical_addr_per_relay() {
+        let relay = Keypair::generate_ed25519().public().to_peer_id();
+        let target = Keypair::generate_ed25519().public().to_peer_id();
+        let gate_v4_only = IpFamilyGate::with_capabilities(true, false);
+        let input: Vec<Multiaddr> = [
+            format!("/dns/boot2.backdit.org/tcp/9010/p2p/{relay}/p2p-circuit/p2p/{target}"),
+            format!("/dns/boot2.backdit.org/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{target}"),
+            format!("/ip6/2001:db8::2/tcp/9010/p2p/{relay}/p2p-circuit/p2p/{target}"),
+            format!("/ip6/2001:db8::2/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{target}"),
+            format!("/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{target}"),
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+
+        let deduped = deduplicate_circuit_addrs(input, &gate_v4_only, Instant::now());
+        assert_eq!(deduped.len(), 1, "must collapse 5 relay variants into 1");
+        assert_eq!(
+            deduped[0].to_string(),
+            format!("/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{target}")
         );
     }
 
