@@ -49,9 +49,10 @@ pub struct BackditBehaviour {
     pub autonat: crate::network::support_behaviours::FilteredAutoNatV1,
     /// AutoNAT v2 client: confirms each direct candidate address (IPv4 and IPv6) independently.
     pub autonat_v2_client: crate::network::support_behaviours::FilteredAutoNatV2Client,
-    /// AutoNAT v2 server (enabled on Bootstrap/Seed/explicit-public nodes, with fast-fail for
-    /// unroutable IP families and `/p2p-circuit`).
-    pub autonat_v2_server: crate::network::support_behaviours::FilteredAutoNatV2Server,
+    /// AutoNAT v2 server (enabled on Bootstrap/Seed/explicit-public nodes; unroutable IP-family
+    /// dial-backs are rejected centrally by `IpFamilyGuardTransport` / `DialPolicyGuardTransport`).
+    pub autonat_v2_server:
+        libp2p::swarm::behaviour::toggle::Toggle<libp2p::autonat::v2::server::Behaviour>,
     /// Republishes raw NAT-mapped observed addresses as DCUtR hole-punch candidates.
     pub candidate_injector: crate::network::support_behaviours::CandidateInjector,
     /// Keeps bootnode/relay connections from idling out.
@@ -62,8 +63,10 @@ pub struct BackditBehaviour {
     /// Relay client for NAT traversal.
     /// Used when direct connections are not possible.
     pub relay_client: relay::client::Behaviour,
-    /// Signaling-only Circuit Relay v2 server (enabled on Bootstrap/Seed profiles).
-    pub relay_server: libp2p::swarm::behaviour::toggle::Toggle<relay::Behaviour>,
+    /// Signaling-only Circuit Relay v2 server (`60s / 128 KiB`). Always enabled on
+    /// Bootstrap/Seed profiles; dynamically enabled on `Desktop` nodes once `PUBLIC` and
+    /// disabled while `PRIVATE`.
+    pub relay_server: crate::network::support_behaviours::GatedRelayServer,
 
     /// UPnP port mapping for faster public reachability.
     ///

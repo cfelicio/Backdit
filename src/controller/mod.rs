@@ -285,10 +285,7 @@ impl Controller {
         }
         let _guard = self.capsule_publish_lock.lock().await;
         let cfg = self.config.active();
-        let allow_degraded_hosts = (cfg.network.mode == crate::config::NetworkMode::Open
-            && cfg.network.allow_degraded_open_mesh)
-            || (cfg.network.mode == crate::config::NetworkMode::FriendsOnly
-                && cfg.network.allow_degraded_backups);
+        let allow_degraded_hosts = cfg.network.allows_degraded_hosts();
         crate::recovery::engine::publish_recovery_capsule_with_config(
             &self.identity,
             &self.db,

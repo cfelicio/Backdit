@@ -221,9 +221,9 @@ export function TransferProgress() {
                       </p>
                     )}
                     <p className="text-[11px] text-[var(--text-muted)]">
-                      {transfer.has_retained_source === false
-                        ? 'Re-select the original source file to resume.'
-                        : 'Source retained for resume or cancel.'}
+                      {transfer.has_retained_source
+                        ? 'Source retained for resume or cancel.'
+                        : 'Re-select the original source file to resume.'}
                     </p>
                   </div>
                 )}

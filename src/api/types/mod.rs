@@ -366,7 +366,6 @@ pub struct TransferInfo {
     /// Error message if failed or pause reason if paused.
     pub error: Option<String>,
     /// True when the local source file path is retained on disk for direct resume.
-    #[serde(default)]
     pub has_retained_source: bool,
 }
 

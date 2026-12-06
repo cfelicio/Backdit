@@ -612,7 +612,7 @@ mod eligibility_tests {
             connected: 6,
             breakdown: s.clone(),
         };
-        let msg = pause_message_for_error(&err);
+        let msg = pause_message_for_error(&err, true);
         assert!(msg.contains("0 eligible of 6 connected"));
         assert!(msg.contains("2 relayed-only"));
         assert!(msg.contains("1 insufficient credit/bootstrap"));
@@ -631,8 +631,7 @@ mod eligibility_tests {
         assert!(is_peer_failover_error(&relayed_err));
         assert!(!is_peer_failover_error(&ControllerError::TransferCancelled));
 
-        let retained_msg =
-            crate::controller::upload::pause_message_for_error_with_source(&proto_err, true);
+        let retained_msg = pause_message_for_error(&proto_err, true);
         assert!(retained_msg.contains("Peer does not support placement stream protocol"));
         assert!(!retained_msg.contains("resume requires the original source"));
     }

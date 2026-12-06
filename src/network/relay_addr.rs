@@ -5,7 +5,7 @@
 //! `Error::MissingRelayAddr`: the address must start with the relay's own dialable transport
 //! address, i.e. `/ip4/<ip>/udp/9010/quic-v1/p2p/<relay>/p2p-circuit`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use libp2p::{Multiaddr, PeerId, identify, multiaddr::Protocol, relay};
@@ -346,6 +346,135 @@ pub fn is_cross_family_incompatible(addrs: &[Multiaddr], gate: &IpFamilyGate) ->
         }
     }
     saw_global_direct
+}
+
+/// Extracts the target `PeerId` of an outbound `/p2p-circuit/p2p/<target>` dial multiaddr.
+///
+/// Relay reservation listens (`/ip4/.../p2p/<relay>/p2p-circuit`) have no `/p2p/<target>`
+/// component after `/p2p-circuit` and return `None`.
+pub fn target_peer_of_circuit_dial(addr: &Multiaddr) -> Option<PeerId> {
+    let mut after_circuit = false;
+    for proto in addr.iter() {
+        if after_circuit {
+            if let Protocol::P2p(peer) = proto {
+                return Some(peer);
+            }
+        } else if proto == Protocol::P2pCircuit {
+            after_circuit = true;
+        }
+    }
+    None
+}
+
+/// Shared dial policy enforced at both the outer transport boundary (`DialPolicyGuardTransport`),
+/// `PlacementRoutes`, and Kademlia address admission (`try_add_kad_address`).
+#[derive(Debug)]
+pub struct DialPolicy {
+    gate: &'static IpFamilyGate,
+    backoff: std::sync::Mutex<CircuitDialBackoff>,
+    cross_family_incompatible: std::sync::Mutex<HashSet<PeerId>>,
+}
+
+impl Default for DialPolicy {
+    fn default() -> Self {
+        Self {
+            gate: crate::network::ip_family::global(),
+            backoff: std::sync::Mutex::new(CircuitDialBackoff::default()),
+            cross_family_incompatible: std::sync::Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+impl DialPolicy {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    #[cfg(test)]
+    pub fn with_gate(gate: &'static IpFamilyGate) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            gate,
+            backoff: std::sync::Mutex::new(CircuitDialBackoff::default()),
+            cross_family_incompatible: std::sync::Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Records a DCUtR / circuit-upgrade failure for `peer` and returns the applied backoff.
+    pub fn record_dcutr_failure(&self, peer: PeerId, now: Instant) -> std::time::Duration {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(peer, now)
+    }
+
+    /// Updates cross-family incompatibility state for `peer` from its known addresses.
+    pub fn note_peer_addrs(&self, peer: PeerId, addrs: &[Multiaddr]) {
+        let incompatible = is_cross_family_incompatible(addrs, self.gate);
+        let mut set = self
+            .cross_family_incompatible
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if incompatible {
+            if set.len() < 1024 {
+                set.insert(peer);
+            }
+        } else {
+            set.remove(&peer);
+        }
+    }
+
+    /// Returns `true` if outbound `/p2p-circuit` dials to `peer` should be blocked.
+    pub fn is_circuit_blocked(&self, peer: &PeerId, now: Instant) -> bool {
+        if self
+            .cross_family_incompatible
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(peer)
+        {
+            return true;
+        }
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_backed_off(peer, now)
+    }
+
+    /// Clears per-peer circuit backoff and cross-family state (on direct connection or new direct addrs).
+    pub fn clear_peer(&self, peer: &PeerId) {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_peer(peer);
+        self.cross_family_incompatible
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+    }
+
+    /// Clears all circuit backoff and cross-family state (on local NAT or IP-family capability change).
+    pub fn clear_all(&self) {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all();
+        self.cross_family_incompatible
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Evaluates whether an outbound transport dial to `addr` must be rejected locally in 0ms.
+    pub fn should_block_dial(&self, addr: &Multiaddr, now: Instant) -> bool {
+        if self.gate.is_unroutable_addr(addr) {
+            return true;
+        }
+        if let Some(target) = target_peer_of_circuit_dial(addr)
+            && self.is_circuit_blocked(&target, now)
+        {
+            return true;
+        }
+        false
+    }
 }
 
 #[cfg(test)]

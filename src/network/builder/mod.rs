@@ -44,7 +44,7 @@ use crate::network::pow::{
 use crate::network::protocol::HostService;
 
 mod event_loop;
-mod setup;
+pub(in crate::network) mod setup;
 mod swarm;
 
 pub use event_loop::run_network_loop;

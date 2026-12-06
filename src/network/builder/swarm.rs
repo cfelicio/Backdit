@@ -27,10 +27,19 @@ pub(in crate::network) fn build_swarm_with_options(
 ) -> Result<Swarm<BackditBehaviour>, NetworkError> {
     let peer_id = keypair.public().to_peer_id();
 
-    // Build swarm with QUIC and TCP transports wrapped in `IpFamilyGuardTransport` so no
-    // internal libp2p behaviour (Kademlia, DCUtR, Identify, AutoNAT, cached reconnects, or
-    // `recovery restore`) ever transmits packets to a locally unroutable IP family.
-    // Configure yamux with higher concurrent stream limit for large file uploads.
+    // Build swarm with layered IP-family + dial-policy enforcement:
+    //   DialPolicyGuardTransport(
+    //       OrTransport(
+    //           RelayClientTransport,
+    //           DnsTransport(IpFamilyGuardTransport(OrTransport(QuicTransport, TcpTransport)))
+    //       )
+    //   )
+    // Placing `IpFamilyGuardTransport` *underneath* `libp2p-dns` ensures dual-stack `/dns/`
+    // resolution rejects unroutable A/AAAA records in 0ms before touching OS sockets, so
+    // `libp2p-dns` immediately dials the routable family without `NetworkUnreachable` errors.
+    // Placing `DialPolicyGuardTransport` on the outside blocks unroutable hops and backed-off /
+    // cross-family `/p2p-circuit/p2p/<target>` dials from *every* behaviour (including Kademlia).
+    let dial_policy = crate::network::relay_addr::DialPolicy::new();
     let mut yamux_config = yamux::Config::default();
     yamux_config.set_max_num_streams(2048); // Default is 256, too low for many shards
 
@@ -69,13 +78,16 @@ pub(in crate::network) fn build_swarm_with_options(
                 futures::future::Either::Left((peer, muxer)) => (peer, StreamMuxerBox::new(muxer)),
                 futures::future::Either::Right((peer, muxer)) => (peer, StreamMuxerBox::new(muxer)),
             });
-        let combined = OrTransport::new(relay_upgraded, tcp_quic).map(|either, _| match either {
-            futures::future::Either::Left((peer, muxer)) => (peer, StreamMuxerBox::new(muxer)),
-            futures::future::Either::Right(out) => out,
-        });
-        let dns_transport = libp2p::dns::tokio::Transport::system(combined)
+        let ip_guarded_direct = crate::network::ip_family::IpFamilyGuardTransport::new(tcp_quic);
+        let dns_transport = libp2p::dns::tokio::Transport::system(ip_guarded_direct)
             .map_err(|e| NetworkError::Transport(format!("DNS: {e}")))?;
-        crate::network::ip_family::IpFamilyGuardTransport::new(dns_transport).boxed()
+        let combined =
+            OrTransport::new(relay_upgraded, dns_transport).map(|either, _| match either {
+                futures::future::Either::Left((peer, muxer)) => (peer, StreamMuxerBox::new(muxer)),
+                futures::future::Either::Right(out) => out,
+            });
+        crate::network::ip_family::DialPolicyGuardTransport::new(combined, dial_policy.clone())
+            .boxed()
     };
 
     let id_keys = keypair;
@@ -154,11 +166,10 @@ pub(in crate::network) fn build_swarm_with_options(
         let enable_autonat_v2_server = config.profile != crate::config::NetworkProfile::Desktop
             || config.effective_enable_relay_server()
             || !config.external_addresses.is_empty();
-        let autonat_v2_server = crate::network::support_behaviours::FilteredAutoNatV2Server::new(
-            enable_autonat_v2_server.then(|| {
+        let autonat_v2_server =
+            libp2p::swarm::behaviour::toggle::Toggle::from(enable_autonat_v2_server.then(|| {
                 autonat::v2::server::Behaviour::new(rand::make_rng::<rand::rngs::StdRng>())
-            }),
-        );
+            }));
 
         // DCUtR for hole punching
         let dcutr = libp2p::dcutr::Behaviour::new(peer_id);
@@ -169,12 +180,30 @@ pub(in crate::network) fn build_swarm_with_options(
             enable_upnp.then(libp2p::upnp::tokio::Behaviour::default),
         );
 
-        // Signaling-only Circuit Relay v2 server (enabled on Bootstrap/Seed by default).
-        let relay_server = libp2p::swarm::behaviour::toggle::Toggle::from(
-            config
-                .effective_enable_relay_server()
-                .then(|| relay::Behaviour::new(peer_id, build_relay_server_config())),
-        );
+        // Signaling-only Circuit Relay v2 server (`60s / 128 KiB`):
+        // - Always enabled on Bootstrap/Seed or when `enable_relay_server = Some(true)`.
+        // - Permanently disabled when `enable_relay_server = Some(false)`.
+        // - On Desktop with `enable_relay_server = None`, dynamically enabled once PUBLIC so
+        //   NAT'd peers can migrate off bootnodes onto community relays.
+        let relay_server = match config.enable_relay_server {
+            Some(false) => {
+                crate::network::support_behaviours::GatedRelayServer::new(None, false, false)
+            }
+            Some(true) => crate::network::support_behaviours::GatedRelayServer::new(
+                Some(relay::Behaviour::new(peer_id, build_relay_server_config())),
+                true,
+                false,
+            ),
+            None => {
+                let initially_enabled = config.effective_enable_relay_server();
+                let allow_dynamic = !initially_enabled;
+                crate::network::support_behaviours::GatedRelayServer::new(
+                    Some(relay::Behaviour::new(peer_id, build_relay_server_config())),
+                    initially_enabled,
+                    allow_dynamic,
+                )
+            }
+        };
 
         let limits = build_connection_limits(config);
         let connection_limits = libp2p::connection_limits::Behaviour::new(limits);
@@ -187,7 +216,9 @@ pub(in crate::network) fn build_swarm_with_options(
             autonat_v2_client,
             autonat_v2_server,
             candidate_injector: Default::default(),
-            keep_alive: Default::default(),
+            keep_alive: crate::network::support_behaviours::PinnedKeepAlive::with_dial_policy(
+                dial_policy,
+            ),
             dcutr,
             relay_client,
             relay_server,

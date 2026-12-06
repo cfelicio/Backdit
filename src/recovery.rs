@@ -13,8 +13,7 @@ pub use capsule::{
 };
 pub use engine::{
     DiscoveredRecoveryCapsule, RecoveryRestoreOptions, discover_recovery_capsule,
-    publish_recovery_capsule, restore_clean_machine, restore_clean_machine_with_config,
-    restore_clean_machine_with_options,
+    publish_recovery_capsule, restore_clean_machine,
 };
 pub use segment::{
     CAPSULE_SEGMENT_KEY_DOMAIN, CapsuleHostDirEntry, CapsuleSegmentKind, CapsuleSegmentRef,

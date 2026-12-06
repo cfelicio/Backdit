@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.11`)
+# Backdit Quickstart & Backup Workflows (`v0.1.12`)
 
 Backdit is a single self-contained binary with an embedded Web UI.
 
@@ -202,7 +202,7 @@ If your machine or drive fails completely, you can recover your backed-up files 
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.11"}
+  # {"profile":"desktop","status":"ok","version":"0.1.12"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash

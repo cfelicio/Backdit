@@ -238,10 +238,15 @@ async fn test_delta_chain_recovery_and_sentinel_segment_repair() {
     // Clean-machine recovery across [Base, Delta1, Delta2] chain.
     let clean_db =
         MetadataDb::open(&temp.path().join("clean.redb"), &MetadataConfig::default()).unwrap();
-    let (hdr, payload) =
-        restore_clean_machine(&owner, &clean_db, &network, Some(&healthy_candidates))
-            .await
-            .unwrap();
+    let (hdr, payload, _) = restore_clean_machine(
+        &owner,
+        &clean_db,
+        &network,
+        Some(&healthy_candidates),
+        RecoveryRestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(hdr.sequence, seq4);
     assert_eq!(payload.files.len(), 1);
     assert_eq!(clean_db.get_file(&f1).unwrap().name, "alpha-renamed.txt");
@@ -471,26 +476,46 @@ async fn restore_fails_closed_on_silent_rollback_and_local_monotonic_floor() {
         &MetadataConfig::default(),
     )
     .unwrap();
-    let err = restore_clean_machine(&owner, &clean_db, &network, Some(&host_peers))
-        .await
-        .unwrap_err();
+    let err = restore_clean_machine(
+        &owner,
+        &clean_db,
+        &network,
+        Some(&host_peers),
+        RecoveryRestoreOptions::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(err, RecoveryError::CapsuleResolutionFailed),
         "expected fail-closed CapsuleResolutionFailed, got: {err:?}"
     );
 
     // 2. Explicit allow_stale = true allows hydrating seq 100.
-    let (hdr, _) =
-        restore_clean_machine_with_options(&owner, &clean_db, &network, Some(&host_peers), true)
-            .await
-            .unwrap();
+    let (hdr, _, _) = restore_clean_machine(
+        &owner,
+        &clean_db,
+        &network,
+        Some(&host_peers),
+        RecoveryRestoreOptions {
+            allow_stale: true,
+            ..RecoveryRestoreOptions::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(hdr.sequence, 100);
 
     // 3. Local monotonic floor: if DB already recorded seq 250 (> 200), default restore must fail.
     clean_db.set_last_published_capsule_seq(250).unwrap();
-    let err = restore_clean_machine(&owner, &clean_db, &network, Some(&[peer_old]))
-        .await
-        .unwrap_err();
+    let err = restore_clean_machine(
+        &owner,
+        &clean_db,
+        &network,
+        Some(&[peer_old]),
+        RecoveryRestoreOptions::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(err, RecoveryError::InvalidBackup(_)),
         "expected local monotonic floor rejection, got: {err:?}"
@@ -674,9 +699,15 @@ async fn poisoned_capsule_segment_shard_is_skipped_on_restore_and_penalized() {
         &MetadataConfig::default(),
     )
     .unwrap();
-    let (hdr, payload) = restore_clean_machine(&owner, &clean_db, &network, Some(&host_peers))
-        .await
-        .unwrap();
+    let (hdr, payload, _) = restore_clean_machine(
+        &owner,
+        &clean_db,
+        &network,
+        Some(&host_peers),
+        RecoveryRestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(hdr.sequence, seq + 1);
     assert_eq!(payload.files.len(), 1);
     assert_eq!(clean_db.get_file(&f1).unwrap().name, "important.bin");

@@ -159,9 +159,21 @@ impl NetworkBehaviour for CandidateInjector {
 #[derive(Clone, Default)]
 pub struct PinnedKeepAlive {
     pinned: Arc<Mutex<HashSet<PeerId>>>,
+    dial_policy: Arc<crate::network::relay_addr::DialPolicy>,
 }
 
 impl PinnedKeepAlive {
+    pub fn with_dial_policy(dial_policy: Arc<crate::network::relay_addr::DialPolicy>) -> Self {
+        Self {
+            pinned: Arc::new(Mutex::new(HashSet::new())),
+            dial_policy,
+        }
+    }
+
+    pub fn dial_policy(&self) -> &Arc<crate::network::relay_addr::DialPolicy> {
+        &self.dial_policy
+    }
+
     fn set(&self) -> std::sync::MutexGuard<'_, HashSet<PeerId>> {
         self.pinned.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -666,28 +678,63 @@ impl NetworkBehaviour for FilteredAutoNatV2Client {
     }
 }
 
-/// Wrapper around `Toggle<autonat::v2::server::Behaviour>` that:
-/// 1. Disables AutoNAT v2 server on non-public (`Desktop`) nodes so private nodes never answer
-///    dial-back requests and time out for 10s.
-/// 2. Immediately rejects dial-back attempts targeting `/p2p-circuit` or a locally unroutable
-///    IP family (e.g. IPv6 dial-back on an IPv4-only server) with `DialError::Aborted` instead
-///    of hanging until the hardcoded 10s handler timeout.
-pub struct FilteredAutoNatV2Server {
-    inner: Toggle<autonat::v2::server::Behaviour>,
+/// Dynamic signaling-only Circuit Relay v2 server wrapper.
+///
+/// - On `Bootstrap` / `Seed` profiles (or `enable_relay_server = Some(true)`), starts enabled.
+/// - When `enable_relay_server = Some(false)`, stays permanently disabled.
+/// - On `Desktop` with `enable_relay_server = None`, starts disabled while `Unknown`/`PRIVATE`
+///   and dynamically enables signaling-only Circuit Relay v2 (`60s / 128 KiB`) once AutoNAT
+///   confirms `PUBLIC` reachability (disabling again if demoted to `PRIVATE`).
+pub struct GatedRelayServer {
+    inner: Toggle<libp2p::relay::Behaviour>,
+    disabled: Toggle<libp2p::relay::Behaviour>,
+    /// Connections handed to `inner` while `enabled == true`; events for connections created
+    /// while disabled are never forwarded to `inner` so `ToggleConnectionHandler(None)` never
+    /// receives `NotifyHandler`.
+    active_connections: HashSet<ConnectionId>,
+    enabled: bool,
+    allow_dynamic: bool,
 }
 
-impl FilteredAutoNatV2Server {
-    pub fn new(inner: Option<autonat::v2::server::Behaviour>) -> Self {
+impl GatedRelayServer {
+    pub fn new(
+        inner: Option<libp2p::relay::Behaviour>,
+        initially_enabled: bool,
+        allow_dynamic: bool,
+    ) -> Self {
+        let has_inner = inner.is_some();
         Self {
             inner: Toggle::from(inner),
+            disabled: Toggle::from(None),
+            active_connections: HashSet::new(),
+            enabled: has_inner && initially_enabled,
+            allow_dynamic,
         }
+    }
+
+    /// Returns `true` when this node is currently serving signaling-only Circuit Relay v2 hops.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled && self.inner.is_enabled()
+    }
+
+    /// Dynamically toggles relay serving on `Desktop` nodes as NAT reachability changes between
+    /// `PUBLIC` and `PRIVATE`. Returns `true` if the enabled state actually changed.
+    pub fn set_public_enabled(&mut self, public: bool) -> bool {
+        if !self.allow_dynamic || !self.inner.is_enabled() {
+            return false;
+        }
+        if self.enabled == public {
+            return false;
+        }
+        self.enabled = public;
+        true
     }
 }
 
-impl NetworkBehaviour for FilteredAutoNatV2Server {
+impl NetworkBehaviour for GatedRelayServer {
     type ConnectionHandler =
-        <Toggle<autonat::v2::server::Behaviour> as NetworkBehaviour>::ConnectionHandler;
-    type ToSwarm = <Toggle<autonat::v2::server::Behaviour> as NetworkBehaviour>::ToSwarm;
+        <Toggle<libp2p::relay::Behaviour> as NetworkBehaviour>::ConnectionHandler;
+    type ToSwarm = <Toggle<libp2p::relay::Behaviour> as NetworkBehaviour>::ToSwarm;
 
     fn handle_established_inbound_connection(
         &mut self,
@@ -696,12 +743,23 @@ impl NetworkBehaviour for FilteredAutoNatV2Server {
         local_addr: &Multiaddr,
         remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        self.inner.handle_established_inbound_connection(
-            connection_id,
-            peer,
-            local_addr,
-            remote_addr,
-        )
+        if self.enabled {
+            let handler = self.inner.handle_established_inbound_connection(
+                connection_id,
+                peer,
+                local_addr,
+                remote_addr,
+            )?;
+            self.active_connections.insert(connection_id);
+            Ok(handler)
+        } else {
+            self.disabled.handle_established_inbound_connection(
+                connection_id,
+                peer,
+                local_addr,
+                remote_addr,
+            )
+        }
     }
 
     fn handle_established_outbound_connection(
@@ -712,17 +770,40 @@ impl NetworkBehaviour for FilteredAutoNatV2Server {
         role_override: Endpoint,
         port_use: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        self.inner.handle_established_outbound_connection(
-            connection_id,
-            peer,
-            addr,
-            role_override,
-            port_use,
-        )
+        if self.enabled {
+            let handler = self.inner.handle_established_outbound_connection(
+                connection_id,
+                peer,
+                addr,
+                role_override,
+                port_use,
+            )?;
+            self.active_connections.insert(connection_id);
+            Ok(handler)
+        } else {
+            self.disabled.handle_established_outbound_connection(
+                connection_id,
+                peer,
+                addr,
+                role_override,
+                port_use,
+            )
+        }
     }
 
     fn on_swarm_event(&mut self, event: FromSwarm) {
-        self.inner.on_swarm_event(event);
+        match event {
+            FromSwarm::ConnectionEstablished(ref e)
+                if !self.active_connections.contains(&e.connection_id) => {}
+            FromSwarm::ConnectionClosed(ref e) => {
+                if self.active_connections.remove(&e.connection_id) {
+                    self.inner.on_swarm_event(event);
+                }
+            }
+            FromSwarm::AddressChange(ref e)
+                if !self.active_connections.contains(&e.connection_id) => {}
+            other => self.inner.on_swarm_event(other),
+        }
     }
 
     fn on_connection_handler_event(

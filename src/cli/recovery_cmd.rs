@@ -7,14 +7,13 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use backdit::config::{BackditConfig, NetworkMode};
+use backdit::config::BackditConfig;
 use backdit::identity::IdentityBundle;
 use backdit::metadata::MetadataDb;
 use backdit::network::start_network_runtime;
 use backdit::paths;
 use backdit::recovery::{
-    RecoveryCapsule, RecoveryRestoreOptions, next_capsule_sequence,
-    restore_clean_machine_with_config,
+    RecoveryCapsule, RecoveryRestoreOptions, next_capsule_sequence, restore_clean_machine,
 };
 use backdit::runtime_config::RuntimeConfig;
 
@@ -195,11 +194,8 @@ fn run_restore(
     config.network.port = 0;
     apply_recovery_peers(&mut config, peers);
 
-    let allow_degraded_hosts = allow_degraded_hosts_flag.unwrap_or_else(|| {
-        (config.network.mode == NetworkMode::Open && config.network.allow_degraded_open_mesh)
-            || (config.network.mode == NetworkMode::FriendsOnly
-                && config.network.allow_degraded_backups)
-    });
+    let allow_degraded_hosts =
+        allow_degraded_hosts_flag.unwrap_or_else(|| config.network.allows_degraded_hosts());
 
     let db_path = resolved_data_dir.join("metadata.redb");
     let existing_sequence_floor = if db_path.exists() {
@@ -249,7 +245,7 @@ fn run_restore(
 
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-        let res = restore_clean_machine_with_config(
+        let res = restore_clean_machine(
             &identity,
             &staging_db,
             &network.handle,

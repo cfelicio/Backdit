@@ -75,8 +75,9 @@ pub(crate) struct PlacementRoutes {
     routes: HashMap<PeerId, CachedRoute>,
     observed_endpoints: HashMap<PeerId, HashMap<ConnectionId, Multiaddr>>,
     negative: HashMap<PeerId, Instant>,
-    /// Per-peer exponential backoff after DCUtR / circuit-upgrade failures (`5m -> 15m -> 60m`).
-    circuit_backoff: super::relay_addr::CircuitDialBackoff,
+    /// Shared dial policy (per-peer DCUtR backoff + cross-family incompatibility), also
+    /// enforced at the outer transport boundary (`DialPolicyGuardTransport`).
+    dial_policy: std::sync::Arc<super::relay_addr::DialPolicy>,
     // Dropping a waiter cannot cancel one particular Swarm dial. Keep its
     // admission until the connection event, including after flight cancellation.
     pending_dials: HashSet<ConnectionId>,
@@ -85,12 +86,21 @@ pub(crate) struct PlacementRoutes {
 }
 
 impl PlacementRoutes {
+    pub(crate) fn with_dial_policy(
+        dial_policy: std::sync::Arc<super::relay_addr::DialPolicy>,
+    ) -> Self {
+        Self {
+            dial_policy,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn record_dcutr_failure(&mut self, peer: PeerId, now: Instant) -> Duration {
-        self.circuit_backoff.record_failure(peer, now)
+        self.dial_policy.record_dcutr_failure(peer, now)
     }
 
     pub(crate) fn clear_circuit_backoff(&mut self) {
-        self.circuit_backoff.clear_all();
+        self.dial_policy.clear_all();
     }
     pub(crate) fn stats(&self, provider_records: usize) -> PlacementRouteStats {
         PlacementRouteStats {
@@ -385,8 +395,8 @@ impl PlacementRoutes {
         // /p2p-circuit addresses are judged by their relay hop, never the destination family.
         let now = Instant::now();
         let ip_gate = super::ip_family::global();
-        let skip_circuit = self.circuit_backoff.is_backed_off(&peer, now)
-            || super::relay_addr::is_cross_family_incompatible(&addresses, ip_gate);
+        self.dial_policy.note_peer_addrs(peer, &addresses);
+        let skip_circuit = self.dial_policy.is_circuit_blocked(&peer, now);
         let mut addresses = ip_gate.filter_dial_addrs(addresses, now).addrs;
         if skip_circuit {
             addresses.retain(|a| {
@@ -465,7 +475,7 @@ impl PlacementRoutes {
                     .iter()
                     .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
                 {
-                    self.circuit_backoff.clear_peer(peer_id);
+                    self.dial_policy.clear_peer(peer_id);
                 }
                 if let ConnectedPoint::Dialer { address, .. } = endpoint {
                     self.remember_route(*peer_id, address);
@@ -532,8 +542,10 @@ impl PlacementRoutes {
                                 .is_some_and(|r| r.addresses.contains(addr))
                     });
                     if had_new_direct {
-                        self.circuit_backoff.clear_peer(peer_id);
+                        self.dial_policy.clear_peer(peer_id);
                     }
+                    self.dial_policy
+                        .note_peer_addrs(*peer_id, &info.listen_addrs);
                     for address in bounded.iter().rev() {
                         self.remember_route(*peer_id, address);
                     }

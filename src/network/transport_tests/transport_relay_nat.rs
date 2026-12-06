@@ -437,3 +437,206 @@ async fn test_standalone_bootstrap_with_empty_bootnodes_discovers_local_mesh() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bootnode_to_community_relay_migration_end_to_end() {
+    use crate::config::{NetworkConfig, NetworkProfile};
+    use crate::network::builder::setup::{
+        RelayPolicy, drop_bootnode_relays_after_migration, try_migrate_bootnode_relay,
+        try_reserve_relay,
+    };
+    use crate::network::headroom::ConnectionHeadroom;
+    use crate::network::relay_addr::RelayDirectory;
+    use futures::StreamExt;
+    use libp2p::core::transport::ListenerId;
+    use libp2p::swarm::SwarmEvent;
+
+    // 1. Bootnode relay server (Bootstrap profile -> relay_server enabled at startup).
+    let boot_kp = libp2p::identity::Keypair::generate_ed25519();
+    let boot_peer = boot_kp.public().to_peer_id();
+    let boot_cfg = NetworkConfig {
+        profile: NetworkProfile::Bootstrap,
+        enable_ipv6: false,
+        pow_difficulty: 8,
+        allow_local_peers: Some(true),
+        ..NetworkConfig::default()
+    };
+    let mut boot_swarm = build_swarm_with_upnp(boot_kp, &boot_cfg, false).unwrap();
+    assert!(boot_swarm.behaviour().relay_server.is_enabled());
+    boot_swarm
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+
+    // 2. Non-bootnode Desktop node: relay_server starts disabled, then dynamically enables
+    //    signaling-only Circuit Relay v2 once confirmed PUBLIC.
+    let community_kp = libp2p::identity::Keypair::generate_ed25519();
+    let community_peer = community_kp.public().to_peer_id();
+    let community_cfg = NetworkConfig {
+        profile: NetworkProfile::Desktop,
+        enable_ipv6: false,
+        pow_difficulty: 8,
+        allow_local_peers: Some(true),
+        ..NetworkConfig::default()
+    };
+    let mut community_swarm = build_swarm_with_upnp(community_kp, &community_cfg, false).unwrap();
+    assert!(
+        !community_swarm.behaviour().relay_server.is_enabled(),
+        "Desktop node must NOT serve relay hops before PUBLIC confirmation"
+    );
+    assert!(
+        community_swarm
+            .behaviour_mut()
+            .relay_server
+            .set_public_enabled(true),
+        "Desktop node must dynamically enable community relay server upon PUBLIC promotion"
+    );
+    assert!(community_swarm.behaviour().relay_server.is_enabled());
+    community_swarm
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+
+    // 3. Private NAT'd client node.
+    let private_kp = libp2p::identity::Keypair::generate_ed25519();
+    let private_cfg = NetworkConfig {
+        profile: NetworkProfile::Desktop,
+        enable_ipv6: false,
+        pow_difficulty: 8,
+        allow_local_peers: Some(true),
+        ..NetworkConfig::default()
+    };
+    let mut private_swarm = build_swarm_with_upnp(private_kp, &private_cfg, false).unwrap();
+    assert!(!private_swarm.behaviour().relay_server.is_enabled());
+
+    // Wait for both relays to bind listen addresses.
+    let boot_addr = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = boot_swarm.select_next_some().await {
+                boot_swarm.add_external_address(address.clone());
+                return address;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let community_addr = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } =
+                community_swarm.select_next_some().await
+            {
+                community_swarm.add_external_address(address.clone());
+                return address;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut headroom = ConnectionHeadroom::default();
+    headroom.set_nat_private(true);
+    let mut relay_listeners: std::collections::HashMap<ListenerId, PeerId> = Default::default();
+    let mut failed_relay_peers: std::collections::HashMap<PeerId, Instant> = Default::default();
+    let mut relay_dir = RelayDirectory::default();
+    let bootnode_peers: HashSet<PeerId> = HashSet::from([boot_peer]);
+    let banned_peers: HashSet<PeerId> = HashSet::new();
+
+    // Phase A: Private peer connects to bootnode first and acquires a bootnode relay reservation.
+    private_swarm.dial(boot_addr.clone()).unwrap();
+    let mut boot_reserved = false;
+    let mut migrated_to_community = false;
+    let mut dialed_community = false;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                _ = boot_swarm.select_next_some() => {}
+                _ = community_swarm.select_next_some() => {}
+                ev = private_swarm.select_next_some() => {
+                    match ev {
+                        SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                            relay_dir.note_connection(
+                                peer_id,
+                                endpoint.get_remote_address(),
+                                endpoint.is_dialer(),
+                            );
+                        }
+                        SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(
+                            libp2p::identify::Event::Received { peer_id, info, .. }
+                        )) => {
+                            relay_dir.note_identify(peer_id, &info);
+                            let policy = RelayPolicy {
+                                bootnode_peers: &bootnode_peers,
+                                banned_peers: &banned_peers,
+                                relays: &relay_dir,
+                                allow_local_addrs: true,
+                            };
+                            try_reserve_relay(
+                                &mut private_swarm,
+                                &mut headroom,
+                                &mut relay_listeners,
+                                &mut failed_relay_peers,
+                                policy,
+                            );
+                            let policy = RelayPolicy {
+                                bootnode_peers: &bootnode_peers,
+                                banned_peers: &banned_peers,
+                                relays: &relay_dir,
+                                allow_local_addrs: true,
+                            };
+                            try_migrate_bootnode_relay(
+                                &mut private_swarm,
+                                &mut headroom,
+                                &mut relay_listeners,
+                                &mut failed_relay_peers,
+                                policy,
+                            );
+                        }
+                        SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
+                            libp2p::relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
+                        )) => {
+                            headroom.add_relay_reservation(relay_peer_id);
+                            if relay_peer_id == boot_peer {
+                                boot_reserved = true;
+                                if !dialed_community {
+                                    dialed_community = true;
+                                    // Phase B: Discover and connect to the PUBLIC community relay.
+                                    private_swarm.dial(community_addr.clone()).unwrap();
+                                }
+                            } else if relay_peer_id == community_peer {
+                                drop_bootnode_relays_after_migration(
+                                    &mut private_swarm,
+                                    &mut headroom,
+                                    &mut relay_listeners,
+                                    &bootnode_peers,
+                                    relay_peer_id,
+                                );
+                                migrated_to_community = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("end-to-end bootnode-to-community relay migration timed out");
+
+    assert!(boot_reserved, "must reserve on bootnode initially");
+    assert!(
+        migrated_to_community,
+        "must migrate reservation to non-bootnode public community relay"
+    );
+    assert_eq!(
+        relay_listeners.values().copied().collect::<Vec<_>>(),
+        vec![community_peer],
+        "bootnode relay listener must be dropped once community reservation is confirmed"
+    );
+    assert!(
+        private_swarm
+            .behaviour()
+            .keep_alive
+            .is_pinned(&community_peer),
+        "active community relay must be pinned in PinnedKeepAlive"
+    );
+}

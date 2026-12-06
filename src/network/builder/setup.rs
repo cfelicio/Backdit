@@ -58,14 +58,14 @@ pub(super) fn prune_headroom(
 /// Identify listen addresses / dialed endpoints and only for peers that advertised
 /// `/libp2p/circuit/relay/0.2.0/hop`.
 /// Read-only inputs for relay candidate selection.
-pub(super) struct RelayPolicy<'a> {
-    pub(super) bootnode_peers: &'a HashSet<PeerId>,
-    pub(super) banned_peers: &'a HashSet<PeerId>,
-    pub(super) relays: &'a RelayDirectory,
-    pub(super) allow_local_addrs: bool,
+pub(in crate::network) struct RelayPolicy<'a> {
+    pub(in crate::network) bootnode_peers: &'a HashSet<PeerId>,
+    pub(in crate::network) banned_peers: &'a HashSet<PeerId>,
+    pub(in crate::network) relays: &'a RelayDirectory,
+    pub(in crate::network) allow_local_addrs: bool,
 }
 
-pub(super) fn try_reserve_relay(
+pub(in crate::network) fn try_reserve_relay(
     swarm: &mut Swarm<BackditBehaviour>,
     headroom: &mut ConnectionHeadroom,
     relay_listeners: &mut std::collections::HashMap<ListenerId, PeerId>,
@@ -145,7 +145,7 @@ pub(super) fn try_reserve_relay(
 /// Reserves on the non-bootnode relay FIRST while keeping the bootnode reservation active;
 /// once `ReservationReqAccepted` confirms the non-bootnode reservation, call
 /// [`drop_bootnode_relays_after_migration`] to release the bootnode slot.
-pub(super) fn try_migrate_bootnode_relay(
+pub(in crate::network) fn try_migrate_bootnode_relay(
     swarm: &mut Swarm<BackditBehaviour>,
     headroom: &mut ConnectionHeadroom,
     relay_listeners: &mut std::collections::HashMap<ListenerId, PeerId>,
@@ -217,7 +217,7 @@ pub(super) fn try_migrate_bootnode_relay(
 
 /// Drops any active bootnode relay reservations once a non-bootnode community relay reservation
 /// has been confirmed active via `ReservationReqAccepted`.
-pub(super) fn drop_bootnode_relays_after_migration(
+pub(in crate::network) fn drop_bootnode_relays_after_migration(
     swarm: &mut Swarm<BackditBehaviour>,
     headroom: &mut ConnectionHeadroom,
     relay_listeners: &mut std::collections::HashMap<ListenerId, PeerId>,

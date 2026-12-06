@@ -676,12 +676,14 @@ async fn cancel_transfer_cleans_up_paused_upload_intent_and_record() {
     assert!(db.is_backup_deleting(file_id).unwrap());
     assert!(db.get_local_source_path(&file_id).unwrap().is_none());
 
-    let msg =
-        crate::controller::upload::pause_message_for_error(&ControllerError::InsufficientCredit {
+    let msg = crate::controller::upload::pause_message_for_error(
+        &ControllerError::InsufficientCredit {
             needed: 14,
             eligible: 13,
             credit_limited: 7,
-        });
+        },
+        true,
+    );
     assert!(msg.to_lowercase().contains("insufficient storage credit"));
 
     drop(controller);

@@ -31,7 +31,7 @@ export interface TransferItem {
   started_at: number;
   completed_at?: number;
   error: string | null;
-  has_retained_source?: boolean;
+  has_retained_source: boolean;
   destination?: string | null;
   stage_label?: string | null;
 }
@@ -148,6 +148,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
           speed_bps: 0,
           started_at: Date.now(),
           error: null,
+          has_retained_source: false,
           destination,
         });
         return next;
@@ -189,6 +190,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
           started_at: existing?.started_at ?? Date.now(),
           completed_at: status === 'completed' || status === 'failed' ? Date.now() : undefined,
           error: status === 'failed' ? (error ?? 'Download failed') : null,
+          has_retained_source: false,
           destination: existing?.destination,
         };
         next.set(fileId, item);
@@ -231,6 +233,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
           speed_bps: 0,
           started_at: Date.now(),
           error: null,
+          has_retained_source: false,
           stage_label: stageLabel ?? null,
         });
         return next;
@@ -269,6 +272,7 @@ export function TransferProvider({ children }: { children: ReactNode }) {
           started_at: existing?.started_at ?? Date.now(),
           completed_at: status === 'completed' || status === 'failed' ? Date.now() : undefined,
           error: status === 'failed' ? (error ?? 'Upload failed') : null,
+          has_retained_source: false,
           stage_label:
             stageLabel !== undefined ? stageLabel : (existing?.stage_label ?? null),
         };

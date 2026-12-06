@@ -287,6 +287,18 @@ impl NetworkConfig {
             NetworkProfile::Bootstrap | NetworkProfile::Seed
         ))
     }
+
+    /// Single source of truth for `< 14`-peer degraded-host wrapping across uploads,
+    /// recovery capsule publishing, sentinel republishing, and clean-machine recovery restore.
+    ///
+    /// - `allow_degraded_open_mesh` (`Open` mode): temporary pre-launch alpha switch (default
+    ///   `true`) for small `< 14`-peer public testnets.
+    /// - `allow_degraded_backups` (`FriendsOnly` mode): permanent opt-in for private friend
+    ///   clusters with fewer than 14 peers (default `false`).
+    pub fn allows_degraded_hosts(&self) -> bool {
+        (self.mode == NetworkMode::Open && self.allow_degraded_open_mesh)
+            || (self.mode == NetworkMode::FriendsOnly && self.allow_degraded_backups)
+    }
     /// Effective inbound established connection ceiling for `connection_limits::Behaviour`.
     pub fn effective_max_incoming_connections(&self) -> u32 {
         self.max_incoming_connections.unwrap_or(match self.profile {

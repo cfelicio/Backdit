@@ -82,6 +82,8 @@ pub struct NatHysteresis {
     /// Deduplicated relay circuit advertisements logged per `(relay_peer, ip_family)`.
     logged_relay_circuits:
         HashMap<(PeerId, Option<crate::network::ip_family::IpFamily>), Multiaddr>,
+    /// Shared dial policy for Kademlia circuit-address hygiene and transport dial enforcement.
+    dial_policy: std::sync::Arc<crate::network::relay_addr::DialPolicy>,
 }
 
 impl NatHysteresis {
@@ -101,7 +103,20 @@ impl NatHysteresis {
             probed_port_candidates: HashSet::new(),
             confirmed: HashSet::new(),
             logged_relay_circuits: HashMap::new(),
+            dial_policy: crate::network::relay_addr::DialPolicy::new(),
         }
+    }
+
+    pub fn with_dial_policy(
+        mut self,
+        dial_policy: std::sync::Arc<crate::network::relay_addr::DialPolicy>,
+    ) -> Self {
+        self.dial_policy = dial_policy;
+        self
+    }
+
+    pub fn dial_policy(&self) -> &std::sync::Arc<crate::network::relay_addr::DialPolicy> {
+        &self.dial_policy
     }
 
     /// Returns `true` if `addr` is a direct, globally routable address with a concrete IP family

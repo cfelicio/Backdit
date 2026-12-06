@@ -130,19 +130,13 @@ pub struct RecoveryRootBody {
 }
 
 impl RecoveryRootBody {
-    /// Verifies structural and cryptographic consistency against the enclosing capsule header,
-    /// enforcing strict 14 distinct `AccountId`s per segment.
-    pub fn validate(&self, header: &RecoveryCapsuleHeader) -> Result<(), RecoveryError> {
-        self.validate_with_options(header, false)
-    }
-
     /// Verifies structural and cryptographic consistency against the enclosing capsule header.
     ///
     /// When `allow_degraded_hosts` is `false` (default production anti-Sybil mode), every segment
     /// must span 14 distinct `AccountId`s. When `allow_degraded_hosts` is `true` (matching the
-    /// publisher's `< 14`-peer relaxation switch), repeated `AccountId`s from round-robin
-    /// wrapping are permitted as long as every `host_idx` is valid.
-    pub fn validate_with_options(
+    /// publisher's `< 14`-peer switch), repeated `AccountId`s from round-robin wrapping are
+    /// permitted as long as every `host_idx` is valid.
+    pub fn validate(
         &self,
         header: &RecoveryCapsuleHeader,
         allow_degraded_hosts: bool,
@@ -462,19 +456,10 @@ pub fn seal_root_capsule(
     Ok(RecoveryCapsule { header, ciphertext })
 }
 
-/// Verifies header signature, BLAKE3 commitment, AEAD tag, and decodes a `RecoveryRootBody`
-/// with strict 14-distinct-AccountId anti-Sybil enforcement.
-pub fn unseal_root_capsule(
-    header: &RecoveryCapsuleHeader,
-    ciphertext: &[u8],
-    account: &AccountKeys,
-) -> Result<RecoveryRootBody, RecoveryError> {
-    unseal_root_capsule_with_options(header, ciphertext, account, false)
-}
-
 /// Verifies header signature, BLAKE3 commitment, AEAD tag, and decodes a `RecoveryRootBody`,
-/// honoring `allow_degraded_hosts` to match the publisher's `< 14`-peer switch.
-pub fn unseal_root_capsule_with_options(
+/// honoring `allow_degraded_hosts` to match the publisher's `< 14`-peer switch (`false` enforces
+/// strict 14 distinct `AccountId`s per segment).
+pub fn unseal_root_capsule(
     header: &RecoveryCapsuleHeader,
     ciphertext: &[u8],
     account: &AccountKeys,
@@ -529,7 +514,7 @@ pub fn unseal_root_capsule_with_options(
         ));
     }
     let body: RecoveryRootBody = postcard_decode(&framed[ROOT_BODY_MAGIC.len()..])?;
-    body.validate_with_options(header, allow_degraded_hosts)?;
+    body.validate(header, allow_degraded_hosts)?;
     Ok(body)
 }
 
@@ -585,27 +570,23 @@ mod v0111_switch_parity_tests {
 
         // Small swarm (< 14 distinct accounts): strict mode MUST reject; degraded switch MUST accept.
         let degraded = make_test_root(&account, 5);
-        let strict_err = unseal_root_capsule(&degraded.header, &degraded.ciphertext, &account)
-            .expect_err("strict decoder must reject < 14 distinct accounts");
+        let strict_err =
+            unseal_root_capsule(&degraded.header, &degraded.ciphertext, &account, false)
+                .expect_err("strict decoder must reject < 14 distinct accounts");
         assert!(
             strict_err
                 .to_string()
                 .contains("Segment placements do not span 14 distinct AccountIds"),
             "unexpected error: {strict_err}"
         );
-        let decoded = unseal_root_capsule_with_options(
-            &degraded.header,
-            &degraded.ciphertext,
-            &account,
-            true,
-        )
-        .expect("degraded switch must accept validly published < 14-host capsule");
+        let decoded = unseal_root_capsule(&degraded.header, &degraded.ciphertext, &account, true)
+            .expect("degraded switch must accept validly published < 14-host capsule");
         assert_eq!(decoded.sequence, 42);
         assert_eq!(decoded.host_directory.len(), 5);
 
         // Full swarm (14 distinct accounts): strict mode MUST accept.
         let full = make_test_root(&account, TOTAL_SHARDS);
-        let full_decoded = unseal_root_capsule(&full.header, &full.ciphertext, &account)
+        let full_decoded = unseal_root_capsule(&full.header, &full.ciphertext, &account, false)
             .expect("strict decoder must accept 14 distinct accounts");
         assert_eq!(full_decoded.host_directory.len(), TOTAL_SHARDS);
     }

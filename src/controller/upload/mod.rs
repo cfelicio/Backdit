@@ -42,12 +42,7 @@ impl Drop for UploadDriver {
     }
 }
 
-#[cfg(test)]
-pub(super) fn pause_message_for_error(error: &ControllerError) -> String {
-    pause_message_for_error_with_source(error, false)
-}
-
-pub(super) fn pause_message_for_error_with_source(
+pub(super) fn pause_message_for_error(
     error: &ControllerError,
     has_retained_source: bool,
 ) -> String {
@@ -464,10 +459,7 @@ impl Controller {
             Err(error) => {
                 transfer.status = TransferStatus::Paused;
                 let has_retained_source = persist_local_source || transfer.source_path.is_some();
-                transfer.error = Some(pause_message_for_error_with_source(
-                    error,
-                    has_retained_source,
-                ));
+                transfer.error = Some(pause_message_for_error(error, has_retained_source));
                 transfer.updated_at =
                     crate::common::time::unix_timestamp()?.max(transfer.updated_at);
                 let progress = transfer.clone();

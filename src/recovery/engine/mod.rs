@@ -17,10 +17,7 @@ pub use publish::{
     publish_recovery_capsule, publish_recovery_capsule_with_config,
     publish_recovery_capsule_with_pool,
 };
-pub use restore::{
-    RecoveryRestoreOptions, restore_clean_machine, restore_clean_machine_with_config,
-    restore_clean_machine_with_options,
-};
+pub use restore::{RecoveryRestoreOptions, restore_clean_machine};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

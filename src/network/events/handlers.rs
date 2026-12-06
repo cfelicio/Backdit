@@ -35,6 +35,21 @@ pub(super) fn try_add_kad_address(
         // Kademlia does not dial it and burn a full handshake timeout per query.
         return;
     }
+    if addr
+        .iter()
+        .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+        && ctx
+            .nat_hysteresis
+            .dial_policy()
+            .is_circuit_blocked(&peer_id, std::time::Instant::now())
+    {
+        debug!(
+            peer_id = %peer_id,
+            addr = %addr,
+            "Skipping Kademlia add_address for /p2p-circuit (peer in DCUtR backoff or cross-family incompatible)"
+        );
+        return;
+    }
     swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
 }
 
@@ -417,6 +432,11 @@ pub(super) fn handle_identify_event(
             ctx.pow_verified_peers.clear();
         }
         ctx.pow_verified_peers.insert(peer_id);
+        // Update shared DialPolicy with this peer's advertised addresses before feeding
+        // anything into Kademlia so cross-family incompatible /p2p-circuit addresses are skipped.
+        ctx.nat_hysteresis
+            .dial_policy()
+            .note_peer_addrs(peer_id, &info.listen_addrs);
 
         // Synthesize `<observed_ip>:<listen_port>` TCP + QUIC candidates for AutoNAT dial-back so
         // port-forwarded nodes behind source-port-randomizing routers (e.g., OPNsense/pfSense)

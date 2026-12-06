@@ -4,6 +4,19 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.12] - 2026-12-05
+
+### Added
+- **Dynamic community Circuit Relay v2 server (`GatedRelayServer` in `src/network/support_behaviours.rs`):** Non-bootnode `Desktop` nodes now start with relay serving disabled while `Unknown`/`PRIVATE`, automatically enable signaling-only Circuit Relay v2 (`60s / 128 KiB`) and advertise `/libp2p/circuit/relay/0.2.0/hop` once AutoNAT confirms `PUBLIC` reachability, and disable relay serving again if demoted to `PRIVATE` — enabling NAT'd nodes to migrate off `boot1`/`boot2` onto public community nodes.
+- **Transport-level `DialPolicyGuardTransport` (`src/network/ip_family.rs`, `src/network/relay_addr.rs`):** Enforces shared `DialPolicy` (`CircuitDialBackoff` `5m -> 15m -> 60m` + cross-family incompatibility) at the outer transport boundary across all Swarm dials (closing the Kademlia `ToSwarm::Dial` bypass) while keeping `listen_on` relay reservations untouched.
+- **Single-source-of-truth `NetworkConfig::allows_degraded_hosts()` (`src/config/network.rs`):** Consolidates `< 14`-peer degraded-host wrapping parity across uploads, recovery capsule publishing, sentinel republishing, daemon auto-recovery (`src/cli/node.rs`), and CLI `backdit recovery restore`.
+
+### Changed
+- **DNS-underneath `IpFamilyGuardTransport` layering (`src/network/builder/swarm.rs`):** Reordered the Swarm transport stack to `DialPolicyGuardTransport(OrTransport(RelayClientTransport, DnsTransport(IpFamilyGuardTransport(OrTransport(QuicTransport, TcpTransport)))))` so dual-stack `/dns/` resolution filters unroutable `A`/`AAAA` records in 0ms before touching OS sockets, eliminating `Os { code: 10051 / 101, NetworkUnreachable }` when dialing dual-stack bootnode DNS names on single-stack hosts.
+- **Kademlia circuit-address hygiene (`src/network/events/handlers.rs`):** Updates `DialPolicy` on `Identify::Received` before Kademlia admission and skips adding `/p2p-circuit` addresses into Kademlia for peers in DCUtR backoff or marked cross-family incompatible.
+- **Greenfield cleanup:** Collapsed duplicate wrapper overloads (`RecoveryRootBody::validate`, `unseal_root_capsule`, `restore_clean_machine`, `pause_message_for_error`) into single canonical signatures, removed the pass-through `FilteredAutoNatV2Server` wrapper, and made `TransferInfo.has_retained_source` a required `bool` / `boolean` (removing `#[serde(default)]` and optional TypeScript fallback shims).
+- **Documentation sync:** Updated version headers, transport composition order, community relay serving on `PUBLIC` desktop nodes, and `backdit-site` sync to `v0.1.12`.
+
 ## [0.1.11] - 2026-12-05
 
 ### Added

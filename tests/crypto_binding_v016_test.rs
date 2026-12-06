@@ -98,7 +98,13 @@ fn capsule_header_binds_221_bytes_locator_and_subtype() {
     let mono_cap = RecoveryCapsule::seal(&payload, owner.account(), 43).unwrap();
     assert_eq!(mono_cap.header.subtype, CAPSULE_SUBTYPE_MONOLITHIC);
     assert!(
-        unseal_root_capsule(&mono_cap.header, &mono_cap.ciphertext, owner.account()).is_err(),
+        unseal_root_capsule(
+            &mono_cap.header,
+            &mono_cap.ciphertext,
+            owner.account(),
+            false
+        )
+        .is_err(),
         "unseal_root_capsule must reject CAPSULE_SUBTYPE_MONOLITHIC"
     );
 
@@ -115,7 +121,7 @@ fn capsule_header_binds_221_bytes_locator_and_subtype() {
     let mut mismatched_ts = body.clone();
     mismatched_ts.timestamp = now + 1;
     assert!(
-        mismatched_ts.validate(&root_cap.header).is_err(),
+        mismatched_ts.validate(&root_cap.header, false).is_err(),
         "RecoveryRootBody::validate must reject timestamp != header.created_at"
     );
 }

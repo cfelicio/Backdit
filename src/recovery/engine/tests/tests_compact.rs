@@ -263,9 +263,15 @@ async fn test_phase_d_segment_accounting_zero_sum_and_mid_compaction_crash_clean
 
     // 4. Clean-machine recovery preserves exact 0 B bilateral conservation.
     let clean_db = MetadataDb::open_in_memory(&MetadataConfig::default()).unwrap();
-    let (_hdr, restored) = restore_clean_machine(&owner, &clean_db, &network, Some(&host_peers))
-        .await
-        .unwrap();
+    let (_hdr, restored, _) = restore_clean_machine(
+        &owner,
+        &clean_db,
+        &network,
+        Some(&host_peers),
+        RecoveryRestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(restored.files.len(), 4);
     assert_eq!(
         assert_exact_zero_sum(&clean_db, "clean machine restore"),
@@ -610,10 +616,15 @@ async fn test_phase_d_recovery_survives_stale_host_directory_ip_via_dht_fallback
         assert_eq!(summary.capsule_sequence, seq);
         assert!(summary.confirming_hosts >= 1);
 
-        let (restored_hdr, restored_payload) =
-            restore_clean_machine(&owner, &clean_db, &clean_rt.handle, Some(&[retained_peer]))
-                .await
-                .unwrap();
+        let (restored_hdr, restored_payload, _) = restore_clean_machine(
+            &owner,
+            &clean_db,
+            &clean_rt.handle,
+            Some(&[retained_peer]),
+            RecoveryRestoreOptions::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(restored_hdr.sequence, seq);
         assert_eq!(summary.capsule_published_unix, restored_hdr.created_at);
         assert_eq!(restored_payload.files.len(), 1);

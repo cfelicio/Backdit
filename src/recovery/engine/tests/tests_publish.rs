@@ -656,10 +656,15 @@ async fn test_chunked_capsule_5tb_catalog_and_delta_recovery() {
 
     let t_restore = std::time::Instant::now();
     let clean_db = MetadataDb::open_in_memory(&MetadataConfig::default()).unwrap();
-    let (restored_hdr, restored_payload) =
-        restore_clean_machine(&owner, &clean_db, &network, Some(&host_peers[6..]))
-            .await
-            .unwrap();
+    let (restored_hdr, restored_payload, _) = restore_clean_machine(
+        &owner,
+        &clean_db,
+        &network,
+        Some(&host_peers[6..]),
+        RecoveryRestoreOptions::default(),
+    )
+    .await
+    .unwrap();
     let restore_ms = t_restore.elapsed().as_millis();
     println!(
         "5 TiB Chunked Capsule Telemetry:\n  hydrate_ms={hydrate_ms}\n  publish1_ms={publish1_ms}\n  deltas_and_compact_ms={deltas_and_compact_ms}\n  restore_ms={restore_ms}\n  base_segments_initial={}\n  root_capsule_bytes={}\n  delta_compressed_bytes={}\n  compacted_base_segments={}\n  total_disk_bytes={}\n  deleted_retired_shards={}",

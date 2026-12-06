@@ -900,7 +900,7 @@ mod tests {
             host_directory: host_directory.clone(),
             segments: vec![dummy_seg.clone()],
         };
-        valid_root.validate(&header).unwrap();
+        valid_root.validate(&header, false).unwrap();
 
         let mut oversized_hints = raw_hints;
         oversized_hints.truncate(MAX_PEER_ADDRESS_HINTS + 1);
@@ -913,7 +913,7 @@ mod tests {
             host_directory,
             segments: vec![dummy_seg],
         };
-        let err = invalid_root.validate(&header).unwrap_err();
+        let err = invalid_root.validate(&header, false).unwrap_err();
         assert!(err.to_string().contains("Excessive address hints"));
     }
 }

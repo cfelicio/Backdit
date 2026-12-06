@@ -498,6 +498,66 @@ impl<T: Transport> Transport for IpFamilyGuardTransport<T> {
     }
 }
 
+/// Outer transport dial guard enforcing [`crate::network::relay_addr::DialPolicy`] across ALL
+/// Swarm dials — including Kademlia internal routing dials, DCUtR, Identify, and cached reconnects.
+///
+/// Rejects unroutable IP-family hops and outbound `/p2p-circuit/p2p/<target>` dials to peers in
+/// DCUtR backoff or marked cross-family incompatible in 0ms without touching any socket.
+/// `listen_on` is always passed through untouched so relay reservations are never blocked.
+pub struct DialPolicyGuardTransport<T> {
+    inner: T,
+    policy: std::sync::Arc<crate::network::relay_addr::DialPolicy>,
+}
+
+impl<T> DialPolicyGuardTransport<T> {
+    pub fn new(inner: T, policy: std::sync::Arc<crate::network::relay_addr::DialPolicy>) -> Self {
+        Self { inner, policy }
+    }
+}
+
+impl<T: Transport> Transport for DialPolicyGuardTransport<T> {
+    type Output = T::Output;
+    type Error = T::Error;
+    type ListenerUpgrade = T::ListenerUpgrade;
+    type Dial = T::Dial;
+
+    fn listen_on(
+        &mut self,
+        id: ListenerId,
+        addr: Multiaddr,
+    ) -> Result<(), TransportError<Self::Error>> {
+        self.inner.listen_on(id, addr)
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(
+        &mut self,
+        addr: Multiaddr,
+        opts: TransportDialOpts,
+    ) -> Result<Self::Dial, TransportError<Self::Error>> {
+        if self.policy.should_block_dial(&addr, Instant::now()) {
+            tracing::trace!(
+                addr = %addr,
+                "DialPolicyGuardTransport blocked dial (unroutable family, DCUtR backoff, or cross-family circuit)"
+            );
+            return Err(TransportError::MultiaddrNotSupported(addr));
+        }
+        self.inner.dial(addr, opts)
+    }
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        // SAFETY: structural projection to pinned `inner` field; `DialPolicyGuardTransport` is not `Drop`.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+        inner.poll(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,5 +773,162 @@ mod tests {
             Ok(_) => panic!("IPv6-only guard transport must reject global /ip4/ dial"),
         };
         assert!(matches!(err, TransportError::MultiaddrNotSupported(a) if a == v4_global));
+    }
+
+    #[test]
+    fn dial_policy_guard_blocks_backed_off_and_cross_family_circuit_dials_outside_placement_routes()
+    {
+        use crate::network::relay_addr::DialPolicy;
+        use libp2p::core::transport::MemoryTransport;
+        use libp2p::identity::Keypair;
+
+        static V4_ONLY_POLICY_GATE: OnceLock<IpFamilyGate> = OnceLock::new();
+        let gate = V4_ONLY_POLICY_GATE.get_or_init(|| IpFamilyGate::with_capabilities(true, false));
+        let policy = DialPolicy::with_gate(gate);
+        let mut transport =
+            DialPolicyGuardTransport::new(MemoryTransport::default(), policy.clone());
+
+        let relay = Keypair::generate_ed25519().public().to_peer_id();
+        let target = Keypair::generate_ed25519().public().to_peer_id();
+        let circuit_dial: Multiaddr =
+            format!("/ip4/198.51.100.1/tcp/9010/p2p/{relay}/p2p-circuit/p2p/{target}")
+                .parse()
+                .unwrap();
+        let reservation_listen: Multiaddr =
+            format!("/ip4/198.51.100.1/tcp/9010/p2p/{relay}/p2p-circuit")
+                .parse()
+                .unwrap();
+
+        let dial_opts = TransportDialOpts {
+            role: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        };
+
+        // 1. Before backoff, DialPolicy does NOT block the circuit dial.
+        assert!(!policy.should_block_dial(&circuit_dial, Instant::now()));
+
+        // 2. After DCUtR failure, DialPolicyGuardTransport blocks the circuit dial in 0ms
+        //    (closing the Kademlia ToSwarm::Dial bypass), while relay listen_on is unaffected.
+        policy.record_dcutr_failure(target, Instant::now());
+        assert!(policy.should_block_dial(&circuit_dial, Instant::now()));
+        assert!(!policy.should_block_dial(&reservation_listen, Instant::now()));
+        let err = match transport.dial(circuit_dial.clone(), dial_opts) {
+            Err(e) => e,
+            Ok(_) => panic!("backed-off circuit dial must be rejected"),
+        };
+        assert!(matches!(err, TransportError::MultiaddrNotSupported(a) if a == circuit_dial));
+
+        // 3. Clearing backoff re-allows the circuit dial.
+        policy.clear_peer(&target);
+        assert!(!policy.should_block_dial(&circuit_dial, Instant::now()));
+
+        // 4. Marking peer cross-family incompatible (IPv6-only direct addr on IPv4-only host)
+        //    also blocks outbound /p2p-circuit dials at the transport layer.
+        let v6_only_addrs: Vec<Multiaddr> =
+            vec!["/ip6/2600:1900::7/udp/9010/quic-v1".parse().unwrap()];
+        policy.note_peer_addrs(target, &v6_only_addrs);
+        assert!(policy.should_block_dial(&circuit_dial, Instant::now()));
+        let err = match transport.dial(circuit_dial.clone(), dial_opts) {
+            Err(e) => e,
+            Ok(_) => panic!("cross-family circuit dial must be rejected"),
+        };
+        assert!(matches!(err, TransportError::MultiaddrNotSupported(a) if a == circuit_dial));
+    }
+
+    #[tokio::test]
+    async fn dns_wrapped_ip_family_guard_skips_unroutable_resolved_record_and_dials_routable() {
+        // Verify that placing `IpFamilyGuardTransport` *underneath* DNS causes resolved
+        // unroutable family records to be rejected in 0ms before touching the inner transport,
+        // while the routable family record reaches the inner transport cleanly.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingTransport {
+            dialed: std::sync::Arc<Mutex<Vec<Multiaddr>>>,
+            calls: std::sync::Arc<AtomicUsize>,
+        }
+
+        impl Transport for RecordingTransport {
+            type Output = ();
+            type Error = io::Error;
+            type ListenerUpgrade = futures::future::Pending<Result<(), io::Error>>;
+            type Dial = futures::future::Ready<Result<(), io::Error>>;
+
+            fn listen_on(
+                &mut self,
+                _: ListenerId,
+                addr: Multiaddr,
+            ) -> Result<(), TransportError<Self::Error>> {
+                Err(TransportError::MultiaddrNotSupported(addr))
+            }
+
+            fn remove_listener(&mut self, _: ListenerId) -> bool {
+                false
+            }
+
+            fn dial(
+                &mut self,
+                addr: Multiaddr,
+                _: TransportDialOpts,
+            ) -> Result<Self::Dial, TransportError<Self::Error>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.dialed.lock().unwrap().push(addr);
+                Ok(futures::future::ready(Ok(())))
+            }
+
+            fn poll(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+                Poll::Pending
+            }
+        }
+
+        static V4_ONLY_DNS_GATE: OnceLock<IpFamilyGate> = OnceLock::new();
+        let gate = V4_ONLY_DNS_GATE.get_or_init(|| IpFamilyGate::with_capabilities(true, false));
+        let dialed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut guarded = IpFamilyGuardTransport::with_gate(
+            RecordingTransport {
+                dialed: dialed.clone(),
+                calls: calls.clone(),
+            },
+            gate,
+        );
+
+        let dial_opts = TransportDialOpts {
+            role: libp2p::core::Endpoint::Dialer,
+            port_use: libp2p::core::transport::PortUse::Reuse,
+        };
+
+        // Simulate libp2p-dns iterating over resolved [AAAA, A] records in order:
+        let resolved_records: Vec<Multiaddr> = vec![
+            "/ip6/2600:1900::7/udp/9010/quic-v1".parse().unwrap(),
+            "/ip4/198.51.100.7/udp/9010/quic-v1".parse().unwrap(),
+        ];
+        let mut succeeded = false;
+        for addr in resolved_records {
+            match guarded.dial(addr, dial_opts) {
+                Ok(fut) => {
+                    fut.await.unwrap();
+                    succeeded = true;
+                    break;
+                }
+                Err(TransportError::MultiaddrNotSupported(_)) => {
+                    // libp2p-dns immediately skips MultiaddrNotSupported without touching OS sockets.
+                    continue;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(succeeded);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *dialed.lock().unwrap(),
+            vec![
+                "/ip4/198.51.100.7/udp/9010/quic-v1"
+                    .parse::<Multiaddr>()
+                    .unwrap()
+            ]
+        );
     }
 }

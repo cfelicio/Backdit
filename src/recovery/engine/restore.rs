@@ -2,7 +2,7 @@ use super::*;
 use crate::recovery::capsule::{RecoveryCapsuleHeader, RecoveryCapsulePayload};
 use crate::recovery::segment::{
     CapsuleHostDirEntry, CapsuleSegmentRef, RecoveryRootBody, SegmentPayload,
-    merge_segments_to_payload, unseal_root_capsule_with_options, unseal_segment,
+    merge_segments_to_payload, unseal_root_capsule, unseal_segment,
 };
 use discover::{
     DiscoveredRecoveryCapsule, poll_valid_capsule_replicas, summarize_discovered_replicas,
@@ -111,47 +111,13 @@ async fn recover_single_segment(
 }
 
 /// Discovers, validates, reconstructs all segments (`buffer_unordered(4)`), merges deltas,
-/// and atomically hydrates a clean machine's `MetadataDb`.
+/// and atomically hydrates a clean machine's `MetadataDb`, returning the discovery summary
+/// from the single DHT query pass.
 ///
 /// Fails closed if all replicas advertising the highest verified `(sequence, created_at,
 /// ciphertext_hash)` fail `GetCapsule`, or if the winning sequence is older than the local
-/// `MetadataDb` sequence floor. Use [`restore_clean_machine_with_options`] with
-/// `allow_stale = true` to explicitly override rollback protection.
+/// `MetadataDb` sequence floor (unless `options.allow_stale` is explicitly set).
 pub async fn restore_clean_machine(
-    identity: &IdentityBundle,
-    metadata: &MetadataDb,
-    network: &NetworkHandle,
-    known_hosts: Option<&[PeerId]>,
-) -> Result<(RecoveryCapsuleHeader, RecoveryCapsulePayload), RecoveryError> {
-    restore_clean_machine_with_options(identity, metadata, network, known_hosts, false).await
-}
-
-/// Variant of [`restore_clean_machine`] with an explicit opt-in `allow_stale` override
-/// for deliberate stale-capsule hydration after total loss of the newest replicas.
-pub async fn restore_clean_machine_with_options(
-    identity: &IdentityBundle,
-    metadata: &MetadataDb,
-    network: &NetworkHandle,
-    known_hosts: Option<&[PeerId]>,
-    allow_stale: bool,
-) -> Result<(RecoveryCapsuleHeader, RecoveryCapsulePayload), RecoveryError> {
-    let (header, payload, _) = restore_clean_machine_with_config(
-        identity,
-        metadata,
-        network,
-        known_hosts,
-        RecoveryRestoreOptions {
-            allow_stale,
-            ..RecoveryRestoreOptions::default()
-        },
-    )
-    .await?;
-    Ok((header, payload))
-}
-
-/// Full-featured variant of [`restore_clean_machine`] accepting [`RecoveryRestoreOptions`]
-/// and returning the discovery summary from the single DHT query pass.
-pub async fn restore_clean_machine_with_config(
     identity: &IdentityBundle,
     metadata: &MetadataDb,
     network: &NetworkHandle,
@@ -244,7 +210,7 @@ pub async fn restore_clean_machine_with_config(
         let payload_owned = get_resp.payload.clone();
         let acct_owned = account.clone();
         let unseal_res = tokio::task::spawn_blocking(move || {
-            unseal_root_capsule_with_options(
+            unseal_root_capsule(
                 &hdr_owned,
                 &payload_owned,
                 &acct_owned,

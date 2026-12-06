@@ -295,6 +295,7 @@ async fn run_owned_node_with_tray(
         let bundle = bundle.clone();
         let stop = cancel.clone();
         let marker = config.storage.data_dir.join(".needs_cloud_header_sync");
+        let allow_degraded_hosts = config.network.allows_degraded_hosts();
         tasks.spawn(async move {
             let mut backoff = Duration::from_secs(5);
             if !marker.exists() || !ready_after(&stop, Duration::from_secs(3)).await {
@@ -328,10 +329,14 @@ async fn run_owned_node_with_tray(
                     &db,
                     &handle,
                     None,
+                    backdit::recovery::RecoveryRestoreOptions {
+                        allow_degraded_hosts,
+                        ..backdit::recovery::RecoveryRestoreOptions::default()
+                    },
                 )
                 .await
                 {
-                    Ok((_header, payload)) => {
+                    Ok((_header, payload, _summary)) => {
                         let _ = std::fs::remove_file(&marker);
                         tracing::info!(
                             files = payload.files.len(),

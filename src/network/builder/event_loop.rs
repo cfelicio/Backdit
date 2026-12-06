@@ -131,7 +131,9 @@ pub(in crate::network) async fn run_network_loop_with_options(
             .map_err(|_| NetworkError::Protocol("Placement stream registration failed".into()))?;
     let mut placement_incoming = placements.streams.take_incoming();
     let mut placement_expiry = tokio::time::interval(Duration::from_secs(5));
-    let mut routes = crate::network::placement_routes::PlacementRoutes::default();
+    let dial_policy = swarm.behaviour().keep_alive.dial_policy().clone();
+    let mut routes =
+        crate::network::placement_routes::PlacementRoutes::with_dial_policy(dial_policy.clone());
     let mut route_expiry = tokio::time::interval(Duration::from_secs(1));
     // Network settings are immutable during this runtime; updates require restart.
     let config = runtime_config.active().network;
@@ -219,7 +221,8 @@ pub(in crate::network) async fn run_network_loop_with_options(
         .any(|a| crate::network::address_hygiene::is_routable_external_addr(&a));
     let mut nat_hysteresis =
         crate::network::events::NatHysteresis::new(config.profile, has_explicit_routable_external)
-            .with_listen_port(config.port);
+            .with_listen_port(config.port)
+            .with_dial_policy(dial_policy);
     let mut loopback_conns: std::collections::HashMap<
         PeerId,
         HashSet<libp2p::swarm::ConnectionId>,
@@ -1030,6 +1033,13 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     if !nat_hysteresis.is_bootstrap()
                         && new_nat == crate::network::events::EffectiveNatStatus::Private
                     {
+                        if swarm
+                            .behaviour_mut()
+                            .relay_server
+                            .set_public_enabled(false)
+                        {
+                            info!("Node is PRIVATE: disabled community Circuit Relay v2 server");
+                        }
                         headroom.set_nat_private(true);
                         try_reserve_relay(
                             &mut swarm,
@@ -1039,6 +1049,11 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             relay_policy!(),
                         );
                     } else if new_nat == crate::network::events::EffectiveNatStatus::Public {
+                        if swarm.behaviour_mut().relay_server.set_public_enabled(true) {
+                            info!(
+                                "Node is PUBLIC: enabled signaling-only community Circuit Relay v2 server (60s / 128 KiB)"
+                            );
+                        }
                         headroom.set_nat_private(false);
                     }
                     continue;
