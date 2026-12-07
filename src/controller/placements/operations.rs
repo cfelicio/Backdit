@@ -376,12 +376,18 @@ impl OwnerTransfers {
             return Ok(Vec::new());
         }
         let now = crate::common::time::unix_timestamp()?;
+        let max_updated = batch
+            .iter()
+            .map(|(j, _, _)| j.updated_at)
+            .max()
+            .unwrap_or(0);
+        let clamped_now = now.max(max_updated);
         self.disk(move |db| {
             let prepared: Vec<_> = batch
                 .into_iter()
                 .map(|(j, s, rows)| (j.id, j.revision, s, rows))
                 .collect();
-            db.advance_journals_batch(&prepared, now)
+            db.advance_journals_batch(&prepared, clamped_now)
         })
         .await
     }

@@ -60,7 +60,7 @@ impl GarbageCollector {
             };
             let _ = self.hosted_store.delete_for_owner(id, owner).await;
             let _ = self.hosted_store.confirm_absent_durable(id).await;
-            self.db.finish_hosted_eviction(&pending)?;
+            self.db.finish_hosted_eviction(&pending, now)?;
             reclaimed_shards += 1;
             evicted_owners.insert(owner);
         }
@@ -174,7 +174,7 @@ impl GarbageCollector {
             };
             let _ = self.hosted_store.delete_for_owner(id, owner).await;
             let _ = self.hosted_store.confirm_absent_durable(id).await;
-            self.db.finish_hosted_eviction(&pending)?;
+            self.db.finish_hosted_eviction(&pending, now)?;
 
             reclaimed_shards += 1;
             reclaimed_bytes = reclaimed_bytes.saturating_add(pending.receipt.sealed_size);
@@ -201,7 +201,7 @@ impl GarbageCollector {
                 };
                 let _ = self.hosted_store.delete_for_owner(id, owner).await;
                 let _ = self.hosted_store.confirm_absent_durable(id).await;
-                self.db.finish_hosted_eviction(&pending)?;
+                self.db.finish_hosted_eviction(&pending, now)?;
 
                 reclaimed_shards += 1;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(pending.receipt.sealed_size);
@@ -382,7 +382,7 @@ impl GarbageCollector {
                 };
                 let _ = self.hosted_store.delete_for_owner(id, owner).await;
                 let _ = self.hosted_store.confirm_absent_durable(id).await;
-                self.db.finish_hosted_eviction(&pending)?;
+                self.db.finish_hosted_eviction(&pending, now)?;
 
                 remaining_hosted = remaining_hosted.saturating_sub(pending.receipt.sealed_size);
                 trimmed_bytes = trimmed_bytes.saturating_add(pending.receipt.sealed_size);
@@ -535,7 +535,7 @@ impl GarbageCollector {
             };
             let _ = self.hosted_store.delete_for_owner(id, owner).await;
             let _ = self.hosted_store.confirm_absent_durable(id).await;
-            self.db.finish_hosted_eviction(&pending)?;
+            self.db.finish_hosted_eviction(&pending, now)?;
 
             reclaimed_shards += 1;
             reclaimed_bytes = reclaimed_bytes.saturating_add(pending.receipt.sealed_size);

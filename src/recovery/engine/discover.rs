@@ -273,8 +273,8 @@ pub(super) fn summarize_discovered_replicas(
         .collect();
     let equivocating_hashes: HashSet<[u8; 32]> = valid_replicas
         .iter()
-        .filter(|(_, h)| h.sequence == winner.sequence && h.created_at == winner.created_at)
-        .map(|(_, h)| h.ciphertext_hash)
+        .filter(|(_, h)| h.sequence == winner.sequence)
+        .map(|(_, h)| h.canonical_hash())
         .collect();
     let equivocation_detected = equivocating_hashes.len() > 1;
     if equivocation_detected {
@@ -282,8 +282,8 @@ pub(super) fn summarize_discovered_replicas(
             sequence = winner.sequence,
             created_at = winner.created_at,
             distinct_hashes = equivocating_hashes.len(),
-            winning_hash = %hex::encode(winner.ciphertext_hash),
-            "Recovery Capsule equivocation detected: multiple valid signed capsules share winning (sequence, created_at)"
+            winning_hash = %hex::encode(winner.canonical_hash()),
+            "Recovery Capsule equivocation detected: multiple valid signed capsules share winning sequence"
         );
     }
     Some(DiscoveredRecoveryCapsule {
@@ -305,4 +305,79 @@ pub async fn discover_recovery_capsule(
 ) -> Result<DiscoveredRecoveryCapsule, RecoveryError> {
     let valid_replicas = poll_valid_capsule_replicas(identity, network, None, known_hosts).await?;
     summarize_discovered_replicas(&valid_replicas).ok_or(RecoveryError::CapsuleResolutionFailed)
+}
+
+#[cfg(test)]
+mod discover_tests {
+    use super::*;
+    use crate::account::AccountKeys;
+    use crate::recovery::capsule::{
+        CAPSULE_MAGIC, CAPSULE_SUBTYPE_ROOT, CAPSULE_VERSION, RecoveryCapsuleHeader,
+        compute_capsule_locator,
+    };
+
+    #[test]
+    fn summarize_discovered_replicas_detects_same_sequence_different_created_at_equivocation() {
+        let keys = AccountKeys::from_mnemonic(
+            &bip39::Mnemonic::parse(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let host_a = AccountKeys::from_mnemonic(
+            &bip39::Mnemonic::parse(
+                "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let locator = compute_capsule_locator(&keys);
+        let make_header = |created_at: u64, byte: u8| -> RecoveryCapsuleHeader {
+            let mut h = RecoveryCapsuleHeader {
+                magic: CAPSULE_MAGIC,
+                version: CAPSULE_VERSION,
+                subtype: CAPSULE_SUBTYPE_ROOT,
+                owner_account_id: keys.account_id(),
+                locator,
+                sequence: 100,
+                created_at,
+                prev_sequence: 0,
+                prev_capsule_hash: [0u8; 32],
+                nonce: [byte; 24],
+                ciphertext_len: 128,
+                ciphertext_hash: [byte; 32],
+                signature: [0u8; 64],
+            };
+            let sig = keys.sign(&h.signing_message()).unwrap();
+            h.signature.copy_from_slice(&sig);
+            h
+        };
+        let hdr_a = make_header(1_700_000_000, 0x11);
+        let hdr_b = make_header(1_700_000_005, 0x22);
+        let mut replicas = vec![
+            (
+                ClientSession {
+                    peer: PeerId::random(),
+                    host: keys.account_id(),
+                    session: [1u8; 32],
+                },
+                hdr_b,
+            ),
+            (
+                ClientSession {
+                    peer: PeerId::random(),
+                    host: host_a.account_id(),
+                    session: [2u8; 32],
+                },
+                hdr_a,
+            ),
+        ];
+        let summary = summarize_discovered_replicas(&replicas).unwrap();
+        assert!(summary.equivocation_detected);
+        assert_eq!(summary.capsule_sequence, 100);
+        replicas.pop();
+        let no_equiv = summarize_discovered_replicas(&replicas).unwrap();
+        assert!(!no_equiv.equivocation_detected);
+    }
 }

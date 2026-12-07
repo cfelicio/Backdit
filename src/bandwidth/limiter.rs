@@ -60,35 +60,44 @@ impl TokenBucketRateLimiter {
     /// Dynamically updates the rate limit without requiring node restart.
     pub async fn update_rate(&self, bytes_per_sec: Option<u64>) {
         let rate = bytes_per_sec.unwrap_or(0);
-        self.rate_bytes_per_sec.store(rate, Ordering::Relaxed);
+        let prev_rate = self.rate_bytes_per_sec.swap(rate, Ordering::Relaxed);
 
         let mut state = self.state.lock().await;
+        let now = Instant::now();
+        if prev_rate > 0 {
+            let elapsed = now.duration_since(state.last_refill).as_secs_f64();
+            state.tokens = (state.tokens + elapsed * (prev_rate as f64)).min(state.burst_capacity);
+        }
+        state.last_refill = now;
         let burst = if rate > 0 {
             (rate as f64).clamp(MIN_BURST_CAPACITY_BYTES, MAX_BURST_CAPACITY_BYTES)
         } else {
             0.0
         };
         state.burst_capacity = burst;
-        state.tokens = state.tokens.min(burst);
-        state.last_refill = Instant::now();
+        state.tokens = if rate > 0 {
+            state.tokens.min(burst)
+        } else {
+            0.0
+        };
     }
 
     /// Acquires tokens for `total_bytes` adhering to Guardrail 1:
     /// - Slices large acquisitions into sub-chunks of at most 64 KiB.
     /// - Paces transfer smoothly without deadlock even if total_bytes > burst_capacity.
+    /// - Reserves token debt across concurrent callers so aggregate throughput stays <= 1x rate.
     pub async fn acquire(&self, total_bytes: usize) {
         if total_bytes == 0 {
             return;
         }
 
-        let rate = self.rate_bytes_per_sec.load(Ordering::Relaxed);
-        if rate == 0 {
-            return; // Unlimited
-        }
-        let rate_f64 = rate as f64;
-
         let mut remaining = total_bytes;
         while remaining > 0 {
+            let rate = self.rate_bytes_per_sec.load(Ordering::Relaxed);
+            if rate == 0 {
+                return; // Unlimited
+            }
+            let rate_f64 = rate as f64;
             let chunk = remaining.min(MAX_CHUNK_SIZE_BYTES);
 
             let sleep_duration = {
@@ -98,13 +107,11 @@ impl TokenBucketRateLimiter {
                 state.tokens = (state.tokens + elapsed * rate_f64).min(state.burst_capacity);
                 state.last_refill = now;
 
-                if state.tokens >= chunk as f64 {
-                    state.tokens -= chunk as f64;
+                state.tokens -= chunk as f64;
+                if state.tokens >= 0.0 {
                     Duration::ZERO
                 } else {
-                    let needed = chunk as f64 - state.tokens;
-                    state.tokens = 0.0;
-                    Duration::from_secs_f64(needed / rate_f64)
+                    Duration::from_secs_f64((-state.tokens) / rate_f64)
                 }
             };
 
@@ -151,5 +158,41 @@ mod tests {
 
         limiter.update_rate(Some(2 * 1024 * 1024)).await;
         assert_eq!(limiter.rate_bytes_per_sec(), Some(2 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn concurrent_acquires_respect_aggregate_rate_and_update_rate_preserves_idle_tokens() {
+        // 256 KiB/s rate limiter: drain initial burst first, then run 4 concurrent 64 KiB
+        // acquires (256 KiB total). Aggregate duration must be >= ~700ms (not ~250ms).
+        let limiter = std::sync::Arc::new(TokenBucketRateLimiter::new(Some(256 * 1024)));
+        limiter.acquire(256 * 1024).await; // drain initial burst
+
+        let start = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let l = limiter.clone();
+            handles.push(tokio::spawn(async move {
+                l.acquire(64 * 1024).await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert!(
+            start.elapsed() >= Duration::from_millis(700),
+            "4 concurrent 64 KiB acquires at 256 KiB/s finished too fast: {:?}",
+            start.elapsed()
+        );
+
+        // Idle accrual must survive an update_rate() call with the same rate.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        limiter.update_rate(Some(256 * 1024)).await;
+        let burst_start = Instant::now();
+        limiter.acquire(64 * 1024).await;
+        assert!(
+            burst_start.elapsed() < Duration::from_millis(120),
+            "update_rate discarded idle tokens; acquire slept {:?}",
+            burst_start.elapsed()
+        );
     }
 }

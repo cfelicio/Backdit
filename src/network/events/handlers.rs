@@ -898,10 +898,25 @@ pub(super) fn handle_autonat_v2_event(
             );
         }
         Err(error) => {
-            // If a previously confirmed direct address failed dial-back, drop it from `confirmed`
-            // so persistent failures can demote cleanly to PRIVATE.
-            ctx.nat_hysteresis.note_expired(&tested_addr);
-            if ctx.nat_hysteresis.on_probe_failure(server) {
+            // Distinguish transient client/server transport errors from actual dial-back refusals.
+            let err_dbg = format!("{error:?}");
+            let is_transport_error = err_dbg.contains("Io(")
+                || err_dbg.contains("UnsupportedProtocols")
+                || err_dbg.contains("ConnectionClosed")
+                || err_dbg.contains("OutboundUpgradeError")
+                || err_dbg.contains("NoServer");
+            if is_transport_error {
+                trace!(
+                    server = %server,
+                    tested_addr = %tested_addr,
+                    error = ?error,
+                    "Ignoring non-dial-back AutoNAT v2 transport error"
+                );
+                return;
+            }
+            // Drop `tested_addr` if it was confirmed, and only count toward PUBLIC -> PRIVATE
+            // demotion when no other confirmed direct addresses remain.
+            if ctx.nat_hysteresis.on_v2_probe_failure(server, &tested_addr) {
                 info!(
                     server = %server,
                     tested_addr = %tested_addr,

@@ -28,7 +28,7 @@ fn test_identity(seed: u8, now: u64) -> IdentityBundle {
 
 #[test]
 fn schema_v3_rejects_old_schema_v2_database_with_alpha_reset_message() {
-    assert_eq!(METADATA_SCHEMA_VERSION, 4);
+    assert_eq!(METADATA_SCHEMA_VERSION, 5);
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("metadata.redb");
 
@@ -55,8 +55,8 @@ fn schema_v3_rejects_old_schema_v2_database_with_alpha_reset_message() {
         "expected UnsupportedSchema error, got: {err:?}"
     );
     assert!(
-        msg.contains("v0.1.18") && msg.contains("expected schema 4") && msg.contains("Some(2)"),
-        "expected actionable v0.1.18 alpha-reset message, got: {msg}"
+        msg.contains("v0.1.19") && msg.contains("expected schema 5") && msg.contains("Some(2)"),
+        "expected actionable v0.1.19 alpha-reset message, got: {msg}"
     );
 }
 

@@ -727,3 +727,52 @@ async fn delete_for_owner_rejects_symlinked_bucket_even_for_corrupt_object() {
 
     workers.shutdown(Duration::from_secs(5)).await.unwrap();
 }
+
+#[tokio::test]
+async fn store_capsule_supersession_succeeds_on_nearly_full_host_when_net_growth_is_zero() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("hosted");
+    let mut c = BackditConfig::default();
+    c.storage.max_capacity_gb = 1;
+    let cfg = Arc::new(
+        crate::runtime_config::RuntimeConfig::new(c, &dir.path().join("config.toml")).unwrap(),
+    );
+    let workers = WorkerSet::new(CancellationToken::new());
+    let store = HostedObjectStore::open(root, cfg, workers.clone())
+        .await
+        .unwrap();
+    let account = crate::account::AccountKeys::from_mnemonic(
+        &bip39::Mnemonic::parse(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let locator = crate::recovery::capsule::compute_capsule_locator(&account);
+    let cap1 = RecoveryCapsule::seal(
+        &crate::recovery::capsule::RecoveryCapsulePayload::empty(),
+        &account,
+        1,
+    )
+    .unwrap();
+    store.store_capsule(locator, cap1).await.unwrap();
+
+    // Simulate a completely full host (remaining available_bytes == 0).
+    {
+        let mut inv = store.inner.inventory.lock().unwrap();
+        inv.bytes = store.inner.config.active().storage.usable_capacity_bytes();
+    }
+    let cap2 = RecoveryCapsule::seal(
+        &crate::recovery::capsule::RecoveryCapsulePayload::empty(),
+        &account,
+        2,
+    )
+    .unwrap();
+    store
+        .store_capsule(locator, cap2)
+        .await
+        .expect("equal-size capsule supersession must succeed even when usable quota is full");
+
+    workers.shutdown(Duration::from_secs(5)).await.unwrap();
+}

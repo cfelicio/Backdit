@@ -29,6 +29,21 @@ fn invalid(message: &str) -> MetadataError {
     MetadataError::InvalidRecord(message.into())
 }
 
+pub(crate) fn pending_backup_intent_key(file: Uuid, version: Uuid) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(file.as_bytes());
+    key[16..32].copy_from_slice(version.as_bytes());
+    key
+}
+
+fn pending_backup_intent_bounds(file: Uuid) -> ([u8; 32], [u8; 32]) {
+    let mut low = [0u8; 32];
+    let mut high = [255u8; 32];
+    low[..16].copy_from_slice(file.as_bytes());
+    high[..16].copy_from_slice(file.as_bytes());
+    (low, high)
+}
+
 impl MetadataDb {
     pub fn delete_journal_for_placement(
         &self,
@@ -91,20 +106,44 @@ impl MetadataDb {
         {
             let mut intents = transaction.open_table(TABLE_BACKUP_INTENTS)?;
             let mut transfers = transaction.open_table(TABLE_TRANSFERS)?;
-            let intent_exists = intents.get(intent.file_id.as_bytes().as_slice())?.is_some();
-            if intent_exists {
+            let existing_file: Option<FileManifest> = {
                 let files = transaction.open_table(TABLE_FILES)?;
-                if files.get(intent.file_id.as_bytes().as_slice())?.is_none() {
-                    return Err(invalid("backup intent already exists"));
+                files
+                    .get(intent.file_id.as_bytes().as_slice())?
+                    .map(|v| deserialize(v.value()))
+                    .transpose()?
+            };
+            let intent_exists = intents.get(intent.file_id.as_bytes().as_slice())?.is_some();
+            if let Some(ref existing) = existing_file {
+                if matches!(
+                    existing.storage,
+                    FileStorage::Packed { .. } | FileStorage::PackData
+                ) {
+                    return Err(invalid("cannot overwrite packed or pack-data files"));
                 }
+                let (low, high) = pending_backup_intent_bounds(intent.file_id);
+                if intents
+                    .range(low.as_slice()..=high.as_slice())?
+                    .next()
+                    .is_some()
+                {
+                    return Err(invalid("overwrite backup intent already in progress"));
+                }
+            } else if intent_exists {
+                return Err(invalid("backup intent already exists"));
             }
             if transfers.get(transfer.id.as_bytes().as_slice())?.is_some() {
                 return Err(invalid("backup intent or transfer already exists"));
             }
-            intents.insert(
-                intent.file_id.as_bytes().as_slice(),
-                serialize(intent)?.as_slice(),
-            )?;
+            if existing_file.is_some() {
+                let pending_key = pending_backup_intent_key(intent.file_id, intent.file_version_id);
+                intents.insert(pending_key.as_slice(), serialize(intent)?.as_slice())?;
+            } else {
+                intents.insert(
+                    intent.file_id.as_bytes().as_slice(),
+                    serialize(intent)?.as_slice(),
+                )?;
+            }
             transfers.insert(
                 transfer.id.as_bytes().as_slice(),
                 serialize(transfer)?.as_slice(),
@@ -127,6 +166,55 @@ impl MetadataDb {
             }
         }
         Ok(intent)
+    }
+
+    /// Return any staged in-progress overwrite `BackupIntent` for `file`, leaving the
+    /// committed `V1` intent untouched at `TABLE_BACKUP_INTENTS[file_id]`.
+    pub fn get_pending_backup_intent(
+        &self,
+        file: Uuid,
+    ) -> Result<Option<BackupIntent>, MetadataError> {
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(TABLE_BACKUP_INTENTS)?;
+        let (low, high) = pending_backup_intent_bounds(file);
+        for entry in table.range(low.as_slice()..=high.as_slice())? {
+            let (key, value) = entry?;
+            if key.value().len() != 32 {
+                continue;
+            }
+            let intent: BackupIntent = deserialize(value.value())?;
+            intent.validate()?;
+            if intent.file_id != file {
+                return Err(invalid("pending backup intent key mismatch"));
+            }
+            return Ok(Some(intent));
+        }
+        Ok(None)
+    }
+
+    /// Remove a staged in-progress overwrite `BackupIntent` and its stripe-hash/fingerprint keys.
+    pub fn clear_pending_backup_intent(
+        &self,
+        file: Uuid,
+        version: Uuid,
+        chunks: u32,
+    ) -> Result<(), MetadataError> {
+        let mut transaction = self.begin_write_critical()?;
+        transaction.set_durability(Durability::Immediate)?;
+        {
+            let mut intents = transaction.open_table(TABLE_BACKUP_INTENTS)?;
+            let key = pending_backup_intent_key(file, version);
+            intents.remove(key.as_slice())?;
+            let mut stripe_hashes = transaction.open_table(TABLE_BACKUP_STRIPE_HASHES)?;
+            let fp_key = backup_fingerprint_key(file, version);
+            stripe_hashes.remove(fp_key.as_slice())?;
+            for chunk in 0..chunks {
+                let sh_key = backup_stripe_hash_key(file, version, chunk);
+                stripe_hashes.remove(sh_key.as_slice())?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Enumerate all committed owner placements indexed in `TABLE_PLACEMENT_INDEX`
@@ -264,9 +352,12 @@ impl MetadataDb {
         hashes: &[[u8; 32]],
         data_len: usize,
     ) -> Result<(), MetadataError> {
-        let intent = self
-            .get_backup_intent(file)?
-            .ok_or_else(|| invalid("backup intent is missing"))?;
+        let intent = match self.get_pending_backup_intent(file)? {
+            Some(pending) => pending,
+            None => self
+                .get_backup_intent(file)?
+                .ok_or_else(|| invalid("backup intent is missing"))?,
+        };
         if chunk as u64 >= intent.profile.stripe_count(intent.source_size)? as u64
             || hashes.len() != crate::config::TOTAL_SHARDS
             || data_len == 0
@@ -294,9 +385,23 @@ impl MetadataDb {
         transfer: &TransferProgress,
         members: Option<&[FileManifest]>,
     ) -> Result<(), MetadataError> {
-        let mut intent = self
-            .get_backup_intent(manifest.id)?
-            .ok_or_else(|| invalid("backup intent is missing"))?;
+        let _ = self.finish_backup_with_pack_returning_superseded(manifest, transfer, members)?;
+        Ok(())
+    }
+    pub fn finish_backup_with_pack_returning_superseded(
+        &self,
+        manifest: &FileManifest,
+        transfer: &TransferProgress,
+        members: Option<&[FileManifest]>,
+    ) -> Result<Option<BackupIntent>, MetadataError> {
+        let pending_intent = self.get_pending_backup_intent(manifest.id)?;
+        let is_overwrite = pending_intent.is_some();
+        let mut intent = match pending_intent {
+            Some(pending) => pending,
+            None => self
+                .get_backup_intent(manifest.id)?
+                .ok_or_else(|| invalid("backup intent is missing"))?,
+        };
         let hash_matches = if intent.source_hash == [0u8; 32] {
             transfer.content_hash == Some(manifest.content_hash)
         } else {
@@ -356,7 +461,7 @@ impl MetadataDb {
                 ));
             }
         }
-        let old_main: Option<FileManifest> = {
+        let (old_main, superseded_intent): (Option<FileManifest>, Option<BackupIntent>) = {
             let mut files_table = transaction.open_table(TABLE_FILES)?;
             let old = files_table
                 .get(manifest.id.as_bytes().as_slice())?
@@ -366,12 +471,27 @@ impl MetadataDb {
                 manifest.id.as_bytes().as_slice(),
                 serialize(manifest)?.as_slice(),
             )?;
+            let mut intents_table = transaction.open_table(TABLE_BACKUP_INTENTS)?;
+            let prior_intent = if is_overwrite {
+                intents_table
+                    .get(intent.file_id.as_bytes().as_slice())?
+                    .map(|v| deserialize::<BackupIntent>(v.value()))
+                    .transpose()?
+            } else {
+                None
+            };
             if intent.source_hash == [0u8; 32] {
                 intent.source_hash = manifest.content_hash;
-                transaction.open_table(TABLE_BACKUP_INTENTS)?.insert(
+            }
+            if is_overwrite || prior_intent.is_none() {
+                intents_table.insert(
                     intent.file_id.as_bytes().as_slice(),
                     serialize(&intent)?.as_slice(),
                 )?;
+            }
+            if is_overwrite {
+                let pending_key = pending_backup_intent_key(intent.file_id, intent.file_version_id);
+                intents_table.remove(pending_key.as_slice())?;
             }
             {
                 let mut stripe_hashes = transaction.open_table(TABLE_BACKUP_STRIPE_HASHES)?;
@@ -387,7 +507,7 @@ impl MetadataDb {
                 transfer.id.as_bytes().as_slice(),
                 serialize(transfer)?.as_slice(),
             )?;
-            old
+            (old, prior_intent)
         };
         if let Some(members) = members {
             super::pack_ops::publish_pack(&transaction, manifest, members)?;
@@ -410,7 +530,7 @@ impl MetadataDb {
                     }
                 }
             });
-        Ok(())
+        Ok(superseded_intent)
     }
 
     pub fn set_backup_source_fingerprint(
@@ -533,4 +653,129 @@ pub fn independent_shard_hosts(graph: &[Vec<crate::account::AccountId>]) -> usiz
         assign(shard, graph, &mut HashSet::new(), &mut matches);
     }
     matches.len()
+}
+
+#[cfg(test)]
+mod overwrite_intent_tests {
+    use super::*;
+
+    fn make_intent(file_id: Uuid, version: Uuid, nonce_byte: u8) -> BackupIntent {
+        let keys = crate::account::AccountKeys::from_mnemonic(
+            &bip39::Mnemonic::parse(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        BackupIntent {
+            file_id,
+            file_version_id: version,
+            owner_account_id: keys.account_id(),
+            source_size: 1024,
+            source_hash: [nonce_byte; 32],
+            nonce: [nonce_byte; 24],
+            profile: StripeProfile::new(64).unwrap(),
+            policy: BackupPolicy::IndependentHosts,
+            created_at: 1_700_000_000,
+        }
+    }
+
+    fn make_transfer(intent: &BackupIntent) -> TransferProgress {
+        TransferProgress {
+            id: Uuid::new_v4(),
+            file_id: Some(intent.file_id),
+            direction: TransferDirection::Upload,
+            status: TransferStatus::InProgress,
+            file_name: "doc.bin".into(),
+            file_size: intent.source_size,
+            total_chunks: 1,
+            chunks_completed: 0,
+            bytes_transferred: 0,
+            started_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            error: None,
+            source_path: None,
+            nonce: Some(intent.nonce),
+            content_hash: Some(intent.source_hash),
+        }
+    }
+
+    #[test]
+    fn staged_overwrite_preserves_committed_v1_intent_and_rejects_packed_targets() {
+        let db = MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap();
+        let file_id = Uuid::new_v4();
+        let v1 = Uuid::new_v4();
+        let v2 = Uuid::new_v4();
+        let intent_v1 = make_intent(file_id, v1, 0x11);
+        let transfer_v1 = make_transfer(&intent_v1);
+        db.begin_backup(&intent_v1, &transfer_v1).unwrap();
+        db.put_file(&FileManifest {
+            storage: FileStorage::Direct,
+            profile: StripeProfile::new(64).unwrap(),
+            id: file_id,
+            name: "doc.bin".into(),
+            size: 1024,
+            content_hash: [0x11; 32],
+            nonce: [0x11; 24],
+            merkle_root: [0; 32],
+            created_at: 1_700_000_000,
+            expires_at: None,
+        })
+        .unwrap();
+
+        // Beginning an overwrite must stage V2 separately and leave committed V1 untouched.
+        let intent_v2 = make_intent(file_id, v2, 0x22);
+        let transfer_v2 = make_transfer(&intent_v2);
+        db.begin_backup(&intent_v2, &transfer_v2).unwrap();
+        assert_eq!(
+            db.get_backup_intent(file_id)
+                .unwrap()
+                .unwrap()
+                .file_version_id,
+            v1
+        );
+        assert_eq!(
+            db.get_pending_backup_intent(file_id)
+                .unwrap()
+                .unwrap()
+                .file_version_id,
+            v2
+        );
+
+        // Clearing the staged V2 overwrite leaves V1 intent and manifest completely intact.
+        db.clear_pending_backup_intent(file_id, v2, 1).unwrap();
+        assert!(db.get_pending_backup_intent(file_id).unwrap().is_none());
+        assert_eq!(
+            db.get_backup_intent(file_id)
+                .unwrap()
+                .unwrap()
+                .file_version_id,
+            v1
+        );
+        assert!(db.get_file(&file_id).is_ok());
+
+        // Overwriting a Packed member must be rejected.
+        let packed_id = Uuid::new_v4();
+        db.put_file(&FileManifest {
+            storage: FileStorage::Packed {
+                pack_id: Uuid::new_v4(),
+                pack_version: Uuid::new_v4(),
+                member_version: Uuid::new_v4(),
+                pack_size: 4096,
+            },
+            profile: StripeProfile::new(64).unwrap(),
+            id: packed_id,
+            name: "small.txt".into(),
+            size: 100,
+            content_hash: [0x33; 32],
+            nonce: [0x33; 24],
+            merkle_root: [0; 32],
+            created_at: 1_700_000_000,
+            expires_at: None,
+        })
+        .unwrap();
+        let bad_intent = make_intent(packed_id, Uuid::new_v4(), 0x44);
+        let bad_transfer = make_transfer(&bad_intent);
+        assert!(db.begin_backup(&bad_intent, &bad_transfer).is_err());
+    }
 }

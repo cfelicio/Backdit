@@ -119,7 +119,8 @@ impl Shared {
             return Err(AlreadyRegistered);
         }
 
-        let (sender, receiver) = mpsc::channel(0);
+        const INBOUND_STREAM_CHANNEL_CAPACITY: usize = 64;
+        let (sender, receiver) = mpsc::channel(INBOUND_STREAM_CHANNEL_CAPACITY);
         self.supported_inbound_protocols
             .insert(protocol.clone(), sender);
 

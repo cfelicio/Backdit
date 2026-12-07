@@ -59,10 +59,13 @@ pub enum FileHealth {
 impl Controller {
     /// Repair a file by reconstructing missing shards for all degraded stripes.
     pub async fn repair_file(&self, file_id: Uuid) -> Result<RepairResult, ControllerError> {
-        let manifest = self.metadata_work(move |db| db.get_file(&file_id)).await?;
+        let manifest = self
+            .metadata_work(move |db| db.get_storage_manifest(file_id))
+            .await?;
+        let storage_id = manifest.id;
         let backup = self
             .metadata_work(move |db| {
-                db.get_backup_intent(file_id)?.ok_or_else(|| {
+                db.get_backup_intent(storage_id)?.ok_or_else(|| {
                     crate::metadata::MetadataError::InvalidRecord("Backup intent missing".into())
                 })
             })
@@ -71,7 +74,7 @@ impl Controller {
         let mut repair_keys = Vec::with_capacity(stripe_count as usize);
         for stripe in 0..stripe_count {
             repair_keys.push(RepairKey {
-                file: file_id,
+                file: storage_id,
                 version: backup.file_version_id,
                 stripe,
             });
@@ -163,10 +166,13 @@ impl Controller {
 
     /// Audit all committed placements of a file by sending Merkle block challenges.
     pub async fn audit_file(&self, file_id: Uuid) -> Result<AuditFileResult, ControllerError> {
-        let manifest = self.metadata_work(move |db| db.get_file(&file_id)).await?;
+        let manifest = self
+            .metadata_work(move |db| db.get_storage_manifest(file_id))
+            .await?;
+        let storage_id = manifest.id;
         let backup = self
             .metadata_work(move |db| {
-                db.get_backup_intent(file_id)?.ok_or_else(|| {
+                db.get_backup_intent(storage_id)?.ok_or_else(|| {
                     crate::metadata::MetadataError::InvalidRecord("Backup intent missing".into())
                 })
             })
@@ -185,7 +191,7 @@ impl Controller {
         for chunk in 0..stripe_count {
             let version = backup.file_version_id;
             let rows = self
-                .metadata_work(move |db| db.placements_for_chunk(file_id, version, chunk as u64))
+                .metadata_work(move |db| db.placements_for_chunk(storage_id, version, chunk as u64))
                 .await?;
             let mut graph = vec![Vec::new(); crate::config::TOTAL_SHARDS];
             let mut chunk_committed = 0usize;
@@ -292,7 +298,7 @@ impl Controller {
             {
                 healthy_stripes.push((
                     RepairKey {
-                        file: file_id,
+                        file: storage_id,
                         version,
                         stripe: chunk,
                     },

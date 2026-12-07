@@ -492,14 +492,9 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     && let Some(host) = &placements.host {
                     if pow_verified_peers.contains(&peer) {
                         headroom.touch(peer, Instant::now());
-                        let observed_addr = peer_conn_addrs.get(&peer).and_then(|conns| {
-                            conns
-                                .iter()
-                                .rev()
-                                .find(|(_, is_inbound, _)| *is_inbound)
-                                .or_else(|| conns.last())
-                                .map(|(_, _, addr)| addr.clone())
-                        });
+                        let observed_addr = peer_conn_addrs
+                            .get(&peer)
+                            .and_then(|conns| select_direct_observed_addr(conns));
                         placements.streams.accept(peer, stream, host.clone(), observed_addr);
                     } else {
                         const MAX_PENDING_INBOUND_STREAMS: usize = 64;
@@ -1056,14 +1051,29 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         unverified_connected_at.remove(peer_id);
                         pending_inbound_streams.retain(|(p, _, _)| p != peer_id);
                         placements.disconnect(*peer_id);
-                        relay_listeners.retain(|_, p| p != peer_id);
+                        let was_active_relay = relay_listeners.values().any(|p| p == peer_id);
+                        if was_active_relay {
+                            let should_failover = !nat_hysteresis.is_bootstrap()
+                                && nat_hysteresis.effective_status()
+                                    == crate::network::events::EffectiveNatStatus::Private;
+                            super::setup::drop_stale_relay_and_failover(
+                                &mut swarm,
+                                &mut headroom,
+                                &mut relay_listeners,
+                                &mut failed_relay_peers,
+                                relay_policy!(),
+                                *peer_id,
+                                should_failover,
+                            );
+                        }
                         relay_directory.forget(peer_id);
                         if !bootnode_peers.contains(peer_id) {
                             swarm.behaviour().keep_alive.unpin(peer_id);
                             swarm.behaviour_mut().autonat.remove_server(peer_id);
                         }
                         headroom.remove_relay_reservation(peer_id);
-                        if !nat_hysteresis.is_bootstrap()
+                        if !was_active_relay
+                            && !nat_hysteresis.is_bootstrap()
                             && nat_hysteresis.effective_status()
                                 == crate::network::events::EffectiveNatStatus::Private
                             && relay_listeners.is_empty()
@@ -1083,6 +1093,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     libp2p::swarm::SwarmEvent::Behaviour(
                         BackditBehaviourEvent::Autonat(_)
                             | BackditBehaviourEvent::AutonatV2Client(_)
+                            | BackditBehaviourEvent::Upnp(_)
                     )
                 ) {
                     let prev_nat = nat_hysteresis.effective_status();
@@ -1335,14 +1346,9 @@ pub(in crate::network) async fn run_network_loop_with_options(
                                 || trusted_peers.contains(&peer))
                         {
                             headroom.touch(peer, Instant::now());
-                            let observed_addr = peer_conn_addrs.get(&peer).and_then(|conns| {
-                                conns
-                                    .iter()
-                                    .rev()
-                                    .find(|(_, is_inbound, _)| *is_inbound)
-                                    .or_else(|| conns.last())
-                                    .map(|(_, _, addr)| addr.clone())
-                            });
+                            let observed_addr = peer_conn_addrs
+                                .get(&peer)
+                                .and_then(|conns| select_direct_observed_addr(conns));
                             placements
                                 .streams
                                 .accept(peer, stream, host.clone(), observed_addr);
@@ -1362,4 +1368,48 @@ pub(in crate::network) async fn run_network_loop_with_options(
     placements.shutdown().await?;
     workers.drain(Duration::from_secs(30)).await?;
     Ok(())
+}
+
+/// Select the observed direct (non-`/p2p-circuit`) address for an inbound direct-only placement
+/// stream, preferring the most recent direct inbound connection and falling back to any direct
+/// connection (e.g. a DCUtR-upgraded outbound direct connection coexisting with an inbound relay).
+pub(crate) fn select_direct_observed_addr(
+    conns: &[(libp2p::swarm::ConnectionId, bool, Multiaddr)],
+) -> Option<Multiaddr> {
+    let is_direct = |addr: &Multiaddr| {
+        !addr
+            .iter()
+            .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+    };
+    conns
+        .iter()
+        .rev()
+        .find(|(_, is_inbound, addr)| *is_inbound && is_direct(addr))
+        .or_else(|| conns.iter().rev().find(|(_, _, addr)| is_direct(addr)))
+        .map(|(_, _, addr)| addr.clone())
+}
+
+#[cfg(test)]
+mod direct_addr_tests {
+    use super::select_direct_observed_addr;
+    use libp2p::Multiaddr;
+    use libp2p::swarm::ConnectionId;
+
+    #[test]
+    fn select_direct_observed_addr_ignores_coexisting_inbound_circuit() {
+        let relayed: Multiaddr =
+            "/ip4/198.51.100.1/udp/9010/quic-v1/p2p/12D3KooWBbeiX8C7E2wNUvdEWSHHYHCUqZaZ87iBCQBMJKziz45d/p2p-circuit"
+                .parse()
+                .unwrap();
+        let direct_out: Multiaddr = "/ip4/203.0.113.42/udp/9010/quic-v1".parse().unwrap();
+        let conns = vec![
+            (ConnectionId::new_unchecked(1), true, relayed.clone()),
+            (ConnectionId::new_unchecked(2), false, direct_out.clone()),
+        ];
+        assert_eq!(select_direct_observed_addr(&conns), Some(direct_out));
+
+        // If only relayed connections exist, return None (never tag a direct-only stream as relayed).
+        let only_relayed = vec![(ConnectionId::new_unchecked(1), true, relayed)];
+        assert_eq!(select_direct_observed_addr(&only_relayed), None);
+    }
 }

@@ -32,6 +32,24 @@ impl BackditConfig {
             }
         }
         let mut config = self.clone();
+        // Auto-migrate the exact legacy v0.1.3-v0.1.18 init.rs starter-debt triple
+        // (512 MiB / 85% / 70%) to the canonical 64 MiB / 50% / 30% defaults while leaving
+        // any explicit custom operator overrides untouched.
+        const LEGACY_BOOTSTRAP_DEBT_BYTES: u64 = 512 * 1024 * 1024;
+        if config.storage.max_bootstrap_debt_bytes == LEGACY_BOOTSTRAP_DEBT_BYTES
+            && config.storage.bootstrap_reclaim_threshold_bps == 8500
+            && config.storage.bootstrap_reclaim_target_bps == 7000
+        {
+            tracing::info!(
+                "Migrating legacy starter bootstrap config (512 MiB / 85% / 70%) to canonical defaults (64 MiB / 50% / 30%)"
+            );
+            config.storage.max_bootstrap_debt_bytes =
+                super::storage::default_max_bootstrap_debt_bytes();
+            config.storage.bootstrap_reclaim_threshold_bps =
+                super::storage::default_bootstrap_reclaim_threshold_bps();
+            config.storage.bootstrap_reclaim_target_bps =
+                super::storage::default_bootstrap_reclaim_target_bps();
+        }
         config.storage.data_dir = normalize_path(&config.storage.data_dir, base)?;
         config.storage.chunks_dir = normalize_path(&config.storage.chunks_dir, base)?;
         config.storage.host_store_key_path = Some(normalize_path(

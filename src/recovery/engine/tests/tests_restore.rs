@@ -737,3 +737,211 @@ async fn poisoned_capsule_segment_shard_is_skipped_on_restore_and_penalized() {
     drop(network);
     let _ = responder.await;
 }
+
+#[tokio::test]
+async fn post_restore_repair_and_failed_publish_preserve_live_segments_for_second_restore() {
+    let now = current_time().unwrap();
+    let owner = test_identity(31, now);
+    let owner_peer = owner.device_keypair().public().to_peer_id();
+    let temp = tempfile::tempdir().unwrap();
+    let workers = WorkerSet::new(CancellationToken::new());
+
+    let mut hosts: HashMap<PeerId, Arc<HostService>> = HashMap::new();
+    let mut host_peers = Vec::with_capacity(16);
+    for idx in 140u16..156u16 {
+        let hid = test_identity(idx, now);
+        let pid = hid.device_keypair().public().to_peer_id();
+        let dir = temp.path().join(format!("pr-host-{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = BackditConfig::default();
+        cfg.storage.data_dir = dir.clone();
+        cfg.storage.max_capacity_gb = 10;
+        let cfg_path = dir.join("config.toml");
+        let rcfg = Arc::new(RuntimeConfig::new(cfg, &cfg_path).unwrap());
+        let obj_store = HostedObjectStore::open(dir.join("hosted"), rcfg, workers.clone())
+            .await
+            .unwrap();
+        let host_db = Arc::new(MetadataDb::open_in_memory(&MetadataConfig::default()).unwrap());
+        let svc = HostService::open(hid, host_db, obj_store, workers.clone())
+            .await
+            .unwrap();
+        hosts.insert(pid, svc);
+        host_peers.push(pid);
+    }
+    let hosts = Arc::new(hosts);
+    let reject_stores = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetworkCommand>(256);
+    let network = NetworkHandle { cmd_tx };
+
+    let srv_hosts = hosts.clone();
+    let srv_peers = host_peers.clone();
+    let srv_reject_stores = reject_stores.clone();
+    let responder = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                NetworkCommand::Placement {
+                    peer,
+                    request,
+                    response,
+                    ..
+                } => {
+                    let hosts = srv_hosts.clone();
+                    let reject = srv_reject_stores.clone();
+                    tokio::spawn(async move {
+                        if reject.load(std::sync::atomic::Ordering::Relaxed)
+                            && matches!(request.control.body, RequestOperation::Store { .. })
+                        {
+                            let _ = response.send(Err(
+                                crate::network::NetworkError::PlacementRejected(
+                                    crate::network::protocol::RemoteError::QuotaExceeded,
+                                ),
+                            ));
+                            return;
+                        }
+                        let Some(svc) = hosts.get(&peer).cloned() else {
+                            let _ = response.send(Err(
+                                crate::network::NetworkError::PeerUnreachable("unknown".into()),
+                            ));
+                            return;
+                        };
+                        let mut req = *request;
+                        if !matches!(
+                            req.control.body,
+                            RequestOperation::Hello | RequestOperation::Prove { .. }
+                        ) {
+                            let ts = current_time().unwrap_or(now);
+                            if let Err(e) = req.admit_for_test(&svc.admission(), owner_peer, ts) {
+                                let _ = response.send(Err(crate::network::NetworkError::Protocol(
+                                    e.to_string(),
+                                )));
+                                return;
+                            }
+                        }
+                        match svc.handle(req, owner_peer).await {
+                            Ok(resp) => {
+                                let _ = response.send(Ok(resp));
+                            }
+                            Err(e) => {
+                                let _ = response.send(Err(crate::network::NetworkError::Protocol(
+                                    e.to_string(),
+                                )));
+                            }
+                        }
+                    });
+                }
+                NetworkCommand::GetProviders { response, .. } => {
+                    let _ = response.send(Ok(srv_peers.iter().copied().collect()));
+                }
+                NetworkCommand::GetConnectedPeers { response } => {
+                    let _ = response.send(srv_peers.clone());
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let src_db =
+        MetadataDb::open(&temp.path().join("pr-src.redb"), &MetadataConfig::default()).unwrap();
+    let f1 = Uuid::new_v4();
+    src_db
+        .put_file(&FileManifest {
+            storage: FileStorage::Direct,
+            profile: StripeProfile::new(64).unwrap(),
+            id: f1,
+            name: "post-restore-survivor.bin".into(),
+            size: 4096,
+            content_hash: [0xAB; 32],
+            nonce: [0xCD; 24],
+            merkle_root: [0; 32],
+            created_at: now,
+            expires_at: None,
+        })
+        .unwrap();
+    let pool = PlacementClientPool::new(owner.clone(), network.clone(), workers.clone());
+    let seq =
+        publish_recovery_capsule_with_pool(&owner, &src_db, &network, Some(&pool), &host_peers, 0)
+            .await
+            .unwrap();
+
+    // First clean-machine restore.
+    let restored_db = MetadataDb::open(
+        &temp.path().join("pr-restored.redb"),
+        &MetadataConfig::default(),
+    )
+    .unwrap();
+    let (hdr1, payload1, _) = restore_clean_machine(
+        &owner,
+        &restored_db,
+        &network,
+        Some(&host_peers),
+        RecoveryRestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hdr1.sequence, seq);
+    assert_eq!(payload1.files.len(), 1);
+    assert!(
+        restored_db
+            .load_local_recovery_state()
+            .unwrap()
+            .published_root
+            .is_some()
+    );
+
+    // Running Sentinel segment repair on the restored DB MUST NOT delete live restored shards.
+    let repaired = repair_degraded_capsule_segments(
+        &owner,
+        &restored_db,
+        &network,
+        Some(&pool),
+        &host_peers,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(repaired, 0);
+
+    // A failing replacement publish (e.g. InsufficientCreditOrHosts on a clean machine) MUST NOT
+    // delete the live restored shards either.
+    reject_stores.store(true, std::sync::atomic::Ordering::Relaxed);
+    let pub_err = publish_recovery_capsule_with_pool(
+        &owner,
+        &restored_db,
+        &network,
+        Some(&pool),
+        &host_peers,
+        seq,
+    )
+    .await;
+    assert!(pub_err.is_err());
+
+    // A second clean-machine restore MUST still succeed from the intact remote shards!
+    let second_db = MetadataDb::open(
+        &temp.path().join("pr-second.redb"),
+        &MetadataConfig::default(),
+    )
+    .unwrap();
+    let (hdr2, payload2, _) = restore_clean_machine(
+        &owner,
+        &second_db,
+        &network,
+        Some(&host_peers),
+        RecoveryRestoreOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hdr2.sequence, seq);
+    assert_eq!(payload2.files.len(), 1);
+    assert_eq!(
+        second_db.get_file(&f1).unwrap().name,
+        "post-restore-survivor.bin"
+    );
+
+    drop(pool);
+    workers
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    drop(network);
+    let _ = responder.await;
+}

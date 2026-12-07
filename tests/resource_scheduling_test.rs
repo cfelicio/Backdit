@@ -141,11 +141,16 @@ fn test_guardrail_4_critical_inbound_never_blocked_on_volume_caps() {
     };
 
     // Routine maintenance and user transfers are rejected
-    assert!(!tracker.is_transfer_admissible(TrafficClass::RoutineMaintenance, &config, 1024));
-    assert!(!tracker.is_transfer_admissible(TrafficClass::UserTransfer, &config, 1024));
+    assert!(!tracker.is_transfer_admissible_at(
+        TrafficClass::RoutineMaintenance,
+        &config,
+        1024,
+        1000
+    ));
+    assert!(!tracker.is_transfer_admissible_at(TrafficClass::UserTransfer, &config, 1024, 1000));
 
     // Guardrail 4: Inbound audit challenges and recovery lookups MUST NEVER be blocked
-    assert!(tracker.is_transfer_admissible(TrafficClass::CriticalInbound, &config, 1024));
+    assert!(tracker.is_transfer_admissible_at(TrafficClass::CriticalInbound, &config, 1024, 1000));
 }
 
 #[test]
@@ -329,10 +334,15 @@ async fn test_hotpath_host_critical_inbound_accounting_and_exemption() {
     tracker.record_transfer(2 * 1024 * 1024 * 1024, 1000);
 
     // Regular routine maintenance is blocked
-    assert!(!tracker.is_transfer_admissible(TrafficClass::RoutineMaintenance, &config, 1024));
+    assert!(!tracker.is_transfer_admissible_at(
+        TrafficClass::RoutineMaintenance,
+        &config,
+        1024,
+        1000
+    ));
 
     // Host Critical Inbound (Audit proof, GetCapsuleHeader, GetCapsule) is NEVER blocked!
-    assert!(tracker.is_transfer_admissible(TrafficClass::CriticalInbound, &config, 1024));
+    assert!(tracker.is_transfer_admissible_at(TrafficClass::CriticalInbound, &config, 1024, 1000));
 
     // Host records served critical inbound bytes
     let initial = tracker.daily_bytes();

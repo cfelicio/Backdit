@@ -92,10 +92,12 @@ impl BandwidthManager {
         config: &BandwidthConfig,
         now_ts: u64,
     ) -> bool {
-        if !self
-            .tracker
-            .is_transfer_admissible(TrafficClass::UserTransfer, config, bytes as u64)
-        {
+        if !self.tracker.is_transfer_admissible_at(
+            TrafficClass::UserTransfer,
+            config,
+            bytes as u64,
+            now_ts,
+        ) {
             return false;
         }
         self.upload_limiter.acquire(bytes).await;
@@ -113,10 +115,12 @@ impl BandwidthManager {
         config: &BandwidthConfig,
         now_ts: u64,
     ) -> bool {
-        if !self
-            .tracker
-            .is_transfer_admissible(TrafficClass::UserTransfer, config, bytes as u64)
-        {
+        if !self.tracker.is_transfer_admissible_at(
+            TrafficClass::UserTransfer,
+            config,
+            bytes as u64,
+            now_ts,
+        ) {
             return false;
         }
         self.download_limiter.acquire(bytes).await;
@@ -138,7 +142,7 @@ impl BandwidthManager {
     ) -> bool {
         if !self
             .scheduler
-            .should_admit_repair(config, is_emergency, bytes as u64)
+            .should_admit_repair_at(config, is_emergency, bytes as u64, now_ts)
         {
             return false;
         }
@@ -155,6 +159,7 @@ impl BandwidthManager {
     /// - Acquires tokens from the audit rate limiter.
     /// - Records bytes in the volume tracker under `TrafficClass::RoutineMaintenance`.
     pub async fn acquire_audit(&self, bytes: usize, config: &BandwidthConfig, now_ts: u64) -> bool {
+        self.tracker.check_rollover(now_ts);
         if !self.scheduler.should_run_routine_audit(config, now_ts) {
             return false;
         }

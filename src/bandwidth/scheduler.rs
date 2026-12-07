@@ -57,9 +57,9 @@ impl ResourceScheduler {
     }
 
     /// Evaluates whether routine background audits should proceed.
-    pub fn should_run_routine_audit(&self, config: &BandwidthConfig, _now_ts: u64) -> bool {
+    pub fn should_run_routine_audit(&self, config: &BandwidthConfig, now_ts: u64) -> bool {
         self.tracker
-            .is_transfer_admissible(TrafficClass::RoutineMaintenance, config, 0)
+            .is_transfer_admissible_at(TrafficClass::RoutineMaintenance, config, 0, now_ts)
     }
 
     /// Evaluates whether a repair job should be admitted.
@@ -73,13 +73,24 @@ impl ResourceScheduler {
         is_emergency: bool,
         estimated_bytes: u64,
     ) -> bool {
+        let now_ts = crate::common::time::unix_timestamp().unwrap_or(0);
+        self.should_admit_repair_at(config, is_emergency, estimated_bytes, now_ts)
+    }
+
+    pub fn should_admit_repair_at(
+        &self,
+        config: &BandwidthConfig,
+        is_emergency: bool,
+        estimated_bytes: u64,
+        now_ts: u64,
+    ) -> bool {
         let class = if is_emergency {
             TrafficClass::EmergencyRepair
         } else {
             TrafficClass::RoutineMaintenance
         };
         self.tracker
-            .is_transfer_admissible(class, config, estimated_bytes)
+            .is_transfer_admissible_at(class, config, estimated_bytes, now_ts)
     }
 
     /// Calculates effective repair bandwidth in bytes per second considering off-window throttling.

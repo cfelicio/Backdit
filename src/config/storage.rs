@@ -69,7 +69,7 @@ pub struct StorageConfig {
     #[serde(default = "default_bootstrap_pool_basis_points")]
     pub bootstrap_pool_basis_points: u16,
 
-    /// Maximum unbacked bootstrap debt in bytes allowed per unknown account (default: 512 MiB = 536,870,912).
+    /// Maximum unbacked bootstrap debt in bytes allowed per unknown account (default: 64 MiB = 67,108,864).
     #[serde(default = "default_max_bootstrap_debt_bytes")]
     pub max_bootstrap_debt_bytes: u64,
 
@@ -77,11 +77,11 @@ pub struct StorageConfig {
     #[serde(default = "default_default_stripe_mib")]
     pub default_stripe_mib: u32,
 
-    /// Bootstrap pool utilization threshold in basis points that triggers idle-debtor reclamation (default: 8500 = 85%).
+    /// Bootstrap pool utilization threshold in basis points that triggers idle-debtor reclamation (default: 5000 = 50%).
     #[serde(default = "default_bootstrap_reclaim_threshold_bps")]
     pub bootstrap_reclaim_threshold_bps: u16,
 
-    /// Target bootstrap pool utilization in basis points after reclaiming idle-debtor shards (default: 7000 = 70%).
+    /// Target bootstrap pool utilization in basis points after reclaiming idle-debtor shards (default: 3000 = 30%).
     #[serde(default = "default_bootstrap_reclaim_target_bps")]
     pub bootstrap_reclaim_target_bps: u16,
 

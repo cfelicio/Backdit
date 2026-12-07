@@ -116,6 +116,19 @@ impl TransferVolumeTracker {
         config: &BandwidthConfig,
         incoming_bytes: u64,
     ) -> bool {
+        let now_ts = crate::common::time::unix_timestamp().unwrap_or(0);
+        self.is_transfer_admissible_at(class, config, incoming_bytes, now_ts)
+    }
+
+    /// Evaluates transfer admission at an explicit Unix timestamp, rolling over daily/monthly
+    /// counters across UTC midnight and month boundaries before checking caps.
+    pub fn is_transfer_admissible_at(
+        &self,
+        class: TrafficClass,
+        config: &BandwidthConfig,
+        incoming_bytes: u64,
+        now_ts: u64,
+    ) -> bool {
         // Guardrail 4: Inbound audit challenges and recovery lookups are NEVER blocked on volume caps
         if class == TrafficClass::CriticalInbound {
             return true;
@@ -124,6 +137,10 @@ impl TransferVolumeTracker {
         // Decision 3: Metered mode suspends routine background maintenance
         if config.metered_mode && class == TrafficClass::RoutineMaintenance {
             return false;
+        }
+
+        if now_ts > 0 {
+            self.check_rollover(now_ts);
         }
 
         // Check daily volume cap
@@ -154,7 +171,7 @@ impl TransferVolumeTracker {
         let month_epoch = year * 100 + (month as u32);
 
         let cur_day = self.current_day_epoch.load(Ordering::Acquire);
-        if cur_day != day_epoch
+        if day_epoch > cur_day
             && self
                 .current_day_epoch
                 .compare_exchange(cur_day, day_epoch, Ordering::AcqRel, Ordering::Acquire)
@@ -164,7 +181,7 @@ impl TransferVolumeTracker {
         }
 
         let cur_month = self.current_month_epoch.load(Ordering::Acquire);
-        if cur_month != month_epoch
+        if month_epoch > cur_month
             && self
                 .current_month_epoch
                 .compare_exchange(cur_month, month_epoch, Ordering::AcqRel, Ordering::Acquire)
@@ -224,7 +241,7 @@ pub fn unix_to_utc_year_month(ts: u64) -> (u32, u8) {
     let z = days + 719468;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
     let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1024 + doe / 1461 - doe / 14242) / 365;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
@@ -278,10 +295,20 @@ mod tests {
         };
 
         // Routine maintenance is rejected
-        assert!(!tracker.is_transfer_admissible(TrafficClass::RoutineMaintenance, &config, 1024));
+        assert!(!tracker.is_transfer_admissible_at(
+            TrafficClass::RoutineMaintenance,
+            &config,
+            1024,
+            1000
+        ));
 
         // Critical inbound (Audit / Recovery fetch) IS ADMITTED (Guardrail 4)
-        assert!(tracker.is_transfer_admissible(TrafficClass::CriticalInbound, &config, 1024));
+        assert!(tracker.is_transfer_admissible_at(
+            TrafficClass::CriticalInbound,
+            &config,
+            1024,
+            1000
+        ));
     }
 
     #[test]
@@ -330,5 +357,63 @@ mod tests {
         // All 20 threads' transfers (20 * 1,000 = 20,000 bytes) must be preserved in the new day,
         // without clobbering from redundant zeroing.
         assert_eq!(tracker.daily_bytes(), 20_000);
+    }
+
+    #[test]
+    fn unix_to_utc_year_month_late_february_non_leap_and_leap_years() {
+        // 2026-02-25 00:00:00 UTC = 1_771_977_600
+        // Cover every day through 2028-03-02 (including 2026-02-28, 2027-02-28, 2028-02-29).
+        let start_day: u64 = 1_771_977_600 / 86_400;
+        let expected_month_lengths = |y: u32, m: u8| -> u8 {
+            match m {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 => {
+                    if (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400) {
+                        29
+                    } else {
+                        28
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+        let (mut y, mut m, mut d) = (2026u32, 2u8, 25u8);
+        for offset in 0..740u64 {
+            let ts = (start_day + offset) * 86_400;
+            assert_eq!(
+                unix_to_utc_year_month(ts),
+                (y, m),
+                "mismatch at {y:04}-{m:02}-{d:02}"
+            );
+            d += 1;
+            if d > expected_month_lengths(y, m) {
+                d = 1;
+                m += 1;
+                if m > 12 {
+                    m = 1;
+                    y += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capped_transfer_admissibility_unlocks_across_utc_midnight_and_month_rollover() {
+        // 2026-01-31 23:00:00 UTC = 1_769_900_400
+        let jan31 = 1_769_900_400u64;
+        let feb01 = jan31 + 3_600; // 2026-02-01 00:00:00 UTC
+        let tracker = TransferVolumeTracker::new(jan31);
+        let cfg = BandwidthConfig {
+            max_daily_transfer_gib: Some(1),
+            max_monthly_transfer_gib: Some(1),
+            ..Default::default()
+        };
+        tracker.record_transfer(1024 * 1024 * 1024, jan31);
+        assert!(!tracker.is_transfer_admissible_at(TrafficClass::UserTransfer, &cfg, 1024, jan31));
+        // Crossing UTC midnight & month rollover must unlock without any prior record_transfer.
+        assert!(tracker.is_transfer_admissible_at(TrafficClass::UserTransfer, &cfg, 1024, feb01));
+        assert_eq!(tracker.daily_bytes(), 0);
+        assert_eq!(tracker.monthly_bytes(), 0);
     }
 }

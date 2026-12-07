@@ -93,26 +93,35 @@ pub(super) async fn cleanup_pending_recovery_retirements_with_pool(
 
     let retiring_before = local_state.retiring_placements.len();
     if retiring_before > 0 {
-        // Never retire old shards that are still referenced by the currently published
-        // RecoveryRootCapsule (e.g. deferred segment-repair retirements awaiting the next
-        // root publish). They will be flushed immediately after the new root is confirmed.
-        let published_ids: HashSet<PlacementId> = local_state
-            .published_root
-            .as_ref()
-            .map(|root| {
-                root.segments
-                    .iter()
-                    .flat_map(|seg| seg.placements.iter().map(|p| p.placement_id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (still_published, safe_to_retire): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut local_state.retiring_placements)
-                .into_iter()
-                .partition(|entry| published_ids.contains(&entry.placement_id));
-        let mut remaining = retire_old_placements(pool, safe_to_retire).await;
-        remaining.extend(still_published);
-        local_state.retiring_placements = remaining;
+        // Never retire old shards when a published sequence exists without a known
+        // published_root snapshot, or when shards are still referenced by the currently
+        // published RecoveryRootCapsule (e.g. restored segments or deferred segment-repair
+        // retirements awaiting the next root publish).
+        if local_state.published_root.is_none() && local_state.last_published_sequence > 0 {
+            tracing::debug!(
+                pending = retiring_before,
+                last_published_sequence = local_state.last_published_sequence,
+                "Deferring recovery segment retirements until replacement root capsule is published"
+            );
+        } else {
+            let published_ids: HashSet<PlacementId> = local_state
+                .published_root
+                .as_ref()
+                .map(|root| {
+                    root.segments
+                        .iter()
+                        .flat_map(|seg| seg.placements.iter().map(|p| p.placement_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (still_published, safe_to_retire): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut local_state.retiring_placements)
+                    .into_iter()
+                    .partition(|entry| published_ids.contains(&entry.placement_id));
+            let mut remaining = retire_old_placements(pool, safe_to_retire).await;
+            remaining.extend(still_published);
+            local_state.retiring_placements = remaining;
+        }
     }
 
     metadata

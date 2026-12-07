@@ -36,13 +36,27 @@ impl Controller {
                 })
             })
             .await?;
+        self.retire_backup_intent_placements(&backup, true).await
+    }
+
+    /// Retire and delete all remote placements belonging to a specific `BackupIntent` version.
+    /// When `mark_file_deleting` is `false` (e.g. retiring superseded `V1` placements after a
+    /// successful overwrite, or cleaning up a cancelled overwrite `V2`), `TABLE_FILES` is left intact.
+    pub(crate) async fn retire_backup_intent_placements(
+        &self,
+        backup: &crate::metadata::BackupIntent,
+        mark_file_deleting: bool,
+    ) -> Result<(), ControllerError> {
+        let file = backup.file_id;
         if backup.owner_account_id != self.owner_transfers.account_id() {
             return Err(ControllerError::Identity("Foreign file deletion".into()));
         }
-        let deletion = backup.clone();
-        let now = crate::common::time::unix_timestamp()?;
-        self.metadata_work(move |db| db.mark_backup_deleting(&deletion, now))
-            .await?;
+        if mark_file_deleting {
+            let deletion = backup.clone();
+            let now = crate::common::time::unix_timestamp()?;
+            self.metadata_work(move |db| db.mark_backup_deleting(&deletion, now))
+                .await?;
+        }
 
         // Phase 1: Durably prepare JournalKind::Delete (Committed -> DeletePending + one-time severance)
         // for every remote placement upfront before touching the network.

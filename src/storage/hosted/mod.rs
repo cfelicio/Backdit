@@ -418,7 +418,6 @@ impl HostedObjectStore {
             .spawn_blocking(move || {
                 let mut inventory = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
                 let status = usage(&inner, &inventory)?;
-                check_admission(&status, encoded_len, status.physical_available_bytes)?;
 
                 let capsules_dir = inner.root.join("capsules");
                 fs::create_dir_all(&capsules_dir)?;
@@ -442,6 +441,13 @@ impl HostedObjectStore {
                         }
                     }
                     old_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+
+                // Charge admission only for net quota growth so superseding an existing
+                // capsule on a full or nearly-full host succeeds when net growth <= remaining quota.
+                let net_growth = encoded_len.saturating_sub(old_size);
+                if net_growth > 0 {
+                    check_admission(&status, net_growth, status.physical_available_bytes)?;
                 }
 
                 crate::common::fs::atomic_write(&path, &encoded, None)?;

@@ -173,12 +173,14 @@ impl NatHysteresis {
     }
 
     /// Forget an address whose confirmation expired (`ExternalAddrExpired`).
-    pub fn note_expired(&mut self, addr: &Multiaddr) {
+    /// Returns `true` if the address was previously in `confirmed`.
+    pub fn note_expired(&mut self, addr: &Multiaddr) -> bool {
         let canonical = crate::network::address_hygiene::strip_trailing_p2p(addr);
-        self.confirmed.remove(&canonical);
-        self.confirmed.remove(addr);
+        let removed_canonical = self.confirmed.remove(&canonical);
+        let removed_exact = self.confirmed.remove(addr);
         self.logged_confirmed_external.remove(&canonical);
         self.logged_confirmed_external.remove(addr);
+        removed_canonical || removed_exact
     }
 
     /// Returns `true` the first time `addr` is confirmed (so `ExternalAddrConfirmed` logs once
@@ -444,6 +446,20 @@ impl NatHysteresis {
             }
         }
         false
+    }
+
+    /// Record a failed AutoNAT v2 dial-back probe for a specific `tested_addr`.
+    ///
+    /// Unlike AutoNAT v1 (which probes all external addresses together), v2 probes each
+    /// candidate independently. A failure on an unconfirmed candidate (e.g. IPv4 CGNAT while
+    /// IPv6 is confirmed, or an unforwarded UDP sibling while TCP is confirmed) MUST NOT
+    /// demote a node that still has healthy confirmed direct addresses.
+    pub fn on_v2_probe_failure(&mut self, peer: PeerId, tested_addr: &Multiaddr) -> bool {
+        let _was_confirmed = self.note_expired(tested_addr);
+        if !self.confirmed.is_empty() {
+            return false;
+        }
+        self.on_probe_failure(peer)
     }
 
     /// Record a routable UPnP external address mapping.
@@ -1874,5 +1890,33 @@ mod tests {
                 .is_direct_dial_blocked(Some(&peer), Some(&addr), t0)
         );
         assert!(!h.is_recent_inbound_autonat_probe(&peer, t0 + std::time::Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn autonat_v2_unconfirmed_probe_failures_do_not_demote_confirmed_ipv6_or_tcp() {
+        // Case A: IPv6 confirmed PUBLIC, IPv4 CGNAT probes fail on 2 distinct servers.
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+        let v6: Multiaddr = "/ip6/2001:db8::1/udp/9010/quic-v1".parse().unwrap();
+        let v4_cgnat: Multiaddr = "/ip4/198.51.100.20/udp/9010/quic-v1".parse().unwrap();
+        assert!(h.on_direct_probe_success(&v6));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+        assert!(!h.on_v2_probe_failure(PeerId::random(), &v4_cgnat));
+        assert!(!h.on_v2_probe_failure(PeerId::random(), &v4_cgnat));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+        assert_eq!(h.confirmed_addrs().len(), 1);
+
+        // Case B: TCP-only port forward confirmed, unforwarded UDP sibling fails on 2 servers.
+        let mut h2 = NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+        let v4_tcp: Multiaddr = "/ip4/203.0.113.10/tcp/9010".parse().unwrap();
+        let v4_udp: Multiaddr = "/ip4/203.0.113.10/udp/9010/quic-v1".parse().unwrap();
+        assert!(h2.on_direct_probe_success(&v4_tcp));
+        assert!(!h2.on_v2_probe_failure(PeerId::random(), &v4_udp));
+        assert!(!h2.on_v2_probe_failure(PeerId::random(), &v4_udp));
+        assert_eq!(h2.effective_status(), EffectiveNatStatus::Public);
+
+        // If the confirmed TCP address itself later fails across 2 servers, demotion succeeds.
+        assert!(!h2.on_v2_probe_failure(PeerId::random(), &v4_tcp));
+        assert!(h2.on_v2_probe_failure(PeerId::random(), &v4_tcp));
+        assert_eq!(h2.effective_status(), EffectiveNatStatus::Private);
     }
 }

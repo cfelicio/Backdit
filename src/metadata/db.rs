@@ -17,7 +17,7 @@ use super::types::MetadataError;
 use crate::config::{MetadataConfig, MetadataDurability};
 
 /// Metadata schema is independent from individual record envelope versions.
-pub const METADATA_SCHEMA_VERSION: u32 = 4;
+pub const METADATA_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy)]
 struct MetadataWriteOptions {
@@ -119,7 +119,7 @@ impl MetadataDb {
             let version = table.get(0)?.map(|v| v.value());
             if version != Some(METADATA_SCHEMA_VERSION) || table.len()? != 1 {
                 return Err(MetadataError::UnsupportedSchema(format!(
-                    "Alpha database schema changed in v0.1.18 (expected schema {METADATA_SCHEMA_VERSION}, found {version:?}); reset the local metadata directory"
+                    "Alpha database schema changed in v0.1.19 (expected schema {METADATA_SCHEMA_VERSION}, found {version:?}); reset the local metadata directory"
                 )));
             }
             let expected_tables = [

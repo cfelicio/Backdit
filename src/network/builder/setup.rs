@@ -716,7 +716,12 @@ impl BootnodeDialer {
             addrs = quic.len(),
             "Dialing bootnode (concurrent dual-stack, QUIC first)"
         );
-        Self::dial(swarm, resolved.peer, quic);
+        Self::dial(
+            swarm,
+            resolved.peer,
+            quic,
+            PeerCondition::DisconnectedAndNotDialing,
+        );
         if !tcp.is_empty() && self.fallbacks.len() < MAX_PENDING_TCP_FALLBACKS {
             self.fallbacks
                 .push((now + TCP_FALLBACK_DELAY, resolved.peer, tcp));
@@ -741,15 +746,24 @@ impl BootnodeDialer {
         for (peer, addrs) in due {
             if !swarm.is_connected(&peer) {
                 tracing::debug!(peer_id = %peer, "QUIC bootnode dial pending; starting TCP fallback");
-                Self::dial(swarm, peer, addrs);
+                Self::dial(swarm, peer, addrs, Self::fallback_dial_condition());
             }
         }
     }
 
-    fn dial(swarm: &mut Swarm<BackditBehaviour>, peer: PeerId, addrs: Vec<Multiaddr>) {
+    const fn fallback_dial_condition() -> PeerCondition {
+        PeerCondition::Disconnected
+    }
+
+    fn dial(
+        swarm: &mut Swarm<BackditBehaviour>,
+        peer: PeerId,
+        addrs: Vec<Multiaddr>,
+        condition: PeerCondition,
+    ) {
         let opts = DialOpts::peer_id(peer)
             .addresses(addrs)
-            .condition(PeerCondition::DisconnectedAndNotDialing)
+            .condition(condition)
             .build();
         if let Err(error) = swarm.dial(opts) {
             tracing::debug!(peer_id = %peer, error = ?error, "Bootnode dial not started");
@@ -806,5 +820,13 @@ mod bootnode_tests {
         assert_eq!(expand_dns_addr(&v4, &ips).len(), 1);
         let literal: Multiaddr = "/ip4/1.2.3.4/tcp/9010".parse().unwrap();
         assert_eq!(expand_dns_addr(&literal, &ips), vec![literal]);
+    }
+
+    #[test]
+    fn bootnode_tcp_fallback_uses_disconnected_condition_while_quic_dials() {
+        assert!(matches!(
+            BootnodeDialer::fallback_dial_condition(),
+            PeerCondition::Disconnected
+        ));
     }
 }

@@ -570,12 +570,34 @@ impl Sentinel {
                         unreachable,
                         now,
                     );
-                    if risk == RiskLevel::Tenured
-                        && audit_interval_secs < crate::metadata::AUDIT_INTERVAL_TENURED_SECS
+                    let post_audit_risk = db
+                        .get_peer(&peer_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.risk_level())
+                        .unwrap_or(risk);
+                    let no_scored_events = merkle_pass == 0
+                        && merkle_fail == 0
+                        && full_fetch_pass == 0
+                        && full_fetch_fail == 0
+                        && unreachable == 0;
+                    if post_audit_risk == RiskLevel::Tenured
+                        && (audit_interval_secs < crate::metadata::AUDIT_INTERVAL_TENURED_SECS
+                            || no_scored_events)
                     {
                         let _ = db.set_peer_next_audit_due(
                             &peer_id,
                             now.saturating_add(audit_interval_secs),
+                        );
+                    } else if no_scored_events {
+                        let fallback_secs = match post_audit_risk {
+                            RiskLevel::Suspect => crate::metadata::AUDIT_INTERVAL_SUSPECT_SECS,
+                            RiskLevel::Intern => crate::metadata::AUDIT_INTERVAL_INTERN_SECS,
+                            RiskLevel::Tenured => audit_interval_secs,
+                        };
+                        let _ = db.set_peer_next_audit_due(
+                            &peer_id,
+                            now.saturating_add(fallback_secs),
                         );
                     }
 

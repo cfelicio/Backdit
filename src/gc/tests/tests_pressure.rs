@@ -868,7 +868,7 @@ async fn gc_evicted_placement_returns_remote_evicted_without_audit_failure_metri
         .delete_for_owner(placement_id, owner_id.account().account_id())
         .await;
     let _ = obj_store.confirm_absent_durable(placement_id).await;
-    let evicted = host_db.finish_hosted_eviction(&pending).unwrap();
+    let evicted = host_db.finish_hosted_eviction(&pending, now).unwrap();
     assert_eq!(evicted.state, HostedPlacementState::Evicted);
 
     let failed_before = crate::metrics::snapshot().outbound_audits_failed_total;

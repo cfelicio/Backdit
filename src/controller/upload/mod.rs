@@ -298,6 +298,9 @@ impl Controller {
             .ok_or_else(|| ControllerError::Internal("Upload has no file identity".into()))?;
         let backup = self
             .metadata_work(move |db| {
+                if let Some(pending) = db.get_pending_backup_intent(file)? {
+                    return Ok(pending);
+                }
                 db.get_backup_intent(file)?
                     .ok_or_else(|| MetadataError::InvalidRecord("Backup intent is missing".into()))
             })
@@ -343,6 +346,7 @@ impl Controller {
             .await?;
         if let Some(expected_fp) = saved_fp
             && (current_fp.size != expected_fp.size
+                || current_fp.modified_unix_nanos != expected_fp.modified_unix_nanos
                 || current_fp.boundary_hash != expected_fp.boundary_hash)
         {
             return Err(ControllerError::FileModified);
@@ -447,29 +451,44 @@ impl Controller {
         if latest.direction == TransferDirection::Upload
             && let Some(file_id) = latest.file_id
         {
-            let has_intent = self
-                .metadata_work(move |db| Ok(db.get_backup_intent(file_id)?.is_some()))
+            let pending_overwrite = self
+                .metadata_work(move |db| db.get_pending_backup_intent(file_id))
                 .await?;
-            if has_intent {
-                let has_manifest = self
-                    .metadata_work(move |db| Ok(db.get_file(&file_id).is_ok()))
+            if let Some(pending) = pending_overwrite {
+                // Cancelling an in-progress overwrite must only clean up the staged V2 shards
+                // and leave the committed V1 manifest, intent, and placements completely intact.
+                let _ = self.retire_backup_intent_placements(&pending, false).await;
+                let version = pending.file_version_id;
+                let chunks = latest.total_chunks;
+                self.metadata_work(move |db| {
+                    db.clear_pending_backup_intent(file_id, version, chunks)
+                })
+                .await?;
+            } else {
+                let has_intent = self
+                    .metadata_work(move |db| Ok(db.get_backup_intent(file_id)?.is_some()))
                     .await?;
-                if has_manifest {
-                    self.delete_file_from_network(file_id).await?;
-                } else {
-                    self.delete_direct_file_from_network(file_id).await?;
+                if has_intent {
+                    let has_manifest = self
+                        .metadata_work(move |db| Ok(db.get_file(&file_id).is_ok()))
+                        .await?;
+                    if has_manifest {
+                        self.delete_file_from_network(file_id).await?;
+                    } else {
+                        self.delete_direct_file_from_network(file_id).await?;
+                    }
                 }
+                self.invalidate_file_durability(file_id);
+                self.metadata_work(move |db| {
+                    let _ = db.delete_file_health(&file_id);
+                    match db.delete_file(&file_id) {
+                        Ok(()) | Err(MetadataError::FileNotFound(_)) => Ok(()),
+                        Err(err) => Err(err),
+                    }
+                })
+                .await?;
+                self.mark_capsule_dirty();
             }
-            self.invalidate_file_durability(file_id);
-            self.metadata_work(move |db| {
-                let _ = db.delete_file_health(&file_id);
-                match db.delete_file(&file_id) {
-                    Ok(()) | Err(MetadataError::FileNotFound(_)) => Ok(()),
-                    Err(err) => Err(err),
-                }
-            })
-            .await?;
-            self.mark_capsule_dirty();
         }
         self.metadata_work(move |db| db.delete_transfer(&id))
             .await?;
@@ -688,13 +707,28 @@ impl Controller {
             None
         };
         let has_pack = members.is_some();
-        self.metadata_work({
-            let fm = file_manifest.clone();
-            let prog = progress.clone();
-            let mem = members.clone();
-            move |db| db.finish_backup_with_pack(&fm, &prog, mem.as_deref())
-        })
-        .await?;
+        let superseded = self
+            .metadata_work({
+                let fm = file_manifest.clone();
+                let prog = progress.clone();
+                let mem = members.clone();
+                move |db| {
+                    db.finish_backup_with_pack_returning_superseded(&fm, &prog, mem.as_deref())
+                }
+            })
+            .await?;
+        if let Some(old_intent) = superseded
+            && let Err(err) = self
+                .retire_backup_intent_placements(&old_intent, false)
+                .await
+        {
+            tracing::warn!(
+                file_id = %id,
+                old_version = %old_intent.file_version_id,
+                error = %err,
+                "Failed retiring superseded overwrite placements; background delete reaper will retry"
+            );
+        }
         if !has_pack {
             let local_path_to_save = persist_local_source.then(|| path.to_path_buf());
             self.metadata_work(move |db| {

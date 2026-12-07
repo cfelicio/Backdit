@@ -472,3 +472,34 @@ fn trusted_accounts_config_validation_is_keyed_by_account_id_and_separate_from_f
     });
     assert!(dup.validate().is_err());
 }
+
+#[test]
+fn legacy_512mib_bootstrap_triple_migrates_while_custom_overrides_stay_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+
+    // Exact legacy v0.1.3-v0.1.18 triple migrates to 64 MiB / 50% / 30%.
+    let mut legacy = BackditConfig::default();
+    legacy.storage.max_bootstrap_debt_bytes = 512 * 1024 * 1024;
+    legacy.storage.bootstrap_reclaim_threshold_bps = 8500;
+    legacy.storage.bootstrap_reclaim_target_bps = 7000;
+    let migrated = legacy.normalized_for_env(&cfg_path, |_| None).unwrap();
+    assert_eq!(
+        migrated.storage.max_bootstrap_debt_bytes,
+        crate::metadata::MAX_BOOTSTRAP_DEBT_BYTES
+    );
+    assert_eq!(migrated.storage.bootstrap_reclaim_threshold_bps, 5000);
+    assert_eq!(migrated.storage.bootstrap_reclaim_target_bps, 3000);
+
+    // Custom operator override (e.g. 512 MiB with custom 90% threshold) is preserved.
+    let mut custom = BackditConfig::default();
+    custom.storage.max_bootstrap_debt_bytes = 512 * 1024 * 1024;
+    custom.storage.bootstrap_reclaim_threshold_bps = 9000;
+    custom.storage.bootstrap_reclaim_target_bps = 7000;
+    let preserved = custom.normalized_for_env(&cfg_path, |_| None).unwrap();
+    assert_eq!(
+        preserved.storage.max_bootstrap_debt_bytes,
+        512 * 1024 * 1024
+    );
+    assert_eq!(preserved.storage.bootstrap_reclaim_threshold_bps, 9000);
+}

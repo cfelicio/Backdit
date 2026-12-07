@@ -138,6 +138,7 @@ impl Sentinel {
         match self.db.list_files_with_peer(peer_id) {
             Ok(affected_files) => {
                 let mut queued = 0usize;
+                let mut failed = 0usize;
                 let mut skipped_dedup = 0usize;
                 let mut touched_files = HashSet::new();
                 let policy = self.config.active().repair.policy;
@@ -152,16 +153,28 @@ impl Sentinel {
                         && let Ok(manifest) = self.db.get_file(&file_id)
                         && let Ok(stripe_count) = manifest.profile.stripe_count(manifest.size)
                     {
+                        let mut file_failed = false;
                         for stripe in 0..stripe_count {
                             let key = crate::metadata::repair_policy::RepairKey {
                                 file: file_id,
                                 version: backup.file_version_id,
                                 stripe,
                             };
-                            let _ = self.db.request_manual_repair(key, now, &policy);
+                            if let Err(err) = self.db.request_manual_repair(key, now, &policy) {
+                                warn!(file_id = %file_id, stripe, error = %err, "Failed queueing repair for banned peer");
+                                file_failed = true;
+                            }
                         }
-                        queued += 1;
-                        metrics::inc_repair_queue_enqueued();
+                        if file_failed {
+                            failed += 1;
+                            repairs_queued.remove(&file_id);
+                        } else {
+                            queued += 1;
+                            metrics::inc_repair_queue_enqueued();
+                        }
+                    } else {
+                        failed += 1;
+                        repairs_queued.remove(&file_id);
                     }
                 }
 
@@ -174,18 +187,18 @@ impl Sentinel {
                     );
                 }
 
-                if queued > 0 || skipped_dedup > 0 {
+                if queued > 0 || skipped_dedup > 0 || failed > 0 {
                     info!(
-                        "Peer banned - queued {} repairs ({} skipped as duplicates)",
-                        queued, skipped_dedup
+                        "Peer banned - queued {} repairs ({} skipped as duplicates, {} failed)",
+                        queued, skipped_dedup, failed
                     );
                 }
 
-                0
+                failed
             }
             Err(e) => {
                 warn!("Failed to find affected files for banned peer: {}", e);
-                0
+                1
             }
         }
     }

@@ -542,7 +542,7 @@ pub(super) async fn publish_recovery_capsule_internal(
     let mut clear_dirty_gen: Option<u64> = None;
     let mut replaced_active_segments = false;
 
-    if local_state.published_root.is_none() {
+    if local_state.published_root.is_none() || local_state.active_segments.is_empty() {
         let (dirty_gen, payload, ledgers) = run_db_blocking(|| {
             metadata
                 .export_recovery_snapshot_with_gen()

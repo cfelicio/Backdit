@@ -277,6 +277,7 @@ async fn production_file_private_resume_preserves_unknown_placement_and_rejects_
         bytes.truncate(length);
         let input = owner.disk.temp.path().join("resume.bin");
         tokio::fs::write(&input, &bytes).await.unwrap();
+        let orig_mtime = std::fs::metadata(&input).unwrap().modified().unwrap();
         let (started_tx, started) = tokio::sync::oneshot::channel();
         let (release, held) = std::sync::mpsc::channel();
         host.host.test_after_publication(move || {
@@ -329,6 +330,12 @@ async fn production_file_private_resume_preserves_unknown_placement_and_rejects_
         ));
         assert_eq!(host.objects.usage().await.unwrap().object_count, 1);
         tokio::fs::write(&input, &bytes).await.unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&input)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
         assert_eq!(controller.resume_upload(transfer.id).await.unwrap(), file);
         assert_eq!(
             owner

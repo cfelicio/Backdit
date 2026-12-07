@@ -30,6 +30,10 @@ pub struct HostedPlacementRecord {
     /// Optional Unix timestamp deadline when this surplus shard entered graceful `Draining`
     /// (72h grace period before rate-limited forced eviction).
     pub draining_deadline: Option<u64>,
+    /// Unix timestamp when this placement transitioned to `HostedPlacementState::Evicted`
+    /// (`0` for non-evicted records). Used to enforce the 90-day `RemoteError::Evicted`
+    /// tombstone retention window independent of original `receipt.stored_at`.
+    pub evicted_at: u64,
 }
 impl HostedPlacementRecord {
     pub fn validate(&self) -> Result<(), MetadataError> {
@@ -84,6 +88,7 @@ impl MetadataDb {
             receipt,
             state: HostedPlacementState::Prepared,
             draining_deadline: None,
+            evicted_at: 0,
         };
         let mut transaction = self.begin_write_critical()?;
         transaction.set_durability(Durability::Immediate)?;
@@ -136,6 +141,7 @@ impl MetadataDb {
                 receipt,
                 state: HostedPlacementState::Prepared,
                 draining_deadline: None,
+                evicted_at: 0,
             },
         )
     }
@@ -157,6 +163,7 @@ impl MetadataDb {
                 receipt: expected.receipt.clone(),
                 state: HostedPlacementState::Committed,
                 draining_deadline: expected.draining_deadline,
+                evicted_at: 0,
             },
         )
     }
@@ -247,6 +254,7 @@ impl MetadataDb {
                 receipt: expected.receipt.clone(),
                 state: HostedPlacementState::Deleted,
                 draining_deadline: None,
+                evicted_at: 0,
             },
         )
     }
@@ -254,6 +262,7 @@ impl MetadataDb {
     pub fn finish_hosted_eviction(
         &self,
         expected: &HostedPlacementRecord,
+        now: u64,
     ) -> Result<HostedPlacementRecord, MetadataError> {
         if !matches!(
             expected.state,
@@ -261,12 +270,18 @@ impl MetadataDb {
         ) {
             return Err(conflict());
         }
+        let evicted_at = if expected.evicted_at > 0 {
+            expected.evicted_at
+        } else {
+            now
+        };
         self.change_hosted_record(
             expected,
             HostedPlacementRecord {
                 receipt: expected.receipt.clone(),
                 state: HostedPlacementState::Evicted,
                 draining_deadline: None,
+                evicted_at,
             },
         )
     }
@@ -325,8 +340,15 @@ impl MetadataDb {
         let expired: Vec<PlacementId> = records
             .into_iter()
             .filter(|r| {
-                r.state == HostedPlacementState::Evicted
-                    && now.saturating_sub(r.receipt.stored_at) >= retention_secs
+                if r.state != HostedPlacementState::Evicted {
+                    return false;
+                }
+                let anchor = if r.evicted_at > 0 {
+                    r.evicted_at
+                } else {
+                    r.receipt.stored_at
+                };
+                now.saturating_sub(anchor) >= retention_secs
             })
             .map(|r| r.receipt.placement_id)
             .collect();
@@ -560,4 +582,77 @@ fn decode_revocation(key: &[u8], bytes: &[u8]) -> Result<DeviceRevocation, Metad
         ));
     }
     Ok(revocation)
+}
+
+#[cfg(test)]
+mod eviction_retention_tests {
+    use super::*;
+    use crate::identity::IdentityBundle;
+    use crate::metadata::{PlacementId, ReceiptBinding, StorageReceipt};
+
+    #[test]
+    fn evicted_at_retains_tombstone_for_old_shard_within_90d_window() {
+        let db = MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap();
+        let stored_at = 1_700_000_000u64;
+        let owner_m = bip39::Mnemonic::parse(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap();
+        let host_m = bip39::Mnemonic::parse(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        )
+        .unwrap();
+        let owner = IdentityBundle::from_mnemonic(&owner_m, stored_at).unwrap();
+        let host = IdentityBundle::from_mnemonic(&host_m, stored_at).unwrap();
+        let pid = PlacementId::random();
+        let binding = ReceiptBinding {
+            placement_id: pid,
+            owner_account_id: owner.account().account_id(),
+            storage_recipient_public_key: owner.account().storage_recipient_public(),
+            source_size: 4096,
+            sealed_size: 4168,
+            sealed_root: [10u8; 32],
+            sealed_audit_root: [11u8; 32],
+            store_fingerprint: [9u8; 32],
+        };
+        let receipt = StorageReceipt::sign(
+            binding,
+            stored_at,
+            host.certificate(),
+            host.device_keypair(),
+        )
+        .unwrap();
+        let prep = db.prepare_hosted_placement(receipt).unwrap();
+        let committed = db.commit_hosted_placement(&prep).unwrap();
+        let del = db
+            .begin_hosted_delete(committed.receipt.placement_id, owner.account().account_id())
+            .unwrap()
+            .unwrap();
+        // Evict the shard 120 days after it was originally stored.
+        let evict_now = stored_at + 120 * 86_400;
+        let evicted = db.finish_hosted_eviction(&del, evict_now).unwrap();
+        assert_eq!(evicted.state, HostedPlacementState::Evicted);
+        assert_eq!(evicted.evicted_at, evict_now);
+
+        // Pruning in the same GC cycle (or 89 days later) MUST keep the tombstone alive.
+        assert_eq!(
+            db.prune_expired_evicted_placements(evict_now, 90 * 86_400)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.prune_expired_evicted_placements(evict_now + 89 * 86_400, 90 * 86_400)
+                .unwrap(),
+            0
+        );
+        assert!(db.get_hosted_placement(pid).unwrap().is_some());
+
+        // Pruning >= 90 days after eviction removes the tombstone cleanly.
+        assert_eq!(
+            db.prune_expired_evicted_placements(evict_now + 90 * 86_400, 90 * 86_400)
+                .unwrap(),
+            1
+        );
+        assert!(db.get_hosted_placement(pid).unwrap().is_none());
+    }
 }

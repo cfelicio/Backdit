@@ -261,7 +261,7 @@ impl MetadataDb {
 
             if let Some(root) = root_body {
                 let restored_state = LocalRecoveryState {
-                    published_root: None,
+                    published_root: Some(root.clone()),
                     active_segments: Vec::new(),
                     retiring_placements: restored_retiring,
                     staged_segments: Vec::new(),
