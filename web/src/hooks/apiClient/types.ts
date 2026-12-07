@@ -37,6 +37,13 @@ export interface StatusResponse {
     /** Issue #4: Actionable NAT reachability hint ("public" | "private" | "relay_only" | "unknown") */
     nat_reachability?: string;
 
+    /** Structured inbound reachability diagnostic ("probing" | "direct_dual_stack" | "direct_ipv4" | "direct_ipv6_only" | "relayed_cgnat") */
+    reachability_diagnostic?: {
+        kind: 'probing' | 'direct_dual_stack' | 'direct_ipv4' | 'direct_ipv6_only' | 'relayed_cgnat' | string;
+        label: string;
+        detail: string;
+    };
+
     /** Issue #4: Listening addresses (multiaddrs) for diagnostics */
     listening_addresses?: string[];
     /** True when an IPv4 listener is active */

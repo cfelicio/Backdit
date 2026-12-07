@@ -350,13 +350,30 @@ export function Dashboard() {
               Metered Mode On
             </Link>
           )}
-          <NatStatusBadge status={status.nat_reachability ?? status.nat_status ?? 'unknown'} />
+          <NatStatusBadge
+            status={status.nat_reachability ?? status.nat_status ?? 'unknown'}
+            diagnostic={status.reachability_diagnostic}
+          />
           <span className={`badge ${status.connected_peers > 0 ? 'badge-success' : 'badge-danger'}`}>
             <span className={`status-dot ${status.connected_peers > 0 ? 'good pulse' : 'bad'}`} />
             {status.connected_peers > 0 ? 'Online' : 'Offline'}
           </span>
         </div>
       </div>
+
+      {status.reachability_diagnostic?.kind === 'relayed_cgnat' && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-[var(--text-secondary)] flex items-start justify-between gap-3"
+        >
+          <div>
+            <span className="font-semibold text-amber-400">
+              {status.reachability_diagnostic.label}:
+            </span>{' '}
+            {status.reachability_diagnostic.detail}
+          </div>
+        </div>
+      )}
 
       {alertBannerEl}
 

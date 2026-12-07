@@ -38,20 +38,29 @@ fn is_repair_store_failover_error(err: &NetworkError) -> bool {
     )
 }
 
-fn host_fits_subnet_cap(
+fn host_subnet_tier(
     addrs: &[String],
     subnet_counts: &HashMap<SubnetPrefix, usize>,
     allow_local_network: bool,
-) -> bool {
-    !extract_subnet_prefixes(addrs).iter().any(|prefix| {
+) -> Option<usize> {
+    let mut max_tier = 0usize;
+    for prefix in extract_subnet_prefixes(addrs) {
         let enforce = match prefix {
             SubnetPrefix::V4(_) | SubnetPrefix::V6(_) => {
                 !allow_local_network || prefix.is_public_subnet()
             }
             SubnetPrefix::Relayed => false,
         };
-        enforce && *subnet_counts.get(prefix).unwrap_or(&0) >= MAX_SHARDS_PER_PUBLIC_SUBNET
-    })
+        if !enforce {
+            continue;
+        }
+        let count = *subnet_counts.get(&prefix).unwrap_or(&0);
+        if count >= MAX_SHARDS_PER_PUBLIC_SUBNET {
+            return None;
+        }
+        max_tier = max_tier.max(count);
+    }
+    Some(max_tier)
 }
 
 fn select_repair_shard_indices(
@@ -448,15 +457,25 @@ impl Controller {
             .filter_map(|r| r.host.as_ref().map(|h| h.account_id))
             .collect();
 
+        let mut surviving_subnet_counts: HashMap<SubnetPrefix, usize> = HashMap::new();
+        for row in &committed_rows {
+            if !failed_indices.contains(&row.shard_index)
+                && let Some(ref h) = row.host
+            {
+                adjust_subnet_counts(&h.addresses, &mut surviving_subnet_counts, 1);
+            }
+        }
+
         let mut repair_pool = Vec::new();
         let enforce_distinct =
             backup.policy == BackupPolicy::IndependentHosts || is_open_alpha_rebalance;
         let candidate_hosts = self
-            .select_candidate_hosts(
+            .select_candidate_hosts_with_subnets(
                 backup.owner_account_id,
                 &current_host_accounts,
                 enforce_distinct,
                 failed_indices.len(),
+                Some(&surviving_subnet_counts),
                 &mut repair_pool,
             )
             .await?;
@@ -780,6 +799,11 @@ impl Controller {
                         Vec<String>,
                     )> = None;
                     for pass in 0..2 {
+                        let mut overflow_candidate: Option<(
+                            crate::network::protocol::HostEndpoint,
+                            Vec<String>,
+                        )> = None;
+                        let mut deferred_pool = Vec::new();
                         while !repair_pool.is_empty() {
                             let cand = repair_pool.remove(0);
                             if cand.account == backup.owner_account_id
@@ -793,16 +817,32 @@ impl Controller {
                                 .placement_addresses(cand.peer)
                                 .await
                                 .unwrap_or_default();
-                            if !host_fits_subnet_cap(
+                            match host_subnet_tier(
                                 &addrs,
                                 &stripe_subnet_counts,
                                 allow_local_network,
                             ) {
-                                continue;
+                                Some(0) => {
+                                    next_candidate = Some((cand, addrs));
+                                    break;
+                                }
+                                Some(_) => {
+                                    if overflow_candidate.is_none() {
+                                        overflow_candidate = Some((cand, addrs));
+                                    } else {
+                                        deferred_pool.push(cand);
+                                    }
+                                }
+                                None => {}
                             }
-                            next_candidate = Some((cand, addrs));
-                            break;
                         }
+                        if next_candidate.is_none() {
+                            next_candidate = overflow_candidate;
+                        } else if let Some((ov_cand, _)) = overflow_candidate {
+                            deferred_pool.insert(0, ov_cand);
+                        }
+                        deferred_pool.append(&mut repair_pool);
+                        repair_pool = deferred_pool;
                         if next_candidate.is_some() || refreshed_pool || pass == 1 {
                             break;
                         }
@@ -813,11 +853,12 @@ impl Controller {
                             .count()
                             .max(1);
                         if let Ok(mut extra) = self
-                            .select_candidate_hosts(
+                            .select_candidate_hosts_with_subnets(
                                 backup.owner_account_id,
                                 &used_accounts,
                                 enforce_distinct,
                                 extra_needed,
+                                Some(&stripe_subnet_counts),
                                 &mut repair_pool,
                             )
                             .await

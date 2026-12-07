@@ -13,12 +13,24 @@ use backdit::metadata::MetadataDb;
 use backdit::network::start_network_runtime;
 use backdit::paths;
 use backdit::recovery::{
-    RecoveryCapsule, RecoveryRestoreOptions, next_capsule_sequence, restore_clean_machine,
+    RecoveryCapsule, RecoveryCheckpoint, RecoveryRestoreOptions, next_capsule_sequence,
+    restore_clean_machine,
 };
 use backdit::runtime_config::RuntimeConfig;
 
 #[derive(Subcommand)]
 pub enum RecoveryAction {
+    /// Print an offline anti-rollback Recovery Capsule checkpoint for clean-machine restore
+    Checkpoint {
+        /// Optional metadata data directory override
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+
+        /// Output structured JSON instead of a single checkpoint line
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
     /// Export a sealed disaster recovery capsule from local metadata
     Export {
         /// Optional destination path for the exported capsule binary
@@ -48,8 +60,17 @@ pub enum RecoveryAction {
         #[arg(long)]
         peer: Vec<String>,
 
+        /// Offline recovery checkpoint string (`bkdt-ckpt-v1:...`) from `backdit recovery checkpoint`
+        /// to prevent DHT rollback or same-sequence equivocation during clean-machine restore
+        #[arg(long, value_name = "CHECKPOINT")]
+        checkpoint: Option<String>,
+
+        /// Minimum acceptable Recovery Capsule sequence number (combined with `--checkpoint` via max)
+        #[arg(long, value_name = "SEQUENCE")]
+        min_sequence: Option<u64>,
+
         /// Explicitly allow hydrating an older/stale capsule if the newest replicas are unreachable
-        /// or behind the local metadata monotonic sequence floor
+        /// or behind the local metadata monotonic sequence floor / offline checkpoint
         #[arg(long, default_value_t = false)]
         allow_stale_capsule: bool,
 
@@ -63,12 +84,15 @@ pub enum RecoveryAction {
 
 pub fn run_recovery(action: RecoveryAction) -> Result<()> {
     match action {
+        RecoveryAction::Checkpoint { data_dir, json } => run_checkpoint(data_dir, json),
         RecoveryAction::Export { output, data_dir } => run_export(output, data_dir),
         RecoveryAction::Restore {
             mnemonic,
             mnemonic_file,
             data_dir,
             peer,
+            checkpoint,
+            min_sequence,
             allow_stale_capsule,
             allow_degraded_hosts,
         } => run_restore(
@@ -76,10 +100,131 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
             mnemonic_file,
             data_dir,
             peer,
+            checkpoint,
+            min_sequence,
             allow_stale_capsule,
             allow_degraded_hosts,
         ),
     }
+}
+
+fn run_checkpoint(data_dir: Option<PathBuf>, json_output: bool) -> Result<()> {
+    let loaded_config = BackditConfig::load().unwrap_or_default();
+    let custom_data_dir = data_dir.is_some();
+    let resolved_data_dir = match data_dir {
+        Some(p) => p,
+        None => paths::try_data_dir().context("Failed to determine data directory")?,
+    };
+
+    // If using the default data dir and the daemon is running, delegate to GET /api/v1/recovery/checkpoint
+    // so we don't contend on the exclusive `metadata.redb` file lock.
+    if !custom_data_dir
+        && let Ok(Some(api_val)) = fetch_checkpoint_from_running_daemon(&loaded_config)
+    {
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&api_val)?);
+        } else if let Some(ckpt) = api_val.get("checkpoint").and_then(|v| v.as_str()) {
+            println!("{ckpt}");
+        } else {
+            bail!("Daemon returned malformed checkpoint response");
+        }
+        return Ok(());
+    }
+
+    let identity_path =
+        paths::try_identity_bundle_path().context("Failed to determine identity path")?;
+    if !identity_path.exists() {
+        bail!(
+            "Identity bundle not found at {}. Is this node initialized?",
+            identity_path.display()
+        );
+    }
+    let bundle = IdentityBundle::load(&identity_path).context("Failed to load node identity")?;
+    let db_path = resolved_data_dir.join("metadata.redb");
+    if !db_path.exists() {
+        bail!("Metadata database not found at {}", db_path.display());
+    }
+    let db = MetadataDb::open(&db_path, &loaded_config.metadata).map_err(|e| {
+        super::helpers::map_db_lock_error(
+            anyhow::Error::new(e).context("Failed to open metadata database"),
+            false,
+        )
+    })?;
+    let recovery_state = db
+        .load_local_recovery_state()
+        .context("Failed to load local recovery state")?;
+    let Some(root) = recovery_state.published_root.filter(|r| r.sequence > 0) else {
+        bail!(
+            "No Recovery Capsule has been published yet (sequence is 0). Back up at least one file or wait for capsule publication."
+        );
+    };
+    let checkpoint = RecoveryCheckpoint::from_root_body(bundle.account().account_id(), &root)
+        .context("Failed to derive recovery checkpoint")?;
+
+    if json_output {
+        let obj = serde_json::json!({
+            "checkpoint": checkpoint.encode(),
+            "account_id_prefix": hex::encode(checkpoint.account_id_prefix),
+            "sequence": checkpoint.sequence,
+            "capsule_hash": hex::encode(checkpoint.capsule_hash),
+            "created_at": root.timestamp,
+        });
+        println!("{}", serde_json::to_string_pretty(&obj)?);
+    } else {
+        println!("{}", checkpoint.encode());
+    }
+    Ok(())
+}
+
+fn fetch_checkpoint_from_running_daemon(
+    config: &BackditConfig,
+) -> Result<Option<serde_json::Value>> {
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let port = backdit::api::configured_api_port_for(Some(config));
+    let config_dir = paths::try_config_dir().unwrap_or_else(|_| config.storage.data_dir.clone());
+    let Ok(token_raw) = std::fs::read_to_string(config_dir.join("api_token")) else {
+        return Ok(None);
+    };
+    let token = token_raw.trim().to_string();
+    if token.is_empty() {
+        return Ok(None);
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let Ok(Ok(mut stream)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let req = format!(
+            "GET /api/v1/recovery/checkpoint HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await?;
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+            .await??;
+        let Some((headers, body)) = response.split_once("\r\n\r\n") else {
+            return Ok(None);
+        };
+        let status_line = headers.lines().next().unwrap_or("");
+        if status_line.contains(" 200 ") {
+            let parsed: serde_json::Value = serde_json::from_str(body)?;
+            return Ok(Some(parsed));
+        }
+        if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(body)
+            && let Some(msg) = err_json.get("error").and_then(|v| v.as_str())
+        {
+            bail!("{msg}");
+        }
+        bail!("Daemon returned error status: {status_line}");
+    })
 }
 
 fn run_export(output: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> {
@@ -146,14 +291,23 @@ fn run_export(output: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_restore(
     mnemonic: Option<String>,
     mnemonic_file: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     peers: Vec<String>,
+    checkpoint_str: Option<String>,
+    min_sequence: Option<u64>,
     allow_stale_capsule: bool,
     allow_degraded_hosts_flag: Option<bool>,
 ) -> Result<()> {
+    let parsed_checkpoint = match checkpoint_str {
+        Some(raw) => Some(RecoveryCheckpoint::parse(&raw).context(
+            "Invalid --checkpoint value (expected output from `backdit recovery checkpoint`)",
+        )?),
+        None => None,
+    };
     let words = Zeroizing::new(if let Some(m) = mnemonic {
         let m = Zeroizing::new(m);
         m.split_whitespace()
@@ -229,13 +383,26 @@ fn run_restore(
         _ => IdentityBundle::from_mnemonic(&parsed_mnemonic, now)?,
     };
 
+    if let Some(ckpt) = parsed_checkpoint {
+        ckpt.verify_account(identity.account().account_id())
+            .context("Recovery checkpoint does not match restored account")?;
+    }
+
     let node_keypair = identity.device_keypair().clone();
     let cancel = CancellationToken::new();
+
+    let combined_min_floor = match (existing_sequence_floor, min_sequence) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
 
     let restore_options = RecoveryRestoreOptions {
         allow_stale: allow_stale_capsule,
         allow_degraded_hosts,
-        min_sequence_floor: existing_sequence_floor,
+        min_sequence_floor: combined_min_floor,
+        checkpoint: parsed_checkpoint,
     };
 
     let rt = tokio::runtime::Runtime::new()?;

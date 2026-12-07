@@ -103,7 +103,16 @@ async fn print_status() -> anyhow::Result<()> {
     println!("Peer ID:             {peer_id}");
     println!("Daemon Status:       ONLINE (127.0.0.1:{port})");
     println!("Connected Peers:     {connected_peers}");
-    println!("NAT Reachability:    {nat_reachability}");
+    if let Some(diag) = status.get("reachability_diagnostic")
+        && let Some(label) = diag.get("label").and_then(|v| v.as_str())
+    {
+        println!("NAT Reachability:    {label}");
+        if let Some(detail) = diag.get("detail").and_then(|v| v.as_str()) {
+            println!("Reachability Note:   {detail}");
+        }
+    } else {
+        println!("NAT Reachability:    {nat_reachability}");
+    }
     println!("DHT Mode:            {dht_mode}");
     println!();
     println!("YOUR STORAGE");

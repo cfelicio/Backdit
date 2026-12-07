@@ -468,6 +468,11 @@ pub async fn get_status(
     let durability = db_snapshot.durability.clone();
     let survival_state = db_snapshot.survival_state.clone();
 
+    let reachability_diagnostic = Some(crate::api::classify_reachability_diagnostic(
+        nat_reachability.as_deref().unwrap_or(&nat_status),
+        &reachability.external_addresses,
+    ));
+
     Ok(Json(StatusResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         peer_id: state.peer_id.clone(),
@@ -528,6 +533,7 @@ pub async fn get_status(
         self_integrity_checked_at: self_integrity.checked_at,
         self_integrity_change_detected_at: self_integrity.last_change_detected_at,
         build_provenance_json,
+        reachability_diagnostic,
         build_provenance_sha256,
     }))
 }

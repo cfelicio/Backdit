@@ -105,6 +105,8 @@ backdit put "$ARCHIVE" | tee -a /var/log/backdit-backups.log
 rm -f "$ARCHIVE"
 ```
 
+> **Note on Zero-WAN repair:** Immediately deleting the staged `$ARCHIVE` disables local-source Zero-WAN repair (`TABLE_LOCAL_SOURCES`), so future stripe repairs must fall back to downloading `8` peer shards over the WAN. Whenever disk space allows, point `backdit put` at retained archives (such as Proxmox `vzdump` files or persistent read-only snapshot archives) instead of ephemeral staging files.
+
 #### Example B: Proxmox VE `vzdump` Hook Script (`/usr/local/bin/vzdump-backdit-hook.sh`)
 Configure `script: /usr/local/bin/vzdump-backdit-hook.sh` in `/etc/vzdump.conf` so completed VM/LXC backups upload automatically:
 
@@ -186,6 +188,14 @@ If your machine or drive fails completely, you can recover your backed-up files 
 1. Launch Backdit on the replacement machine (`backdit daemon --open` or `backdit init`), choose **Recover Existing Account**, and enter your 24-word phrase (plus your bootnodes if not using defaults).
 2. Backdit queries the DHT once for your signed `RecoveryRootCapsule`, verifies its Ed25519 signature across confirming hosts, hydrates a temporary staging database, and atomically moves it into `metadata.redb` only after decode and hydration succeed (failed restores never leave a partial `metadata.redb`).
    - **Small-swarm vs. full-swarm recovery:** In production (`>= 14` hosts / strict mode), both publisher and decoder enforce 14 distinct `AccountId`s per recovery segment. While the early-alpha public mesh bootstraps with fewer than 14 independent nodes, `allow_degraded_open_mesh = true` (or `BACKDIT_ALLOW_DEGRADED_OPEN_MESH=true` / `BACKDIT_ALLOW_DEGRADED_BACKUPS=true`) allows round-robin `DegradedAlpha` placement across available hosts (with automatic background rebalancing once 14+ hosts join), and `backdit recovery restore` automatically honors the same switch (or `--allow-degraded-hosts true|false` to override explicitly).
+   - **Offline anti-rollback checkpoints (`v0.1.17`):** Periodically run `backdit recovery checkpoint` (or `--json`) on your healthy node and save the printed `bkdt-ckpt-v1:...` string alongside your 24-word phrase. During clean-machine restore, pass `--checkpoint <STRING>` (and/or `--min-sequence <u64>`) to `backdit recovery restore` so Backdit fails closed if eclipsed DHT providers serve an older or conflicting capsule:
+     ```bash
+     # On your healthy node:
+     backdit recovery checkpoint
+
+     # On a clean replacement machine:
+     backdit recovery restore --mnemonic-file ./mnemonic.txt --checkpoint "bkdt-ckpt-v1:<prefix>:<seq>:<hash>"
+     ```
    - **Live upload progress:** Both the Web UI Transfers panel and CLI `backdit put` stream live sub-stripe byte progress, speed, and ETA from the first second of an upload while preserving atomic 64 MB stripe checkpoints in `metadata.redb`.
 3. Restore your files via the Web UI (**Files -> Restore**) or CLI (`backdit get <file_id> <output>`).
 

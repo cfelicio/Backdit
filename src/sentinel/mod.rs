@@ -193,6 +193,10 @@ pub struct Sentinel {
     durability: Option<Arc<crate::controller::durability::DurabilityMonitor>>,
     /// Shared mutex serializing Recovery Capsule publish and segment repair with Controller.
     capsule_publish_lock: Arc<tokio::sync::Mutex<()>>,
+    /// In-memory per-placement last-audited Unix timestamp for LRA + 1 random audit sweeps
+    /// (pruned each cycle to active committed placements; no `metadata.redb` schema change).
+    last_audited_placements:
+        Arc<std::sync::Mutex<std::collections::HashMap<crate::metadata::PlacementId, u64>>>,
 }
 
 impl Sentinel {
@@ -248,6 +252,9 @@ impl Sentinel {
             bandwidth_manager: None,
             durability: None,
             capsule_publish_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_audited_placements: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
@@ -274,6 +281,9 @@ impl Sentinel {
             bandwidth_manager: None,
             durability: None,
             capsule_publish_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_audited_placements: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 

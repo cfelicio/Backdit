@@ -280,6 +280,44 @@ pub async fn audit_file_handler(
     Ok(Json(result))
 }
 
+/// GET /api/v1/recovery/checkpoint - Compute offline anti-rollback Recovery Capsule checkpoint
+pub async fn recovery_checkpoint_handler(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let controller = state
+        .controller
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Daemon unavailable"))?;
+    let account_id = controller.identity.account().account_id();
+    let db = state.db.clone();
+    let recovery_state = state
+        .workers
+        .spawn_blocking(move || db.load_local_recovery_state())
+        .await
+        .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"))?
+        .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"))?;
+
+    let Some(root) = recovery_state.published_root.filter(|r| r.sequence > 0) else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "No Recovery Capsule has been published yet (sequence is 0). Back up at least one file or wait for capsule publication.",
+        ));
+    };
+
+    let checkpoint = crate::recovery::RecoveryCheckpoint::from_root_body(account_id, &root)
+        .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"))?;
+
+    Ok(Json(serde_json::json!({
+        "checkpoint": checkpoint.encode(),
+        "account_id_prefix": hex::encode(checkpoint.account_id_prefix),
+        "sequence": checkpoint.sequence,
+        "capsule_hash": hex::encode(checkpoint.capsule_hash),
+        "created_at": root.timestamp,
+    })))
+}
+
 /// POST /api/v1/recovery/publish - Trigger on-demand recovery capsule publishing
 pub async fn publish_recovery_handler(
     State(state): State<Arc<ApiState>>,

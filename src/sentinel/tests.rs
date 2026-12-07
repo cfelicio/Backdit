@@ -1373,3 +1373,83 @@ async fn degraded_alpha_diversity_rebalance_ignores_bootnodes_and_never_clamps_1
         "14/14 DegradedAlpha file must report intentional small-swarm durability, not degraded"
     );
 }
+
+#[test]
+fn lra_plus_random_sweep_covers_all_placements_includes_random_slot_and_prunes_deleted() {
+    use super::audits::{prune_last_audited_map, select_lra_plus_random_placements};
+    use crate::account::AccountId;
+    use crate::metadata::{PlacementId, PlacementRecord, PlacementState};
+    use rand::SeedableRng;
+    use std::collections::{HashMap, HashSet};
+
+    let owner_acct = AccountId::from_public_key(
+        ed25519_dalek::SigningKey::from_bytes(&[1u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    )
+    .unwrap();
+    let make_placement = |idx: u16| PlacementRecord {
+        id: PlacementId::random(),
+        owner_account_id: owner_acct,
+        file_id: uuid::Uuid::new_v4(),
+        file_version_id: uuid::Uuid::new_v4(),
+        chunk_index: 0,
+        shard_index: idx,
+        source_size: 4096,
+        source_hash: [idx as u8; 32],
+        storage_recipient_public_key: [2u8; 32],
+        host: None,
+        state: PlacementState::Committed,
+        receipt: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+
+    // 1. Over repeated cycles with intensity=3 over 10 placements (2 LRA + 1 random),
+    //    every placement must be covered within ceil(10 / 2) = 5 cycles deterministically.
+    let placements: Vec<PlacementRecord> = (0..10).map(make_placement).collect();
+    let mut last_audited: HashMap<PlacementId, u64> = HashMap::new();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+    for cycle in 1u64..=5 {
+        let picked =
+            select_lra_plus_random_placements(placements.clone(), 3, &last_audited, &mut rng);
+        assert_eq!(picked.len(), 3);
+        let unique: HashSet<PlacementId> = picked.iter().map(|p| p.id).collect();
+        assert_eq!(unique.len(), 3, "selected placements must be distinct");
+        for p in picked {
+            last_audited.insert(p.id, cycle * 100);
+        }
+    }
+    assert_eq!(
+        last_audited.len(),
+        placements.len(),
+        "LRA + 1 random must cover every placement deterministically without starvation"
+    );
+
+    // 2. When 2 oldest placements have timestamp 10 and the rest have timestamp 1000,
+    //    intensity=3 must pick both oldest (LRA) plus 1 non-LRA random slot from the rest.
+    let mut skewed_map: HashMap<PlacementId, u64> = HashMap::new();
+    for (i, p) in placements.iter().enumerate() {
+        skewed_map.insert(p.id, if i < 2 { 10 } else { 1000 });
+    }
+    let picked = select_lra_plus_random_placements(placements.clone(), 3, &skewed_map, &mut rng);
+    assert_eq!(picked.len(), 3);
+    let picked_ids: HashSet<PlacementId> = picked.iter().map(|p| p.id).collect();
+    assert!(picked_ids.contains(&placements[0].id));
+    assert!(picked_ids.contains(&placements[1].id));
+    assert!(
+        picked.iter().any(|p| skewed_map[&p.id] == 1000),
+        "must include 1 random non-LRA placement when peer_placements.len() > intensity"
+    );
+
+    // 3. When peer_placements.len() <= intensity, all placements are returned.
+    let small_picked =
+        select_lra_plus_random_placements(placements[..2].to_vec(), 3, &skewed_map, &mut rng);
+    assert_eq!(small_picked.len(), 2);
+
+    // 4. Pruned/deleted placements are evicted from the in-memory map.
+    let active: HashSet<PlacementId> = placements[..4].iter().map(|p| p.id).collect();
+    prune_last_audited_map(&mut last_audited, &active);
+    assert_eq!(last_audited.len(), 4);
+    assert!(last_audited.keys().all(|id| active.contains(id)));
+}

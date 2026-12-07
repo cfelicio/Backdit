@@ -12,14 +12,17 @@ use discover::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryRestoreOptions {
     /// Explicitly allow hydrating an older/stale capsule if the newest replicas are unreachable
-    /// or behind the local metadata monotonic sequence floor.
+    /// or behind the local metadata monotonic sequence floor / offline checkpoint.
     pub allow_stale: bool,
     /// Honor the `< 14`-peer relaxation switch (`allow_degraded_open_mesh` /
     /// `allow_degraded_backups`) when validating segment distinct-account diversity.
     pub allow_degraded_hosts: bool,
-    /// Optional external monotonic sequence floor (e.g. read from an existing `metadata.redb`
-    /// prior to atomic staging-DB replacement).
+    /// Optional external monotonic sequence floor (e.g. from an existing `metadata.redb`
+    /// or `--min-sequence` CLI flag).
     pub min_sequence_floor: Option<u64>,
+    /// Optional offline recovery checkpoint (`--checkpoint`) enforcing a minimum sequence
+    /// and exact root-body hash when `discovered_seq == checkpoint.sequence`.
+    pub checkpoint: Option<crate::recovery::RecoveryCheckpoint>,
 }
 
 async fn recover_single_segment(
@@ -132,6 +135,9 @@ pub async fn restore_clean_machine(
     RecoveryError,
 > {
     let account = identity.account();
+    if let Some(checkpoint) = options.checkpoint {
+        checkpoint.verify_account(account.account_id())?;
+    }
     let locator = compute_capsule_locator(account);
     let valid_replicas =
         poll_valid_capsule_replicas(identity, network, Some(metadata), known_hosts).await?;
@@ -157,14 +163,24 @@ pub async fn restore_clean_machine(
         );
     }
 
-    // Enforce local monotonic sequence floor on non-empty databases unless explicitly overridden.
+    // Enforce local monotonic sequence floor and offline checkpoint floor unless overridden.
     let db_floor = metadata.last_published_capsule_seq().unwrap_or(0);
-    let effective_floor = db_floor.max(options.min_sequence_floor.unwrap_or(0));
-    if !options.allow_stale && effective_floor > 0 && winning_key.0 < effective_floor {
-        return Err(RecoveryError::InvalidBackup(format!(
-            "Refusing capsule rollback: discovered sequence {} is older than local monotonic floor {}",
-            winning_key.0, effective_floor
-        )));
+    let checkpoint_floor = options.checkpoint.map_or(0, |c| c.sequence);
+    let effective_floor = db_floor
+        .max(options.min_sequence_floor.unwrap_or(0))
+        .max(checkpoint_floor);
+    if effective_floor > 0 && winning_key.0 < effective_floor {
+        if !options.allow_stale {
+            return Err(RecoveryError::InvalidBackup(format!(
+                "Refusing capsule rollback: discovered sequence {} is older than required floor {} (pass --allow-stale-capsule to override)",
+                winning_key.0, effective_floor
+            )));
+        }
+        warn!(
+            discovered_seq = winning_key.0,
+            required_floor = effective_floor,
+            "WARNING: --allow-stale-capsule enabled; proceeding with capsule older than required floor"
+        );
     }
 
     // Fail closed on the highest verified (sequence, created_at, ciphertext_hash) unless
@@ -238,6 +254,18 @@ pub async fn restore_clean_machine(
     let Some((winner_header, root_body)) = fetched_root else {
         return Err(RecoveryError::CapsuleResolutionFailed);
     };
+
+    if let Some(checkpoint) = options.checkpoint
+        && let Err(err) = checkpoint.verify_restored_root(&root_body)
+    {
+        if !options.allow_stale {
+            return Err(err);
+        }
+        warn!(
+            error = %err,
+            "WARNING: --allow-stale-capsule enabled; bypassing offline recovery checkpoint mismatch"
+        );
+    }
 
     let pool = Arc::new(ephemeral_pool(identity, network));
     let host_dir = Arc::new(root_body.host_directory.clone());

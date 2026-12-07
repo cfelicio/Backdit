@@ -22,6 +22,47 @@ pub(super) fn classify_audit_rpc_error(err: &NetworkError) -> AuditErrorClass {
     }
 }
 
+/// Selects up to `intensity` placements for a peer using a Least-Recently-Audited (LRA) sweep
+/// plus 1 uniformly random placement from the remaining pool so a host cannot predict exact
+/// audit targets while eliminating coupon-collector starvation on multi-TB nodes.
+pub(super) fn select_lra_plus_random_placements<R: rand::Rng + ?Sized>(
+    mut peer_placements: Vec<crate::metadata::PlacementRecord>,
+    intensity: usize,
+    last_audited: &std::collections::HashMap<crate::metadata::PlacementId, u64>,
+    rng: &mut R,
+) -> Vec<crate::metadata::PlacementRecord> {
+    use rand::seq::SliceRandom;
+
+    if intensity == 0 || peer_placements.is_empty() {
+        return Vec::new();
+    }
+    if peer_placements.len() <= intensity {
+        return peer_placements;
+    }
+
+    // Shuffle first so equal-timestamp ties (including never-audited `0`) break randomly.
+    peer_placements.shuffle(rng);
+    peer_placements.sort_by_key(|p| last_audited.get(&p.id).copied().unwrap_or(0));
+
+    let lra_count = intensity.saturating_sub(1);
+    let mut selected: Vec<crate::metadata::PlacementRecord> = Vec::with_capacity(intensity);
+    let mut rest = peer_placements.split_off(lra_count);
+    selected.extend(peer_placements);
+    if !rest.is_empty() {
+        let rand_idx = rng.random_range(0..rest.len());
+        selected.push(rest.swap_remove(rand_idx));
+    }
+    selected
+}
+
+/// Prunes in-memory LRA audit timestamps to only active committed placements.
+pub(super) fn prune_last_audited_map(
+    last_audited: &mut std::collections::HashMap<crate::metadata::PlacementId, u64>,
+    active_ids: &HashSet<crate::metadata::PlacementId>,
+) {
+    last_audited.retain(|id, _| active_ids.contains(id));
+}
+
 impl Sentinel {
     /// Run risk-based audits for all peers holding committed owner placements.
     ///
@@ -64,8 +105,22 @@ impl Sentinel {
         };
 
         if committed_placements.is_empty() {
+            if let Ok(mut map) = self.last_audited_placements.lock() {
+                map.clear();
+            }
             return;
         }
+
+        let active_placement_ids: HashSet<PlacementId> =
+            committed_placements.iter().map(|p| p.id).collect();
+        let last_audited_snapshot: HashMap<PlacementId, u64> =
+            if let Ok(mut map) = self.last_audited_placements.lock() {
+                prune_last_audited_map(&mut map, &active_placement_ids);
+                map.clone()
+            } else {
+                HashMap::new()
+            };
+        let last_audited_snapshot = Arc::new(last_audited_snapshot);
 
         let mut placements_by_peer: HashMap<Vec<u8>, Vec<PlacementRecord>> = HashMap::new();
         for row in committed_placements {
@@ -130,6 +185,7 @@ impl Sentinel {
             failed_stripes: HashSet<(uuid::Uuid, uuid::Uuid, u32)>,
             failed_placements: HashSet<PlacementId>,
             unreachable_placements: HashSet<PlacementId>,
+            audited_placements: Vec<PlacementId>,
         }
 
         let outcomes: Vec<PeerAuditOutcome> = stream::iter(peers)
@@ -141,6 +197,7 @@ impl Sentinel {
                 let audits_performed = audits_performed.clone();
                 let full_fetches_this_cycle = full_fetches_this_cycle.clone();
                 let bw_cfg = bw_cfg.clone();
+                let last_audited_snapshot = Arc::clone(&last_audited_snapshot);
 
                 async move {
                     let mut out = PeerAuditOutcome {
@@ -148,6 +205,7 @@ impl Sentinel {
                         failed_stripes: HashSet::new(),
                         failed_placements: HashSet::new(),
                         unreachable_placements: HashSet::new(),
+                        audited_placements: Vec::new(),
                     };
 
                     if !stats.should_audit(now) {
@@ -179,20 +237,14 @@ impl Sentinel {
                     let intensity = stats.audit_intensity();
                     let mut rng: rand::rngs::StdRng = rand::make_rng();
 
-                    // Reservoir-sample up to `intensity` placements owned on this peer.
+                    // Select up to `intensity` placements via LRA + 1 random sweep.
                     let active_shards_on_host = peer_placements.len() as u64;
-                    let mut sampled: Vec<PlacementRecord> =
-                        Vec::with_capacity(intensity.min(peer_placements.len()));
-                    for (idx, row) in peer_placements.into_iter().enumerate() {
-                        if sampled.len() < intensity {
-                            sampled.push(row);
-                        } else {
-                            let j = rng.random_range(0..=(idx as u64));
-                            if (j as usize) < intensity {
-                                sampled[j as usize] = row;
-                            }
-                        }
-                    }
+                    let sampled = select_lra_plus_random_placements(
+                        peer_placements,
+                        intensity,
+                        &last_audited_snapshot,
+                        &mut rng,
+                    );
 
                     if sampled.is_empty() {
                         let _ = db.update_peer_audit_timestamp(&peer_id, now);
@@ -318,6 +370,7 @@ impl Sentinel {
                                 }
                                 out.touched_files.insert(placement.file_id);
                                 out.failed_placements.insert(placement.id);
+                                out.audited_placements.push(placement.id);
                                 out.failed_stripes.insert((
                                     placement.file_id,
                                     placement.file_version_id,
@@ -344,6 +397,7 @@ impl Sentinel {
                         out.touched_files.insert(placement.file_id);
                         match rpc_result {
                             Ok(draining_deadline) => {
+                                out.audited_placements.push(placement.id);
                                 let audited_bytes = match verification_type {
                                     AuditVerification::FullFetch => {
                                         metrics::inc_outbound_audit_passed();
@@ -454,6 +508,7 @@ impl Sentinel {
                                     "Risk audit: host returned RemoteError::Evicted; neutral score, queuing replacement repair"
                                 );
                                 out.failed_placements.insert(placement.id);
+                                out.audited_placements.push(placement.id);
                                 out.failed_stripes.insert((
                                     placement.file_id,
                                     placement.file_version_id,
@@ -492,6 +547,7 @@ impl Sentinel {
                                 // prepaid credit to 0 so cheaters cannot spend prior credit.
                                 let _ = db.slash_partner_prepaid_credit(host.account_id, now);
                                 out.failed_placements.insert(placement.id);
+                                out.audited_placements.push(placement.id);
                                 out.failed_stripes.insert((
                                     placement.file_id,
                                     placement.file_version_id,
@@ -523,11 +579,20 @@ impl Sentinel {
         let mut all_failed_stripes = HashSet::new();
         let mut all_failed_placements = HashSet::new();
         let mut all_unreachable_placements = HashSet::new();
+        let mut all_audited_placements = Vec::new();
         for item in outcomes {
             all_touched_files.extend(item.touched_files);
             all_failed_stripes.extend(item.failed_stripes);
             all_failed_placements.extend(item.failed_placements);
             all_unreachable_placements.extend(item.unreachable_placements);
+            all_audited_placements.extend(item.audited_placements);
+        }
+        if !all_audited_placements.is_empty()
+            && let Ok(mut map) = self.last_audited_placements.lock()
+        {
+            for id in all_audited_placements {
+                map.insert(id, now);
+            }
         }
 
         let policy = self.config.active().repair.policy;

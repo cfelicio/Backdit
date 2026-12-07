@@ -169,9 +169,112 @@ pub struct StatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_provenance_json: Option<String>,
 
+    /// Structured inbound reachability diagnostic distinguishing `Probing / Detecting`,
+    /// `Direct (IPv4 + IPv6)`, `Direct (IPv4)`, `Direct (IPv6-only)`, and `Relayed / CGNAT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability_diagnostic: Option<ReachabilityDiagnostic>,
+
     /// Alternative D: SHA-256 of the provenance JSON for quick comparisons.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_provenance_sha256: Option<String>,
+}
+
+/// Explicit inbound reachability classification for CLI and Web UI onboarding diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReachabilityDiagnostic {
+    /// Machine-readable classification:
+    /// `"probing"`, `"direct_dual_stack"`, `"direct_ipv4"`, `"direct_ipv6_only"`, or `"relayed_cgnat"`.
+    pub kind: String,
+    /// Human-readable label shown in `backdit status` and Web UI badges.
+    pub label: String,
+    /// Concise, actionable remediation or status explanation.
+    pub detail: String,
+}
+
+/// Classifies inbound reachability strictly from `nat_status` and confirmed, globally routable,
+/// non-`/p2p-circuit` external addresses.
+pub fn classify_reachability_diagnostic(
+    nat_status: &str,
+    external_addresses: &[String],
+) -> ReachabilityDiagnostic {
+    use libp2p::multiaddr::Protocol;
+
+    let mut has_global_v4 = false;
+    let mut has_global_v6 = false;
+    for raw in external_addresses {
+        let Ok(addr) = raw.parse::<libp2p::Multiaddr>() else {
+            continue;
+        };
+        if !crate::network::address_hygiene::is_direct_routable_external_addr(&addr) {
+            continue;
+        }
+        for proto in addr.iter() {
+            match proto {
+                Protocol::Ip4(ip)
+                    if crate::network::address_hygiene::is_global_unicast_ip(
+                        std::net::IpAddr::V4(ip),
+                    ) =>
+                {
+                    has_global_v4 = true;
+                }
+                Protocol::Ip6(ip) => {
+                    if let Some(mapped) = ip.to_ipv4_mapped() {
+                        if crate::network::address_hygiene::is_global_unicast_ip(
+                            std::net::IpAddr::V4(mapped),
+                        ) {
+                            has_global_v4 = true;
+                        }
+                    } else if crate::network::address_hygiene::is_global_unicast_ip(
+                        std::net::IpAddr::V6(ip),
+                    ) {
+                        has_global_v6 = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let normalized = nat_status.trim().to_ascii_lowercase();
+    if has_global_v4 && has_global_v6 {
+        return ReachabilityDiagnostic {
+            kind: "direct_dual_stack".to_string(),
+            label: "Direct (IPv4 + IPv6)".to_string(),
+            detail: "Inbound port 9010 is reachable over IPv4 and IPv6; eligible for open-mesh starter credit."
+                .to_string(),
+        };
+    }
+    if has_global_v4 {
+        return ReachabilityDiagnostic {
+            kind: "direct_ipv4".to_string(),
+            label: "Direct (IPv4)".to_string(),
+            detail:
+                "Inbound port 9010 is reachable over IPv4; eligible for open-mesh starter credit."
+                    .to_string(),
+        };
+    }
+    if has_global_v6 {
+        return ReachabilityDiagnostic {
+            kind: "direct_ipv6_only".to_string(),
+            label: "Direct (IPv6-only)".to_string(),
+            detail: "Inbound port 9010 is reachable over IPv6 (IPv4 behind NAT/CGNAT); direct hosting and starter credit work with IPv6 peers without IPv4 port forwarding."
+                .to_string(),
+        };
+    }
+    if normalized == "unknown" || normalized.is_empty() {
+        return ReachabilityDiagnostic {
+            kind: "probing".to_string(),
+            label: "Probing / Detecting".to_string(),
+            detail: "AutoNAT is probing inbound reachability on port 9010; this typically completes within 30–60 seconds after startup."
+                .to_string(),
+        };
+    }
+    ReachabilityDiagnostic {
+        kind: "relayed_cgnat".to_string(),
+        label: "Relayed / CGNAT (Unreachable Inbound)".to_string(),
+        detail: "Open-mesh starter credit is gated to 0 MiB while port 9010 is unreachable inbound. Enable IPv6, forward 9010/tcp+udp, or use friends_only / [[economy.trusted_accounts]]."
+            .to_string(),
+    }
 }
 
 /// Issue #4: Runtime metrics snapshot for UI diagnostics.

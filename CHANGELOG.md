@@ -4,6 +4,25 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.17] - 2026-12-07
+
+### Added
+- **Offline anti-rollback Recovery Checkpoints (`src/recovery/checkpoint.rs`, `src/recovery/engine/restore.rs`, `src/cli/recovery_cmd.rs`, `src/api/file_handlers/mod.rs`):**
+  - Added `backdit recovery checkpoint` (supporting `--data-dir`, `--json`, and automatic delegation to `GET /api/v1/recovery/checkpoint` while the daemon is running) outputting `bkdt-ckpt-v1:<account_id_16_hex>:<sequence>:<sha256_root_body_hash>` with zero `metadata.redb` schema change.
+  - Added `--checkpoint <STRING>` and `--min-sequence <u64>` to `backdit recovery restore`, validating account prefix upfront and failing closed on rollback (`discovered_seq < effective_floor`) or same-sequence equivocation (`discovered_seq == checkpoint.sequence` with mismatched root-body hash) unless `--allow-stale-capsule` is explicitly passed.
+- **Explicit CGNAT vs. IPv6-reachable diagnostics (`src/api/types/mod.rs`, `src/api/misc_handlers/mod.rs`, `src/cli/status_cmd.rs`, `web/src/components/NatStatusBadge.tsx`, `web/src/components/Dashboard.tsx`):**
+  - Classifies inbound reachability strictly from confirmed, globally routable, non-`/p2p-circuit` external addresses into `Probing / Detecting` (preventing Day-1 startup false alarms while AutoNAT finishes), `Direct (IPv4 + IPv6)`, `Direct (IPv4)`, `Direct (IPv6-only)`, and `Relayed / CGNAT (Unreachable Inbound)` with explicit `0 MiB` starter-credit remediation guidance.
+
+### Changed
+- **Strict `<= 1` public `/24`/`/48` subnet diversity preference on upload & repair (`src/controller/distribution/selection.rs`, `src/controller/repair/execute.rs`):**
+  - Upload and repair candidate selection now strictly exhaust unused public `/24` and `/48` subnets (`count == 0`, accounting for surviving shard holders during repair) before overflowing to `MAX_SHARDS_PER_PUBLIC_SUBNET = 2`.
+- **Least-Recently-Audited (LRA) + 1 random Sentinel audit sweep (`src/sentinel/audits.rs`, `src/sentinel/mod.rs`):**
+  - Replaced pure random-with-replacement reservoir sampling with an in-memory LRA (`intensity - 1` oldest-audited placements, ties broken randomly) + `1` uniformly random placement sweep, pruned each cycle to active committed placements with zero extra disk IOPS, bandwidth, or schema changes.
+- **Least-Available-First (LAF) scheduling in `friends_only` mode (`src/controller/distribution/selection.rs`):**
+  - Strictly in `NetworkMode::FriendsOnly` (unchanged in `Open`), friends with `>= 14` rolling availability samples are ordered ascending by `rolling_availability` so intermittent online friends receive shards first while high-uptime friends remain available later.
+- **Documentation & threat-model accuracy (`docs/THREAT_MODEL.md`, `docs/QUICKSTART.md`, `backdit-site`):**
+  - Clarified `identity.bundle` persisted derived-key trust boundary, documented Zero-WAN repair impact of deleting staged archives, documented offline recovery checkpoints, fixed Tenured audit intensity (`3` shards), `/backdit/placement-stream/1.2.0`, and `80%`-uptime elastic taper docs.
+
 ## [0.1.16] - 2026-12-07
 
 ### Fixed

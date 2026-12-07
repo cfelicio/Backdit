@@ -66,6 +66,7 @@ fn test_status_response_serialization() {
         self_integrity_checked_at: None,
         self_integrity_change_detected_at: None,
         build_provenance_json: None,
+        reachability_diagnostic: None,
         build_provenance_sha256: None,
     };
 
@@ -76,6 +77,50 @@ fn test_status_response_serialization() {
     assert!(json.contains("\"ipv6_listening\":true"));
     assert!(json.contains("external_addresses"));
     assert!(json.contains("\"relay_reservations\":0"));
+}
+
+#[test]
+fn reachability_diagnostic_distinguishes_probing_ipv4_ipv6_only_and_cgnat() {
+    use crate::api::classify_reachability_diagnostic;
+
+    // 1. Startup probing must NOT false-alarm as CGNAT.
+    let probing = classify_reachability_diagnostic("unknown", &[]);
+    assert_eq!(probing.kind, "probing");
+    assert_eq!(probing.label, "Probing / Detecting");
+
+    // 2. Circuit and private/loopback addresses must NOT count as direct public ingress.
+    let circuit_only = classify_reachability_diagnostic(
+        "private",
+        &[
+            "/ip4/192.168.1.50/tcp/9010".to_string(),
+            "/ip4/35.210.142.184/udp/9010/quic-v1/p2p/12D3KooWRKPgi6mUeZwLsQvo5Yj78BNzwtGLu7ahcVs172wPpaKA/p2p-circuit".to_string(),
+        ],
+    );
+    assert_eq!(circuit_only.kind, "relayed_cgnat");
+    assert!(circuit_only.detail.contains("0 MiB"));
+
+    // 3. IPv4-only public ingress.
+    let v4 =
+        classify_reachability_diagnostic("public", &["/ip4/203.0.113.10/tcp/9010".to_string()]);
+    assert_eq!(v4.kind, "direct_ipv4");
+
+    // 4. IPv6-only public ingress (IPv4 behind CGNAT).
+    let v6 = classify_reachability_diagnostic(
+        "public",
+        &["/ip6/2001:db8:abcd::10/udp/9010/quic-v1".to_string()],
+    );
+    assert_eq!(v6.kind, "direct_ipv6_only");
+    assert!(v6.detail.contains("IPv6"));
+
+    // 5. Dual-stack IPv4 + IPv6 public ingress.
+    let dual = classify_reachability_diagnostic(
+        "public",
+        &[
+            "/ip4/203.0.113.10/tcp/9010".to_string(),
+            "/ip6/2001:db8:abcd::10/udp/9010/quic-v1".to_string(),
+        ],
+    );
+    assert_eq!(dual.kind, "direct_dual_stack");
 }
 
 #[test]

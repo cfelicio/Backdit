@@ -398,6 +398,10 @@ pub(crate) fn create_router_with_launch_codes(
         .route("/api/v1/files/{id}/repair", post(repair_file_handler))
         .route("/api/v1/files/{id}/audit", post(audit_file_handler))
         .route("/api/v1/files/upload-local", post(upload_local))
+        .route(
+            "/api/v1/recovery/checkpoint",
+            get(recovery_checkpoint_handler),
+        )
         .route("/api/v1/recovery/publish", post(publish_recovery_handler))
         .route("/api/v1/recovery/discover", post(discover_recovery_handler))
         .route("/api/v1/config/quota", post(update_quota))

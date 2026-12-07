@@ -38,6 +38,9 @@ pub const DEGRADED_ON_DEMAND_OVERALL_TIMEOUT: std::time::Duration =
 
 /// Hard per-stripe cap on hosts sharing any observed public IPv4 `/24` or IPv6 `/48`.
 pub const MAX_SHARDS_PER_PUBLIC_SUBNET: usize = 2;
+/// Minimum rolling availability samples (~1 week of audits) required before Least-Available-First
+/// (LAF) tie-breaking activates in `FriendsOnly` mode.
+pub const LAF_MIN_AVAILABILITY_SAMPLES: u8 = 14;
 
 /// Mix discovery candidates 50/50 between peers in the same or adjacent coarse capacity tier
 /// (`S`/`M`/`L`/`XL`) and random general-swarm peers.
@@ -109,6 +112,12 @@ pub(crate) struct CandidateDiscoveryInput<'a> {
     pub pool_closed_peers: &'a HashSet<PeerId>,
     /// Observed Sentinel audit pass counts per peer for soft tenure preference.
     pub peer_audit_counts: &'a HashMap<PeerId, u32>,
+    /// Optional rolling availability `(availability_0_to_1, sample_count)` per peer for
+    /// `FriendsOnly` Least-Available-First (LAF) tie-breaking.
+    pub peer_availability: Option<&'a HashMap<PeerId, (f64, u8)>>,
+    /// Optional pre-existing subnet counts from surviving shard holders (used during repair
+    /// so replacement placements prefer `<= 1` shard per public `/24` or `/48` first).
+    pub initial_subnet_counts: Option<&'a HashMap<SubnetPrefix, usize>>,
 }
 
 pub(crate) use crate::network::address_hygiene::SubnetPrefix;
@@ -208,39 +217,79 @@ pub(super) struct RankedCandidate {
     pub subnets: Vec<SubnetPrefix>,
     pub pool_open: bool,
     pub successful_audits: u32,
+    pub rolling_availability: f64,
+    pub availability_samples: u8,
 }
 
-/// Orders candidates by subnet diversity, cold-start `;pool=open`, descending balance,
-/// and soft tenure (`successful_audits > 0`), enforcing at most `MAX_SHARDS_PER_PUBLIC_SUBNET`
-/// (`2`) shards per observed public IPv4 `/24` or IPv6 `/48` (bypassed for loopback/private
-/// prefixes when `allow_local_network = true`).
+/// Orders candidates by subnet diversity (preferring `<= 1` shard per public `/24` or `/48`
+/// before overflowing to `MAX_SHARDS_PER_PUBLIC_SUBNET = 2`), cold-start `;pool=open`,
+/// descending balance, and soft tenure (`successful_audits > 0`). In `FriendsOnly` mode,
+/// applies Least-Available-First (LAF) ordering among peers with `>= 14` availability samples.
 #[cfg(test)]
 pub(super) fn rank_candidates_with_policy(
     candidates: Vec<RankedCandidate>,
     allow_local_network: bool,
 ) -> Vec<HostEndpoint> {
-    rank_candidates_with_policy_and_overflow(candidates, allow_local_network, false)
+    rank_candidates_with_policy_and_overflow(
+        candidates,
+        allow_local_network,
+        false,
+        NetworkMode::Open,
+        None,
+    )
 }
 
 pub(super) fn rank_candidates_with_policy_and_overflow(
     mut candidates: Vec<RankedCandidate>,
     allow_local_network: bool,
     allow_subnet_overflow: bool,
+    mode: NetworkMode,
+    initial_subnet_counts: Option<&HashMap<SubnetPrefix, usize>>,
 ) -> Vec<HostEndpoint> {
     // Shuffle before stable priority sort so equal-priority peers spread uniformly.
     candidates.shuffle(&mut rand::rng());
-    candidates.sort_by_key(|c| {
-        let cold_start_ready = c.balance > 0 || c.pool_open;
-        let proven_tenure = c.successful_audits > 0;
-        std::cmp::Reverse((
-            cold_start_ready,
-            c.balance > 0,
-            c.balance,
-            proven_tenure,
-            c.successful_audits,
-        ))
-    });
-    let mut subnet_counts: HashMap<SubnetPrefix, usize> = HashMap::new();
+    match mode {
+        NetworkMode::Open => {
+            candidates.sort_by_key(|c| {
+                let cold_start_ready = c.balance > 0 || c.pool_open;
+                let proven_tenure = c.successful_audits > 0;
+                std::cmp::Reverse((
+                    cold_start_ready,
+                    c.balance > 0,
+                    c.balance,
+                    proven_tenure,
+                    c.successful_audits,
+                ))
+            });
+        }
+        NetworkMode::FriendsOnly => {
+            // In `FriendsOnly` meshes with mixed friend uptime schedules, Least-Available-First
+            // (LAF) uploads first to whichever currently-online friend has the lowest rolling
+            // availability (gated on >= 14 samples), leaving higher-uptime friends available
+            // when intermittent friends go offline.
+            candidates.sort_by_key(|c| {
+                let cold_start_ready = c.balance > 0 || c.pool_open;
+                let proven_tenure = c.successful_audits > 0;
+                let laf_bps = if c.availability_samples >= LAF_MIN_AVAILABILITY_SAMPLES {
+                    (c.rolling_availability.clamp(0.0, 1.0) * 10_000.0).round() as u32
+                } else {
+                    u32::MAX
+                };
+                (
+                    std::cmp::Reverse(cold_start_ready),
+                    laf_bps,
+                    std::cmp::Reverse((
+                        c.balance > 0,
+                        c.balance,
+                        proven_tenure,
+                        c.successful_audits,
+                    )),
+                )
+            });
+        }
+    }
+    let mut subnet_counts: HashMap<SubnetPrefix, usize> =
+        initial_subnet_counts.cloned().unwrap_or_default();
     let mut ordered = Vec::with_capacity(candidates.len());
 
     while !candidates.is_empty() {
@@ -260,12 +309,20 @@ pub(super) fn rank_candidates_with_policy_and_overflow(
             if blocked_by_cap {
                 continue;
             }
+            // Tier 0 strictly prefers unused public `/24` or `/48` subnets (`count == 0`, i.e.,
+            // `<= 1` shard per public subnet) before overflowing to `count == 1` (`<= 2`).
             let tier = if candidate.subnets.is_empty() {
                 1
             } else {
                 candidate
                     .subnets
                     .iter()
+                    .filter(|prefix| match prefix {
+                        SubnetPrefix::V4(_) | SubnetPrefix::V6(_) => {
+                            !allow_local_network || prefix.is_public_subnet()
+                        }
+                        SubnetPrefix::Relayed => false,
+                    })
                     .map(|prefix| *subnet_counts.get(prefix).unwrap_or(&0))
                     .max()
                     .unwrap_or(0)
@@ -331,6 +388,8 @@ pub(super) fn rank_candidates_with_subnet_diversity(
             subnets,
             pool_open: true,
             successful_audits: 0,
+            rolling_availability: 0.0,
+            availability_samples: 0,
         })
         .collect();
     rank_candidates_with_policy(wrapped, false)
@@ -644,18 +703,26 @@ where
             .get(&host.peer)
             .copied()
             .unwrap_or(0);
+        let (rolling_availability, availability_samples) = input
+            .peer_availability
+            .and_then(|m| m.get(&host.peer).copied())
+            .unwrap_or((0.0, 0));
         ranked.push(RankedCandidate {
             balance,
             host,
             subnets,
             pool_open,
             successful_audits,
+            rolling_availability,
+            availability_samples,
         });
     }
     let hosts: Vec<HostEndpoint> = rank_candidates_with_policy_and_overflow(
         ranked,
         input.allow_local_network,
         !input.enforce_distinct_accounts,
+        input.mode,
+        input.initial_subnet_counts,
     );
 
     // Retain all usable connected verified hosts for subsequent stripes in the same upload.
@@ -689,6 +756,28 @@ impl Controller {
         needed_slots: usize,
         reuse_pool: &mut Vec<HostEndpoint>,
     ) -> Result<Vec<HostEndpoint>, ControllerError> {
+        self.select_candidate_hosts_with_subnets(
+            owner_account,
+            excluded_accounts,
+            enforce_distinct_accounts,
+            needed_slots,
+            None,
+            reuse_pool,
+        )
+        .await
+    }
+
+    /// Selects bounded, pre-filtered, economically ranked candidate hosts while accounting for
+    /// pre-existing subnet counts from surviving shard holders (used during repair).
+    pub(crate) async fn select_candidate_hosts_with_subnets(
+        &self,
+        owner_account: AccountId,
+        excluded_accounts: &HashSet<AccountId>,
+        enforce_distinct_accounts: bool,
+        needed_slots: usize,
+        initial_subnet_counts: Option<&HashMap<SubnetPrefix, usize>>,
+        reuse_pool: &mut Vec<HostEndpoint>,
+    ) -> Result<Vec<HostEndpoint>, ControllerError> {
         let config = self.config.active();
         let mode = config.network.mode;
         let friends: HashSet<PeerId> = config
@@ -718,10 +807,11 @@ impl Controller {
         let connected_lookup: HashSet<PeerId> = connected_peers.iter().copied().collect();
         let excluded_clone = excluded_accounts.clone();
         let friends_clone = friends.clone();
-        let (db_banned, sticky_partners, peer_audit_counts) = self
+        let (db_banned, sticky_partners, peer_audit_counts, peer_availability) = self
             .metadata_work(move |db| {
                 let mut flagged = Vec::new();
                 let mut audit_counts = HashMap::new();
+                let mut availability = HashMap::new();
                 for peer in peers_for_ban_check {
                     if let Ok(Some(stats)) = db.get_peer(&peer.to_bytes()) {
                         if matches!(
@@ -734,20 +824,39 @@ impl Controller {
                         if stats.successful_audits > 0 {
                             audit_counts.insert(peer, stats.successful_audits);
                         }
+                        if stats.audit_availability_samples > 0 {
+                            availability.insert(
+                                peer,
+                                (
+                                    stats.rolling_availability(),
+                                    stats.audit_availability_samples,
+                                ),
+                            );
+                        }
                     }
                 }
                 let partners = db
                     .list_sticky_bilateral_partners(now, MAX_STICKY_PARTNERS)
                     .unwrap_or_default();
                 for p in &partners {
-                    if !audit_counts.contains_key(&p.peer_id)
+                    if (!audit_counts.contains_key(&p.peer_id)
+                        || !availability.contains_key(&p.peer_id))
                         && let Ok(Some(stats)) = db.get_peer(&p.peer_id.to_bytes())
-                        && stats.successful_audits > 0
                     {
-                        audit_counts.insert(p.peer_id, stats.successful_audits);
+                        if stats.successful_audits > 0 {
+                            audit_counts
+                                .entry(p.peer_id)
+                                .or_insert(stats.successful_audits);
+                        }
+                        if stats.audit_availability_samples > 0 {
+                            availability.entry(p.peer_id).or_insert((
+                                stats.rolling_availability(),
+                                stats.audit_availability_samples,
+                            ));
+                        }
                     }
                 }
-                Ok((flagged, partners, audit_counts))
+                Ok((flagged, partners, audit_counts, availability))
             })
             .await
             .unwrap_or_default();
@@ -820,6 +929,8 @@ impl Controller {
                 allow_local_network,
                 pool_closed_peers: &pool_closed_peers,
                 peer_audit_counts: &peer_audit_counts,
+                peer_availability: Some(&peer_availability),
+                initial_subnet_counts,
             },
             reuse_pool,
             || {

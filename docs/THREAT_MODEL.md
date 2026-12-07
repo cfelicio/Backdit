@@ -15,7 +15,7 @@ Backdit separates long-lived **Account Keys** from replaceable per-machine **Dev
   3. `backdit/storage-recipient`: X25519 private/public keypair (`storage_recipient_public`) used for RFC 9180 HPKE host sealing and Proof-of-Possession.
   4. `backdit/recovery`: Encryption key root for Recovery Capsules (`CAPSULE_KEY_DOMAIN`) and segment keys (`CAPSULE_SEGMENT_KEY_DOMAIN`).
   5. `backdit/locator`: Deterministic DHT capsule locator derivation key (`LOCATOR_KEY_DOMAIN`).
-- **Device Authorization (`DeviceCertificate`):** Each machine generates an independent Ed25519 device `Keypair` (`identity.bundle`) signed by the master account key (`AccountId`) with an explicit expiry (`daemon.rs` renews on startup when expired) and revocation support (`DeviceRevocation`). Compromising or wiping a device does not expose the 24-word phrase unless the phrase itself was stored on that machine.
+- **Device Authorization (`DeviceCertificate`) & Local Key Persistence (`identity.bundle`):** Each machine generates an independent Ed25519 device `Keypair` signed by the master account key (`AccountId`) with an explicit expiry (`daemon.rs` renews on startup when expired) and revocation support (`DeviceRevocation`). While the 24-word mnemonic itself is never written to disk, `identity.bundle` (`src/identity.rs`) persists all five derived `AccountKeys` (`account-signing`, `file-root`, `storage-recipient`, `recovery`, `locator`) so the live daemon can encrypt/decrypt archives, renew device certificates, and sign Recovery Capsules without re-prompting. **Candidly:** a root/host compromise of a live NAS with read access to `identity.bundle` is cryptographically equivalent to compromising the derived account keys (able to decrypt backups, issue `Delete` RPCs, mint new device certificates, or publish empty Recovery Capsules) until time-locked storage leases (`v0.2.0`) and split backup-only key bundles (`v0.3.0+`) are implemented.
 - **Memory Hygiene:** `AccountKeys` (`Zeroizing<[u8; 160]>`), `ApiToken` (`Zeroizing<String>`), and transient API/CLI mnemonic structs (`InitResponse`, `RecoverRequest`, `DiscoverRecoveryRequest`, `InitResult`, `RecoverParams`) implement `zeroize::Zeroize` on drop and redact secrets in `Debug`.
 
 ---
@@ -56,23 +56,23 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 - **Bounded Framing & Deserialization:** `PlacementStreams` control frames use strict `serde_json` (`#[serde(deny_unknown_fields)]`) capped at `MAX_CONTROL_BYTES = 16,384` (`16 KiB`) with binary payloads capped at `MAX_SEALED_BYTES = 64 MiB`, while persisted `redb` records and Recovery Capsules use `postcard` with explicit pre-decode `MAX_*` byte limits and trailing-byte checks.
 - **Signaling-Only Relays & Direct-Only Data:** `Bootstrap`/`Seed` relays enforce `128 KiB` / `60s` per-circuit limits, and storage streams (`libp2p_stream::Behaviour::new_direct_only()` + `HostService`) unconditionally reject `/p2p-circuit`, blocking bulk storage amplification through relay servers.
 - **Active Merkle Proof-of-Storage Audits:** Challenges request random `64 KiB` (`BLOCK_BYTES`) blocks plus `rs_merkle` proofs against signed `StorageReceipt.sealed_audit_root`, with `300s` replay protection (`MAX_CHALLENGE_AGE_SECS`) and full-fetch spot checks.
-- **Anti-Sybil Placement Diversity:** `open` mode enforces `14` distinct `AccountId`s per `8+6` stripe, caps observed remote `ConnectedPoint` public subnets at `<= 2` shards per IPv4 `/24` or IPv6 `/48` (with dedicated `Relayed` bucketing and loopback bypass when `allow_local_network = true`), applies soft tenure preference (`successful_audits > 0`), and prefers `;pool=open` hosts on cold start.
+- **Anti-Sybil Placement Diversity:** `open` mode enforces `14` distinct `AccountId`s per `8+6` stripe, strictly prefers `<= 1` shard per public IPv4 `/24` or IPv6 `/48` subnet on both fresh uploads and repairs before overflowing to `MAX_SHARDS_PER_PUBLIC_SUBNET = 2` (with dedicated `Relayed` bucketing and loopback bypass when `allow_local_network = true`), applies soft tenure preference (`successful_audits > 0`), and prefers `;pool=open` hosts on cold start.
 - **Local API Hardening:** Binds `127.0.0.1:9011` by default, requires a 256-bit `Bearer` token (`api_token`), enforces strict same-origin CORS + `Content-Security-Policy: default-src 'self'; script-src 'self'`, and keeps unauthenticated `/healthz` free of secrets or PII.
 
 ---
 
-## 4. Known Limits & Residual Risks (`v0.1.15`)
+## 4. Known Limits & Residual Risks (`v0.1.17`)
 
 1. **Unaudited Cryptography & Codebase:** No external security audit has been performed yet.
 2. **Cold-Recovery Rollback & Eclipse Limits:**
    - `discover_recovery_capsule` polls up to `32` DHT providers and selects the highest `(sequence, created_at)` Ed25519-signed capsule header, surfacing `confirming_hosts` for operator inspection.
-   - However, if an attacker eclipses **all** reachable DHT providers for a clean machine and withholds the newest capsule while serving an older signed capsule (`seq_old < seq_new`), the clean machine cannot distinguish withholding from propagation lag without out-of-band verification (`confirming_hosts` / sequence comparison).
-   - **Mitigation:** Always verify `capsule_sequence` and `confirming_hosts` during recovery, and keep an offline `backdit recovery export` copy if desired.
+   - Without an out-of-band floor, if an attacker eclipses **all** reachable DHT providers for a clean machine and withholds the newest capsule while serving an older signed capsule (`seq_old < seq_new`), the clean machine cannot distinguish withholding from propagation lag.
+   - **Mitigation (`v0.1.17`):** Periodically record an offline checkpoint with `backdit recovery checkpoint` (`bkdt-ckpt-v1:<account_prefix>:<sequence>:<capsule_hash>`) and pass `--checkpoint <STRING>` (and/or `--min-sequence <u64>`) to `backdit recovery restore` to fail closed on any rollback or same-sequence equivocation, or keep an offline `backdit recovery export` copy.
 3. **Bilateral Accounting Clock & Local DB Trust:**
    - Bilateral `GiB-hour` ledgers (`balance_byte_seconds`) are computed locally from `StorageReceipt` timestamps and system wall-clock time (`unix_timestamp()`). There is no global consensus or multi-party clock oracle.
    - Significant system clock skew or local DB loss resets/skews a node's bilateral ledger view (though `RecoveryCapsule` preserves ledger state across clean-machine restores).
 4. **No Native Account-Level Sybil Proof Beyond PoW & Subnet Diversity:**
-   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.15` and are deferred to `v0.2.0`.
+   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.17` and are deferred to `v0.2.0`.
    - Use `friends_only` mode for a high-trust private mesh.
 5. **External Network Exposure:**
    - If you change `BACKDIT_API_BIND` to `0.0.0.0` (e.g. inside Docker), publish port `9011` strictly to `127.0.0.1:9011` or put it behind an authenticated TLS reverse proxy. Never expose raw port `9011` to the internet.
@@ -81,7 +81,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ## 5. Threat vs. Protection Summary
 
-| Threat | Protection in `v0.1.15` | Residual Limit |
+| Threat | Protection in `v0.1.17` | Residual Limit |
 | --- | --- | --- |
 | **Curious or malicious storage host reading user files** | Client-side `Zstd` + `XChaCha20-Poly1305` (`file_root`) with unique per-stripe nonces; encrypted `PackIndex`. | Host still sees approximate shard byte size and timing; use Restic/Borg/Kopia for uniform/extra wrapping. |
 | **Malicious uploader pushing unencrypted/abusive bytes to host disk** | Host-side Proof-of-Possession + RFC 9180 HPKE sealing in `LockedBuffer` RAM before disk write (`BKDTSEAL`); reachability-gated per-subnet `64 MiB` starter cap (`v0.1.6` `/backdit/1.2.0` & `/backdit/placement-stream/1.2.0`), Intern `-25` instant SoftBan + prepaid credit slash + unconditional ban eviction, `4`-account / `1%` (`32-512 MiB`) unbacked capsule cap, `256`-object / `64 KiB` dust cap, and `PeerRpcRateLimiter`. | Multi-subnet rented botnets and ASN diversity remain open for `v0.2.0`; use `friends_only` to restrict uploaders completely. |

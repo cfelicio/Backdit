@@ -4,12 +4,16 @@
 //! locators; device PeerIds are never recovery keys or signing identities.
 
 pub mod capsule;
+pub mod checkpoint;
 pub mod engine;
 pub mod segment;
 
 pub use capsule::{
     RecoveryCapsule, RecoveryCapsuleHeader, RecoveryCapsulePayload, compute_capsule_locator,
     next_capsule_sequence,
+};
+pub use checkpoint::{
+    CHECKPOINT_VERSION_PREFIX, RecoveryCheckpoint, compute_root_body_checkpoint_hash,
 };
 pub use engine::{
     DiscoveredRecoveryCapsule, RecoveryRestoreOptions, discover_recovery_capsule,

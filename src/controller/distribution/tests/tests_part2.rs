@@ -341,6 +341,8 @@ async fn bootstrap_only_and_zero_storage_peers_filtered_from_candidate_selection
             allow_local_network: true,
             pool_closed_peers: &HashSet::new(),
             peer_audit_counts: &HashMap::new(),
+            peer_availability: None,
+            initial_subnet_counts: None,
         },
         &mut reuse_pool,
         || async { Vec::new() },
@@ -557,6 +559,8 @@ async fn test_reboot_reconnects_bilateral_cohort_and_prefers_credited_partners_o
                 allow_local_network: true,
                 pool_closed_peers: &HashSet::new(),
                 peer_audit_counts: &HashMap::new(),
+            peer_availability: None,
+            initial_subnet_counts: None,
             },
             &mut reuse_pool,
             || async { Vec::new() },
@@ -601,4 +605,139 @@ async fn test_reboot_reconnects_bilateral_cohort_and_prefers_credited_partners_o
     })
     .await
     .unwrap();
+}
+
+fn test_account_id(seed: u8) -> AccountId {
+    let pk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+        .verifying_key()
+        .to_bytes();
+    AccountId::from_public_key(pk).unwrap()
+}
+
+#[test]
+fn subnet_diversity_prefers_strictly_one_per_public_subnet_and_respects_surviving_repair_holders() {
+    use super::super::selection::{
+        RankedCandidate, SubnetPrefix, rank_candidates_with_policy_and_overflow,
+    };
+
+    let make_candidate = |octet3: u8, balance: i128, audits: u32| RankedCandidate {
+        balance,
+        host: HostEndpoint {
+            account: test_account_id(octet3.wrapping_mul(7).wrapping_add(audits as u8)),
+            peer: PeerId::random(),
+        },
+        subnets: vec![SubnetPrefix::V4([198, 51, octet3])],
+        pool_open: true,
+        successful_audits: audits,
+        rolling_availability: 0.95,
+        availability_samples: 20,
+    };
+
+    // 14 distinct public /24 subnets PLUS a super-high-balance second peer on subnet 1.
+    // The first 14 picks must be strictly <= 1 per public /24 subnet.
+    let mut candidates: Vec<RankedCandidate> =
+        (1u8..=14).map(|s| make_candidate(s, 100, 1)).collect();
+    candidates.push(make_candidate(1, 999_999_999, 500));
+    candidates.push(make_candidate(2, 999_999_999, 500));
+
+    // First 14 must come from 14 strictly distinct public /24 subnets (<= 1 per subnet),
+    // selecting the higher-balance peer for subnets 1 and 2 and deferring the duplicates to 14..16.
+    let mut subnet_by_peer: HashMap<PeerId, SubnetPrefix> = HashMap::new();
+    for c in &candidates {
+        subnet_by_peer.insert(c.host.peer, c.subnets[0]);
+    }
+    let ordered =
+        rank_candidates_with_policy_and_overflow(candidates, false, false, NetworkMode::Open, None);
+    assert_eq!(ordered.len(), 16);
+    let first14_subnets: HashSet<SubnetPrefix> = ordered[..14]
+        .iter()
+        .map(|h| subnet_by_peer[&h.peer])
+        .collect();
+    assert_eq!(first14_subnets.len(), 14);
+
+    // Repair case: subnet 10 already has 1 surviving shard holder. Between a high-balance peer on
+    // subnet 10 and a lower-balance peer on unused subnet 20, repair must pick subnet 20 first.
+    let mut surviving = HashMap::new();
+    surviving.insert(SubnetPrefix::V4([198, 51, 10]), 1);
+    let peer_used = make_candidate(10, 500_000, 50);
+    let peer_used_id = peer_used.host.peer;
+    let peer_fresh = make_candidate(20, 10, 1);
+    let peer_fresh_id = peer_fresh.host.peer;
+    let repair_ordered = rank_candidates_with_policy_and_overflow(
+        vec![peer_used, peer_fresh],
+        false,
+        false,
+        NetworkMode::Open,
+        Some(&surviving),
+    );
+    assert_eq!(repair_ordered[0].peer, peer_fresh_id);
+    assert_eq!(repair_ordered[1].peer, peer_used_id);
+
+    // Fallback case: only 8 distinct public /24 subnets (2 peers each = 16 peers).
+    // All 16 peers are eligible (first 8 strictly 1/subnet, next 8 gracefully fall back to 2/subnet).
+    let mut sparse = Vec::new();
+    for s in 1u8..=8 {
+        sparse.push(make_candidate(s, 100, 1));
+        sparse.push(make_candidate(s, 50, 2));
+    }
+    let sparse_ordered =
+        rank_candidates_with_policy_and_overflow(sparse, false, false, NetworkMode::Open, None);
+    assert_eq!(sparse_ordered.len(), 16);
+}
+
+#[test]
+fn friends_only_laf_prefers_least_available_qualified_friend_without_affecting_open_mode() {
+    use super::super::selection::{
+        LAF_MIN_AVAILABILITY_SAMPLES, RankedCandidate, SubnetPrefix,
+        rank_candidates_with_policy_and_overflow,
+    };
+
+    let make = |id_byte: u8, balance: i128, avail: f64, samples: u8| RankedCandidate {
+        balance,
+        host: HostEndpoint {
+            account: test_account_id(id_byte),
+            peer: PeerId::random(),
+        },
+        subnets: vec![SubnetPrefix::V4([203, 0, id_byte])],
+        pool_open: true,
+        successful_audits: 10,
+        rolling_availability: avail,
+        availability_samples: samples,
+    };
+
+    let low_avail_friend = make(1, 10, 0.50, LAF_MIN_AVAILABILITY_SAMPLES);
+    let high_avail_friend = make(2, 50_000, 0.99, LAF_MIN_AVAILABILITY_SAMPLES);
+    let under_sampled_friend = make(3, 99_999, 0.20, LAF_MIN_AVAILABILITY_SAMPLES - 1);
+
+    let low_id = low_avail_friend.host.peer;
+    let high_id = high_avail_friend.host.peer;
+    let under_id = under_sampled_friend.host.peer;
+
+    // FriendsOnly: LAF picks 50% (qualified) -> 99% (qualified) -> 20% (under-sampled < 14).
+    let friends_ranked = rank_candidates_with_policy_and_overflow(
+        vec![
+            make(1, 10, 0.50, LAF_MIN_AVAILABILITY_SAMPLES),
+            make(2, 50_000, 0.99, LAF_MIN_AVAILABILITY_SAMPLES),
+            make(3, 99_999, 0.20, LAF_MIN_AVAILABILITY_SAMPLES - 1),
+        ],
+        false,
+        false,
+        NetworkMode::FriendsOnly,
+        None,
+    );
+    assert_eq!(friends_ranked[0].account, test_account_id(1));
+    assert_eq!(friends_ranked[1].account, test_account_id(2));
+    assert_eq!(friends_ranked[2].account, test_account_id(3));
+
+    // Open mode: completely unchanged (descending bilateral balance: 99_999 -> 50_000 -> 10).
+    let open_ranked = rank_candidates_with_policy_and_overflow(
+        vec![low_avail_friend, high_avail_friend, under_sampled_friend],
+        false,
+        false,
+        NetworkMode::Open,
+        None,
+    );
+    assert_eq!(open_ranked[0].peer, under_id);
+    assert_eq!(open_ranked[1].peer, high_id);
+    assert_eq!(open_ranked[2].peer, low_id);
 }
