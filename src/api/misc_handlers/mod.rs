@@ -232,22 +232,28 @@ fn compute_immediate_upload_estimate_with(
     per_host_shard_caps.sort_unstable_by(|a, b| b.cmp(a));
     let mut suffix_sum: u128 = per_host_shard_caps.iter().map(|&v| v as u128).sum();
     let mut max_total_shards: u128 = 0;
-    for (k, &cap) in per_host_shard_caps
-        .iter()
-        .enumerate()
-        .take(total_shards_required)
-    {
-        let denom = (total_shards_required - k) as u128;
-        let bound = suffix_sum / denom;
-        if (cap as u128) <= bound {
-            max_total_shards = if k == 0 {
-                suffix_sum
-            } else {
-                (total_shards_required as u128) * bound
-            };
-            break;
+    if eligible_hosts < total_shards_required && degraded_allowed {
+        // On degraded/open-alpha meshes with fewer than 14 hosts, multiple shards of a stripe
+        // wrap across the available hosts, so total shard capacity is the sum of host capacities.
+        max_total_shards = suffix_sum;
+    } else {
+        for (k, &cap) in per_host_shard_caps
+            .iter()
+            .enumerate()
+            .take(total_shards_required)
+        {
+            let denom = (total_shards_required - k) as u128;
+            let bound = suffix_sum / denom;
+            if (cap as u128) <= bound {
+                max_total_shards = if k == 0 {
+                    suffix_sum
+                } else {
+                    (total_shards_required as u128) * bound
+                };
+                break;
+            }
+            suffix_sum = suffix_sum.saturating_sub(cap as u128);
         }
-        suffix_sum = suffix_sum.saturating_sub(cap as u128);
     }
 
     let estimated_data_bytes = (max_total_shards.saturating_mul(crate::config::ERASURE_K as u128)
@@ -685,7 +691,8 @@ mod tests {
     #[test]
     fn immediate_upload_estimate_returns_zero_when_pool_closed_leaves_under_14_hosts() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = crate::config::BackditConfig::default();
+        let mut cfg = crate::config::BackditConfig::default();
+        cfg.network.allow_degraded_open_mesh = false;
         let db =
             crate::metadata::MetadataDb::open(&dir.path().join("est.redb"), &cfg.metadata).unwrap();
 
@@ -740,5 +747,32 @@ mod tests {
             compute_immediate_upload_estimate_with(&cfg, &db, &peers[1..], &empty, &empty, &empty);
         assert_eq!(cap_offline, Some(0));
         assert_eq!(hosts_offline, Some(13));
+    }
+
+    #[test]
+    fn immediate_upload_estimate_supports_degraded_open_mesh_under_14_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::BackditConfig::default();
+        cfg.network.allow_degraded_open_mesh = true;
+        let db =
+            crate::metadata::MetadataDb::open(&dir.path().join("degraded.redb"), &cfg.metadata)
+                .unwrap();
+
+        let peers: Vec<libp2p::PeerId> = (0..7)
+            .map(|_| {
+                libp2p::identity::Keypair::generate_ed25519()
+                    .public()
+                    .to_peer_id()
+            })
+            .collect();
+        let empty = HashSet::new();
+        let (cap, hosts) =
+            compute_immediate_upload_estimate_with(&cfg, &db, &peers, &empty, &empty, &empty);
+        let expected = ((7u128 * cfg.storage.max_bootstrap_debt_bytes as u128)
+            * crate::config::ERASURE_K as u128
+            / crate::config::TOTAL_SHARDS as u128) as u64;
+        assert_eq!(hosts, Some(7));
+        assert_eq!(cap, Some(expected));
+        assert!(expected > 0);
     }
 }

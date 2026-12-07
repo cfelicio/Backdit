@@ -288,20 +288,50 @@ impl Controller {
                 .ok_or_else(|| ControllerError::Internal("Invalid shard index".into()))?;
             pending_items.push((shard, hash, id));
         }
+        const MAX_CONCURRENT_SHARDS: usize = 4;
         let mut pending = pending_items.into_iter();
         let mut retry_queue: std::collections::VecDeque<(u16, [u8; 32], Arc<[u8]>, Uuid)> =
             std::collections::VecDeque::new();
+        let mut in_flight = futures::stream::FuturesUnordered::new();
+        let mut pending_commits = Vec::with_capacity(MAX_CONCURRENT_SHARDS);
+        let mut pending_completed_shards = Vec::with_capacity(MAX_CONCURRENT_SHARDS);
+
+        let owner_transfers = &self.owner_transfers;
+        let spawn_shard = |item: (u16, [u8; 32], Arc<[u8]>, Uuid)| {
+            let progress_cb: Option<crate::network::protocol::wire::WireProgressCallback> =
+                stripe_progress.map(|tracker| {
+                    let tracker = Arc::clone(tracker);
+                    let idx = item.0 as usize;
+                    Arc::new(move |sent: u64| tracker.report_shard_wire_bytes(idx, sent))
+                        as crate::network::protocol::wire::WireProgressCallback
+                });
+            async move {
+                let result = owner_transfers
+                    .store_and_verify_with_mode(
+                        item.3,
+                        Arc::clone(&item.2),
+                        item.0 == spot_check_slot,
+                        progress_cb,
+                    )
+                    .await;
+                (item, result)
+            }
+        };
+
+        let mut fatal_error: Option<ControllerError> = None;
         loop {
-            self.check_transfer_running()?;
-            let mut active_wave: Vec<(u16, [u8; 32], Arc<[u8]>, Uuid)> = Vec::with_capacity(4);
-            while active_wave.len() < 4 {
+            if let Err(err) = self.check_transfer_running() {
+                fatal_error = Some(err);
+                break;
+            }
+            while in_flight.len() < MAX_CONCURRENT_SHARDS {
                 if let Some(item) = retry_queue.pop_front() {
-                    active_wave.push(item);
+                    in_flight.push(spawn_shard(item));
                 } else {
                     break;
                 }
             }
-            let remaining_slots = 4 - active_wave.len();
+            let remaining_slots = MAX_CONCURRENT_SHARDS.saturating_sub(in_flight.len());
             if remaining_slots > 0 {
                 let fresh_raw: Vec<_> = pending.by_ref().take(remaining_slots).collect();
                 if !fresh_raw.is_empty() {
@@ -327,71 +357,35 @@ impl Controller {
                             (converted, lease)
                         })
                         .await?;
-                    active_wave.extend(converted?);
+                    for item in converted? {
+                        in_flight.push(spawn_shard(item));
+                    }
                 }
             }
-            if active_wave.is_empty() {
+            let Some((item, result)) = futures::StreamExt::next(&mut in_flight).await else {
                 break;
-            }
-            let results = futures::future::join_all(active_wave.iter().map(
-                |(shard_index, _, source, jid)| {
-                    let progress_cb: Option<crate::network::protocol::wire::WireProgressCallback> =
-                        stripe_progress.map(|tracker| {
-                            let tracker = Arc::clone(tracker);
-                            let idx = *shard_index as usize;
-                            Arc::new(move |sent: u64| tracker.report_shard_wire_bytes(idx, sent))
-                                as crate::network::protocol::wire::WireProgressCallback
-                        });
-                    self.owner_transfers.store_and_verify_with_mode(
-                        *jid,
-                        Arc::clone(source),
-                        *shard_index == spot_check_slot,
-                        progress_cb,
-                    )
-                },
-            ))
-            .await;
-            let mut wave_verified = Vec::new();
-            let mut wave_completed_shards = Vec::new();
-            let mut failure = None;
-            let mut peer_rejections = Vec::new();
-            for (item, result) in active_wave.into_iter().zip(results) {
-                match result {
-                    Ok(verified) => {
-                        wave_completed_shards.push(item.0 as usize);
-                        wave_verified.push(verified);
-                    }
-                    Err(error) if is_peer_failover_error(&error) => {
+            };
+            match result {
+                Ok(verified) => {
+                    pending_completed_shards.push(item.0 as usize);
+                    pending_commits.push(verified);
+                    if pending_commits.len() >= MAX_CONCURRENT_SHARDS {
+                        let batch = std::mem::take(&mut pending_commits);
+                        let completed_shards = std::mem::take(&mut pending_completed_shards);
+                        let committed = self.owner_transfers.commit_stores_batch(batch).await?;
+                        successful += committed.len();
                         if let Some(tracker) = stripe_progress {
-                            tracker.on_shard_retry(item.0 as usize);
+                            for shard_idx in completed_shards {
+                                tracker.on_shard_complete(shard_idx);
+                            }
                         }
-                        peer_rejections.push((item, error));
-                    }
-                    Err(error) if failure.is_none() => failure = Some(error),
-                    Err(_) => {}
-                }
-            }
-            // Commit all verified placements for this wave in a single atomic redb transaction (Phase 14 Decision 3)
-            if !wave_verified.is_empty() {
-                let committed = self
-                    .owner_transfers
-                    .commit_stores_batch(wave_verified)
-                    .await?;
-                successful += committed.len();
-                if let Some(tracker) = stripe_progress {
-                    for shard_idx in wave_completed_shards {
-                        tracker.on_shard_complete(shard_idx);
                     }
                 }
-            }
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            if !peer_rejections.is_empty() {
-                let total_rejections = peer_rejections.len();
-                for (offset, ((shard_idx, hash, source, old_jid), rejection_err)) in
-                    peer_rejections.into_iter().enumerate()
-                {
+                Err(rejection_err) if is_peer_failover_error(&rejection_err) => {
+                    let (shard_idx, hash, source, old_jid) = item;
+                    if let Some(tracker) = stripe_progress {
+                        tracker.on_shard_retry(shard_idx as usize);
+                    }
                     if let Ok(Some(failed_peer)) =
                         self.owner_transfers.abort_prepared_store(old_jid).await
                     {
@@ -413,7 +407,8 @@ impl Controller {
                     });
                     hosts.retain(|h| !stripe_excluded_peers.contains(&h.peer));
                     if peer_failovers >= MAX_CREDIT_FAILOVERS_PER_STRIPE {
-                        return Err(rejection_err);
+                        fatal_error = Some(rejection_err);
+                        break;
                     }
                     peer_failovers += 1;
                     let host = match self
@@ -422,7 +417,7 @@ impl Controller {
                             &mut hosts,
                             &mut used,
                             &stripe_excluded_peers,
-                            total_rejections - offset,
+                            1,
                             verified_pool,
                         )
                         .await
@@ -432,30 +427,77 @@ impl Controller {
                             ControllerError::InsufficientPeers { .. }
                             | ControllerError::InsufficientPeersWithBreakdown { .. },
                         ) => {
-                            return Err(rejection_err);
+                            fatal_error = Some(rejection_err);
+                            break;
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            fatal_error = Some(err);
+                            break;
+                        }
                     };
-                    let new_jid = self
-                        .owner_transfers
-                        .prepare_store(OwnerPlacementIntent {
-                            file_id: file,
-                            file_version_id: version,
-                            chunk_index: chunk as u64,
-                            shard_index: shard_idx,
-                            source_size: source.len() as u64,
-                            source_hash: hash,
-                            host: PlacementHost {
-                                account_id: host.account,
-                                device_peer_id: host.peer.to_bytes(),
-                                addresses: self.network.placement_addresses(host.peer).await?,
-                            },
-                            kind: JournalKind::Upload,
-                        })
-                        .await?;
+                    let new_jid = match self.network.placement_addresses(host.peer).await {
+                        Ok(addresses) => match self
+                            .owner_transfers
+                            .prepare_store(OwnerPlacementIntent {
+                                file_id: file,
+                                file_version_id: version,
+                                chunk_index: chunk as u64,
+                                shard_index: shard_idx,
+                                source_size: source.len() as u64,
+                                source_hash: hash,
+                                host: PlacementHost {
+                                    account_id: host.account,
+                                    device_peer_id: host.peer.to_bytes(),
+                                    addresses,
+                                },
+                                kind: JournalKind::Upload,
+                            })
+                            .await
+                        {
+                            Ok(jid) => jid,
+                            Err(err) => {
+                                fatal_error = Some(err);
+                                break;
+                            }
+                        },
+                        Err(err) => {
+                            fatal_error = Some(err.into());
+                            break;
+                        }
+                    };
                     retry_queue.push_back((shard_idx, hash, source, new_jid));
                 }
+                Err(error) => {
+                    fatal_error = Some(error);
+                    break;
+                }
             }
+        }
+        // Drain any still-in-flight sibling placements before returning an error so completed
+        // remote receipts are durably committed to redb and never duplicated on restart.
+        if fatal_error.is_some() {
+            while let Some((sib_item, sib_result)) = futures::StreamExt::next(&mut in_flight).await
+            {
+                if let Ok(verified) = sib_result {
+                    pending_completed_shards.push(sib_item.0 as usize);
+                    pending_commits.push(verified);
+                }
+            }
+        }
+        if !pending_commits.is_empty() {
+            let committed = self
+                .owner_transfers
+                .commit_stores_batch(pending_commits)
+                .await?;
+            successful += committed.len();
+            if let Some(tracker) = stripe_progress {
+                for shard_idx in pending_completed_shards {
+                    tracker.on_shard_complete(shard_idx);
+                }
+            }
+        }
+        if let Some(error) = fatal_error {
+            return Err(error);
         }
         Ok(successful)
     }

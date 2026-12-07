@@ -777,7 +777,26 @@ impl ConnectionHandler for GatedRelayServerHandler {
         match event {
             GatedRelayHandlerIn::Inner(ev) => {
                 if let Some(inner) = self.inner.as_mut() {
-                    inner.on_behaviour_event(*ev);
+                    match (inner, *ev) {
+                        (Either::Left(handler), Either::Left(inner_ev)) => {
+                            handler.on_behaviour_event(inner_ev);
+                        }
+                        (Either::Right(handler), Either::Right(inner_ev)) => {
+                            handler.on_behaviour_event(inner_ev);
+                        }
+                        (Either::Right(_), Either::Left(_))
+                        | (Either::Left(_), Either::Right(_)) => {
+                            // Upstream `libp2p-relay` 0.22 inserts relayed connections (whose
+                            // handler is `Either::Right(dummy::ConnectionHandler)`) into its
+                            // `self.connections` map and broadcasts `Either::Left(SetStatus)`
+                            // to all tracked connections whenever `external_addresses` changes
+                            // between empty and non-empty. Drop the mismatched variant here
+                            // instead of panicking in `libp2p-swarm`'s `Either::on_behaviour_event`.
+                            tracing::trace!(
+                                "Dropped mismatched Either event for GatedRelayServerHandler"
+                            );
+                        }
+                    }
                 }
             }
             GatedRelayHandlerIn::Refresh => {
@@ -1049,7 +1068,15 @@ impl NetworkBehaviour for GatedRelayServer {
             _ => {}
         }
         if let Some(inner) = self.inner.as_mut() {
-            inner.on_swarm_event(event);
+            // Never forward `/p2p-circuit` external addresses to the relay server:
+            // Circuit Relay v2 forbids nested relaying, and forwarding a PRIVATE node's
+            // circuit address causes upstream `libp2p-relay` to flip `Status::Disable ->
+            // Status::Enable` and broadcast `Either::Left(SetStatus)` to relayed connections.
+            match event {
+                FromSwarm::ExternalAddrConfirmed(ref e) if is_circuit_addr(e.addr) => {}
+                FromSwarm::ExternalAddrExpired(ref e) if is_circuit_addr(e.addr) => {}
+                other => inner.on_swarm_event(other),
+            }
         }
     }
 
@@ -1298,5 +1325,92 @@ mod tests {
         assert_eq!(injector.recent_ephemeral.len(), 2);
         assert_eq!(injector.recent_ephemeral[0], e2);
         assert_eq!(injector.recent_ephemeral[1], e3);
+    }
+
+    #[test]
+    fn gated_relay_server_drops_mismatched_either_events_and_ignores_circuit_external_addrs() {
+        use std::task::{Context, Poll};
+
+        let local_peer = PeerId::random();
+        let remote_peer = PeerId::random();
+        let relay_peer = PeerId::random();
+        let conn_id = ConnectionId::new_unchecked(9);
+
+        let mut server = GatedRelayServer::new(
+            Some(libp2p::relay::Behaviour::new(
+                local_peer,
+                Default::default(),
+            )),
+            false,
+            true,
+        );
+
+        let relayed_addr: Multiaddr = format!(
+            "/ip4/35.210.142.184/udp/9010/quic-v1/p2p/{relay_peer}/p2p-circuit/p2p/{remote_peer}"
+        )
+        .parse()
+        .unwrap();
+
+        // 1. Establish a relayed outbound connection -> inner handler is Either::Right(dummy).
+        let mut handler = server
+            .handle_established_outbound_connection(
+                conn_id,
+                remote_peer,
+                &relayed_addr,
+                Endpoint::Dialer,
+                PortUse::Reuse,
+            )
+            .expect("relayed connection handler");
+
+        let endpoint = libp2p::core::ConnectedPoint::Dialer {
+            address: relayed_addr.clone(),
+            role_override: Endpoint::Dialer,
+            port_use: PortUse::Reuse,
+        };
+        server.on_swarm_event(FromSwarm::ConnectionEstablished(
+            libp2p::swarm::behaviour::ConnectionEstablished {
+                peer_id: remote_peer,
+                connection_id: conn_id,
+                endpoint: &endpoint,
+                failed_addresses: &[],
+                other_established: 0,
+            },
+        ));
+
+        // 2. Confirming a `/p2p-circuit` external address must NOT trigger Status::Enable
+        //    or emit any NotifyHandler event from the inner relay server.
+        let own_circuit_addr: Multiaddr = format!(
+            "/ip4/35.210.142.184/udp/9010/quic-v1/p2p/{relay_peer}/p2p-circuit/p2p/{local_peer}"
+        )
+        .parse()
+        .unwrap();
+        server.on_swarm_event(FromSwarm::ExternalAddrConfirmed(
+            libp2p::swarm::behaviour::ExternalAddrConfirmed {
+                addr: &own_circuit_addr,
+            },
+        ));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(server.poll(&mut cx), Poll::Pending));
+
+        // 3. Even when a real direct external address IS confirmed (causing upstream
+        //    `libp2p-relay` to broadcast `Either::Left(SetStatus)` to all tracked connections,
+        //    including relayed ones), delivering that event to `GatedRelayServerHandler`
+        //    must NOT panic at `libp2p-swarm/src/handler/either.rs:110`.
+        let direct_addr: Multiaddr = "/ip4/203.0.113.10/tcp/9010".parse().unwrap();
+        server.on_swarm_event(FromSwarm::ExternalAddrConfirmed(
+            libp2p::swarm::behaviour::ExternalAddrConfirmed { addr: &direct_addr },
+        ));
+        let mut saw_notify = false;
+        while let Poll::Ready(action) = server.poll(&mut cx) {
+            if let ToSwarm::NotifyHandler { event, .. } = action {
+                saw_notify = true;
+                handler.on_behaviour_event(event);
+            }
+        }
+        assert!(
+            saw_notify,
+            "expected upstream relay::Behaviour to emit SetStatus NotifyHandler on direct addr confirmation"
+        );
     }
 }

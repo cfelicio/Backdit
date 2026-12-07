@@ -1,4 +1,5 @@
 use super::*;
+use tracing::trace;
 
 pub(super) fn try_add_kad_address(
     swarm: &mut Swarm<BackditBehaviour>,
@@ -189,21 +190,21 @@ pub(super) fn handle_identify_event(
                 let _ = db.update_last_seen(&peer_bytes, now);
             }));
         }
-        debug!(
+        trace!(
             "Identify received from peer {}: agent={}",
             peer_id, info.agent_version
         );
 
         // Verify POW puzzle from agent_version
         let puzzle_valid = if let Some(nonce) = parse_pow_nonce(&info.agent_version) {
-            debug!(
+            trace!(
                 "Parsed POW nonce {} from peer {}, verifying with difficulty {}",
                 nonce, peer_id, ctx.pow_difficulty
             );
             let (valid, leading_zeros) =
                 verify_puzzle_detailed(&peer_id, nonce, ctx.pow_difficulty);
             if valid {
-                debug!(
+                trace!(
                     peer_id = %peer_id,
                     nonce = nonce,
                     leading_zeros = leading_zeros,
@@ -321,7 +322,7 @@ pub(super) fn handle_identify_event(
                                 "Peer build provenance"
                             );
                         } else {
-                            debug!(
+                            trace!(
                                 peer_id = %peer_id,
                                 git_commit = git_commit,
                                 rustc_version = rustc_version,
@@ -331,7 +332,7 @@ pub(super) fn handle_identify_event(
                                 "Peer build provenance"
                             );
                         }
-                        debug!(
+                        trace!(
                             peer_id = %peer_id,
                             provenance_json = %json,
                             "Peer build provenance (raw)"
@@ -363,7 +364,7 @@ pub(super) fn handle_identify_event(
                     "Peer build provenance hash"
                 );
             } else {
-                debug!(
+                trace!(
                     peer_id = %peer_id,
                     provenance_sha256 = %prov_sha,
                     "Peer build provenance hash"
@@ -558,7 +559,7 @@ pub(super) fn handle_identify_event(
                 &info.observed_addr,
             )
         {
-            debug!(
+            trace!(
                 peer_id = %peer_id,
                 observed_addr = %info.observed_addr,
                 "Publishing bounded NAT-mapped UDP/QUIC observed address as DCUtR hole-punch candidate"
@@ -666,7 +667,7 @@ pub(super) fn handle_autonat_probe_error(
         autonat::OutboundProbeError::Response(autonat::ResponseError::DialError)
     );
     if !is_dial_back_failure {
-        debug!(
+        trace!(
             peer = ?peer,
             error = ?error,
             "Ignoring non-dial-back AutoNAT outbound probe error"
@@ -716,7 +717,7 @@ pub(super) fn handle_autonat_event(
             for addr in &addresses {
                 policy.clear_direct_backoff_addr(addr);
             }
-            debug!(
+            trace!(
                 peer = %peer,
                 addrs = addresses.len(),
                 "Cleared DirectDialBackoff for peer requesting AutoNAT dial-back probe"
@@ -725,7 +726,7 @@ pub(super) fn handle_autonat_event(
         autonat::Event::InboundProbe(autonat::InboundProbeEvent::Error { peer, error, .. }) => {
             ctx.nat_hysteresis
                 .note_inbound_autonat_probe(peer, std::time::Instant::now());
-            debug!(
+            trace!(
                 peer = %peer,
                 error = ?error,
                 "AutoNAT server inbound dial-back probe failed (exempt from DirectDialBackoff)"

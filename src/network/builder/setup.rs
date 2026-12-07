@@ -9,7 +9,7 @@ pub(super) fn prune_headroom(
     swarm: &mut Swarm<BackditBehaviour>,
     placements: &mut PlacementRuntime,
     routes: &crate::network::placement_routes::PlacementRoutes,
-    headroom: &ConnectionHeadroom,
+    headroom: &mut ConnectionHeadroom,
     watermarks: &Watermarks,
     trusted_peers: &HashSet<libp2p::PeerId>,
     bootnode_peers: &HashSet<libp2p::PeerId>,
@@ -22,11 +22,14 @@ pub(super) fn prune_headroom(
     );
     for (peer, conn_id) in redundant {
         if swarm.close_connection(conn_id) {
+            headroom.mark_closing(conn_id);
             tracing::debug!(
                 peer_id = %peer,
                 connection_id = ?conn_id,
                 "Pruned redundant auxiliary connection for peer"
             );
+        } else {
+            headroom.on_closed(conn_id);
         }
     }
 

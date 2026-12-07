@@ -69,6 +69,7 @@ struct ConnMeta {
 #[derive(Default)]
 pub(crate) struct ConnectionHeadroom {
     connections: HashMap<ConnectionId, ConnMeta>,
+    closing_conns: HashSet<ConnectionId>,
     peer_conns: HashMap<PeerId, HashSet<ConnectionId>>,
     peer_last_active: HashMap<PeerId, Instant>,
     incoming_count: usize,
@@ -120,6 +121,7 @@ impl ConnectionHeadroom {
     }
 
     pub fn on_closed(&mut self, conn_id: ConnectionId) {
+        self.closing_conns.remove(&conn_id);
         let Some(meta) = self.connections.remove(&conn_id) else {
             return;
         };
@@ -134,6 +136,14 @@ impl ConnectionHeadroom {
                 self.peer_conns.remove(&meta.peer);
                 self.peer_last_active.remove(&meta.peer);
             }
+        }
+    }
+
+    /// Marks a redundant connection as already closing so periodic headroom sweeps do not
+    /// repeatedly call `Swarm::close_connection` for the same `ConnectionId` every 5 seconds.
+    pub fn mark_closing(&mut self, conn_id: ConnectionId) {
+        if self.connections.contains_key(&conn_id) {
+            self.closing_conns.insert(conn_id);
         }
     }
 
@@ -299,6 +309,7 @@ impl ConnectionHeadroom {
             }
             let mut conns: Vec<(ConnectionId, ConnMeta)> = conn_ids
                 .iter()
+                .filter(|cid| !self.closing_conns.contains(cid))
                 .filter_map(|cid| self.connections.get(cid).map(|meta| (*cid, *meta)))
                 .collect();
             if conns.len() <= 1 {
@@ -312,8 +323,14 @@ impl ConnectionHeadroom {
                     .then_with(|| a.established_at.cmp(&b.established_at))
                     .then_with(|| cid_a.cmp(cid_b))
             });
+            let is_active_relay = self.relay_peers.contains(peer);
             let primary_established = conns[0].1.established_at;
             for (cid, meta) in conns.into_iter().skip(1) {
+                // Never prune a direct connection to a peer currently holding our Circuit Relay v2
+                // reservation; the reservation may live on any direct connection to that relay.
+                if is_active_relay && !meta.is_relayed {
+                    continue;
+                }
                 let settled_since = primary_established.max(meta.established_at);
                 if now.saturating_duration_since(settled_since) >= grace {
                     redundant.push((*peer, cid));
@@ -545,6 +562,56 @@ mod tests {
             pruned,
             vec![(peer_autonat, cid_dialback), (peer_dcutr, cid_relayed)]
         );
+
+        // Once marked closing, repeated 5s sweeps must NOT re-select the same ConnectionIds.
+        for (_, cid) in &pruned {
+            headroom.mark_closing(*cid);
+        }
+        assert!(
+            headroom
+                .select_redundant_connections(
+                    t0 + Duration::from_secs(45),
+                    REDUNDANT_CONN_GRACE,
+                    |p| p == peer_busy,
+                )
+                .is_empty()
+        );
+
+        // Closing removes the tracked state cleanly.
+        for (_, cid) in &pruned {
+            headroom.on_closed(*cid);
+        }
+        assert!(!headroom.closing_conns.contains(&cid_dialback));
+        assert!(!headroom.closing_conns.contains(&cid_relayed));
+
+        // Active relay reservation peers must never have their direct connections pruned,
+        // while superseded relayed connections to that peer may still be pruned.
+        let relay_peer = PeerId::random();
+        let cid_relay_direct_1 = ConnectionId::new_unchecked(10);
+        let cid_relay_direct_2 = ConnectionId::new_unchecked(11);
+        let cid_relay_relayed = ConnectionId::new_unchecked(12);
+        headroom.add_relay_reservation(relay_peer);
+        headroom.on_established_with_relay(relay_peer, cid_relay_direct_1, false, false, t0);
+        headroom.on_established_with_relay(
+            relay_peer,
+            cid_relay_direct_2,
+            false,
+            false,
+            t0 + Duration::from_secs(5),
+        );
+        headroom.on_established_with_relay(
+            relay_peer,
+            cid_relay_relayed,
+            false,
+            true,
+            t0 + Duration::from_secs(5),
+        );
+        let relay_pruned = headroom.select_redundant_connections(
+            t0 + Duration::from_secs(45),
+            REDUNDANT_CONN_GRACE,
+            |p| p == peer_busy,
+        );
+        assert_eq!(relay_pruned, vec![(relay_peer, cid_relay_relayed)]);
     }
 
     #[test]

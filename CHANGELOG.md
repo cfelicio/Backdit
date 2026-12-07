@@ -4,6 +4,22 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.16] - 2026-12-07
+
+### Fixed
+- **Upstream `libp2p-relay` `Either::on_behaviour_event` panic (`src/network/support_behaviours.rs`):**
+  - `GatedRelayServer::on_swarm_event` no longer forwards `/p2p-circuit` `ExternalAddrConfirmed` / `ExternalAddrExpired` events to the inner relay server (preventing a `PRIVATE` node's circuit address from flipping `Status::Disable -> Status::Enable` and violating Circuit Relay v2's no-nested-relay invariant).
+  - `GatedRelayServerHandler::on_behaviour_event` now explicitly matches `(inner, event)` `Either` variants and drops mismatched `SetStatus` events sent by upstream `libp2p-relay` 0.22 to relayed connections (`Either::Right(dummy::ConnectionHandler)`), eliminating the `libp2p-swarm-0.48.0/src/handler/either.rs:110` worker panic.
+- **Infinite 5-second redundant auxiliary connection prune loop (`src/network/headroom.rs`, `src/network/builder/setup.rs`, `src/network/builder/event_loop.rs`):**
+  - `ConnectionHeadroom` now tracks `closing_conns` so once `prune_headroom` calls `swarm.close_connection(conn_id)`, that `ConnectionId` is marked closing immediately (or evicted via `on_closed` if `close_connection` returns `false`) and is never re-pruned every 5 seconds.
+  - `select_redundant_connections` now protects direct connections to peers holding an active Circuit Relay v2 reservation (`relay_peers`) from being pruned while still allowing superseded relayed connections to be dropped.
+- **Degraded `< 14`-host immediate upload capacity estimate (`src/api/misc_handlers/mod.rs`):**
+  - Fixed `compute_immediate_upload_estimate_with` returning `~0 B` whenever `eligible_hosts < 14` on `allow_degraded_open_mesh` / `allow_degraded_backups` networks; degraded meshes now sum available host shard capacities across the wrapping host pool instead of dividing by `14 - k`.
+- **Upload wave-barrier stepping on unproven hosts (`src/controller/upload/distribute.rs`):**
+  - Replaced the synchronous 4-shard `join_all` wave barrier in `distribute_shards` with a sliding concurrency window (`FuturesUnordered`, max 4 concurrent shards) so new shard uploads start immediately as slots free up rather than stalling behind serialized `UPLOAD_FULL_VERIFY_GATE` read-backs, while preserving batched `redb` placement commits.
+- **Steady-state networking log hygiene (`src/network/events/handlers.rs`):**
+  - Demoted high-frequency periodic Identify/PoW refreshes, raw provenance JSON, DCUtR ephemeral candidate republishes, and routine AutoNAT inbound/non-dial-back probe messages from `debug!` to `trace!`, keeping high-signal NAT/relay/provenance/audit transitions cleanly visible.
+
 ## [0.1.15] - 2026-12-06
 
 ### Fixed
