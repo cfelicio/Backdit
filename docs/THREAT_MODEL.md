@@ -1,7 +1,7 @@
-# Backdit Threat Model (`v0.1.14`)
+# Backdit Threat Model (`v0.1.15`)
 
 > [!WARNING]
-> Backdit `v0.1.14` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
+> Backdit `v0.1.15` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
 
 ---
 
@@ -26,7 +26,7 @@ Backdit separates long-lived **Account Keys** from replaceable per-machine **Dev
 - Every file receives a fresh 24-byte random base nonce.
 - Each stripe XORs its 32-bit `chunk_index` into the base nonce (`derive_chunk_nonce`) before `XChaCha20-Poly1305` AEAD encryption.
 - `XChaCha20-Poly1305` authenticates ciphertext and ensures storage hosts never see plaintext file contents, filenames, or pack member tables (`PackIndex` is encrypted separately).
-- **Tamper Detection:** On download and local-source repair, shard `SHA-256` hashes and `XChaCha20-Poly1305` tags reject corrupted or maliciously altered shards before reconstruction.
+- **Tamper Detection & Single-Pass Root Hash:** On download and local-source repair, per-shard `SHA-256` hashes, `XChaCha20-Poly1305` tags, and the domain-separated file stripe root hash (`backdit/file-stripe-root/v1\0 || file_size || stripe_count || stripe_hashes...`, computed via `vault::compute_stripe_root_hash`) reject corrupted, truncated, reordered, or maliciously altered stripes before committing output to disk. Resumed uploads verify source identity in `O(1)` via `SourceFingerprint` (`size` + 128 KiB head/tail boundary SHA-256) and finalize the exact root hash from persisted per-stripe digests (`TABLE_BACKUP_STRIPE_HASHES`).
 
 ### 2.2 Host RAM vs. Disk Boundary (`src/storage/sealing.rs`, `src/storage/hosted/`)
 Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
@@ -61,7 +61,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ---
 
-## 4. Known Limits & Residual Risks (`v0.1.14`)
+## 4. Known Limits & Residual Risks (`v0.1.15`)
 
 1. **Unaudited Cryptography & Codebase:** No external security audit has been performed yet.
 2. **Cold-Recovery Rollback & Eclipse Limits:**
@@ -72,7 +72,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
    - Bilateral `GiB-hour` ledgers (`balance_byte_seconds`) are computed locally from `StorageReceipt` timestamps and system wall-clock time (`unix_timestamp()`). There is no global consensus or multi-party clock oracle.
    - Significant system clock skew or local DB loss resets/skews a node's bilateral ledger view (though `RecoveryCapsule` preserves ledger state across clean-machine restores).
 4. **No Native Account-Level Sybil Proof Beyond PoW & Subnet Diversity:**
-   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.14` and are deferred to `v0.2.0`.
+   - In `open` mode, single-subnet `/24` and `/48` starter-pool, capsule, connection, and Kademlia caps limit single-block Sybil amplification, and `PeerRpcRateLimiter` bounds per-peer `Audit`/`Get` CPU/disk griefing. However, multi-subnet rented botnets and same-ASN (`ASN` diversity) Sybil coordination remain out of scope for `v0.1.15` and are deferred to `v0.2.0`.
    - Use `friends_only` mode for a high-trust private mesh.
 5. **External Network Exposure:**
    - If you change `BACKDIT_API_BIND` to `0.0.0.0` (e.g. inside Docker), publish port `9011` strictly to `127.0.0.1:9011` or put it behind an authenticated TLS reverse proxy. Never expose raw port `9011` to the internet.
@@ -81,7 +81,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ## 5. Threat vs. Protection Summary
 
-| Threat | Protection in `v0.1.14` | Residual Limit |
+| Threat | Protection in `v0.1.15` | Residual Limit |
 | --- | --- | --- |
 | **Curious or malicious storage host reading user files** | Client-side `Zstd` + `XChaCha20-Poly1305` (`file_root`) with unique per-stripe nonces; encrypted `PackIndex`. | Host still sees approximate shard byte size and timing; use Restic/Borg/Kopia for uniform/extra wrapping. |
 | **Malicious uploader pushing unencrypted/abusive bytes to host disk** | Host-side Proof-of-Possession + RFC 9180 HPKE sealing in `LockedBuffer` RAM before disk write (`BKDTSEAL`); reachability-gated per-subnet `64 MiB` starter cap (`v0.1.6` `/backdit/1.2.0` & `/backdit/placement-stream/1.2.0`), Intern `-25` instant SoftBan + prepaid credit slash + unconditional ban eviction, `4`-account / `1%` (`32-512 MiB`) unbacked capsule cap, `256`-object / `64 KiB` dust cap, and `PeerRpcRateLimiter`. | Multi-subnet rented botnets and ASN diversity remain open for `v0.2.0`; use `friends_only` to restrict uploaders completely. |

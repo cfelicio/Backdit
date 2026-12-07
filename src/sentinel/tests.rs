@@ -1113,3 +1113,263 @@ fn reconcile_flips_repaired_file_to_healthy_immediately_after_replacement_audit(
     assert_eq!(healed.healthy_shards, crate::config::TOTAL_SHARDS);
     assert!(durability.has_fresh_verified(&file_id));
 }
+
+#[tokio::test]
+async fn degraded_alpha_diversity_rebalance_ignores_bootnodes_and_never_clamps_14_to_13() {
+    use crate::controller::durability::DurabilityMonitor;
+    use crate::identity::IdentityBundle;
+    use crate::metadata::{
+        BackupIntent, BackupPolicy, FileManifest, FileStorage, JournalEntry, JournalKind,
+        JournalState, MetadataDb, PeerStats, PlacementHost, PlacementId, PlacementRecord,
+        PlacementState, ReceiptBinding, StorageReceipt, StripeProfile, TransferDirection,
+        TransferProgress, TransferStatus, repair_policy::RepairKey,
+    };
+    use crate::network::{NetworkCommand, NetworkHandle};
+    use crate::storage::OwnedShardStore;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        MetadataDb::open(
+            &temp.path().join("metadata.redb"),
+            &crate::config::MetadataConfig::default(),
+        )
+        .unwrap(),
+    );
+    let shard_store = Arc::new(
+        OwnedShardStore::open(
+            temp.path().join("owned"),
+            crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new()),
+        )
+        .await
+        .unwrap(),
+    );
+    let now = crate::common::time::unix_timestamp().unwrap();
+
+    let owner_words = crate::identity::generate_mnemonic().unwrap();
+    let owner = IdentityBundle::from_mnemonic(&owner_words, now - 100).unwrap();
+    let owner_acct = owner.account().account_id();
+    let storage_hosts: Vec<IdentityBundle> = (0..6)
+        .map(|_| {
+            let words = crate::identity::generate_mnemonic().unwrap();
+            IdentityBundle::from_mnemonic(&words, now - 100).unwrap()
+        })
+        .collect();
+    let bootnodes: Vec<PeerId> = (0..2)
+        .map(|_| {
+            libp2p::identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id()
+        })
+        .collect();
+
+    let file_id = Uuid::new_v4();
+    let version_id = Uuid::new_v4();
+    let profile = StripeProfile::default();
+    let source_size = 1024u64;
+    let shard_size = 128u64;
+    let intent = BackupIntent {
+        file_id,
+        file_version_id: version_id,
+        owner_account_id: owner_acct,
+        source_size,
+        source_hash: [4u8; 32],
+        nonce: [5u8; 24],
+        profile,
+        policy: BackupPolicy::DegradedAlpha,
+        created_at: now - 60,
+    };
+    let mut transfer = TransferProgress {
+        id: Uuid::new_v4(),
+        file_id: Some(file_id),
+        direction: TransferDirection::Upload,
+        status: TransferStatus::InProgress,
+        file_name: "alpha-14-shards.bin".into(),
+        file_size: source_size,
+        total_chunks: 1,
+        chunks_completed: 0,
+        bytes_transferred: 0,
+        started_at: now - 60,
+        updated_at: now - 60,
+        error: None,
+        source_path: None,
+        nonce: Some(intent.nonce),
+        content_hash: Some(intent.source_hash),
+    };
+    db.begin_backup(&intent, &transfer).unwrap();
+
+    let mut pending = Vec::new();
+    let mut committed = Vec::new();
+    for idx in 0..crate::config::TOTAL_SHARDS {
+        let host = &storage_hosts[idx % storage_hosts.len()];
+        let peer_id = host.device_keypair().public().to_peer_id();
+        let pid = PlacementId::random();
+        let binding = ReceiptBinding {
+            placement_id: pid,
+            owner_account_id: owner_acct,
+            storage_recipient_public_key: [3u8; 32],
+            source_size: shard_size,
+            sealed_size: shard_size + 72,
+            sealed_root: [9u8; 32],
+            sealed_audit_root: [10u8; 32],
+            store_fingerprint: crate::metadata::placement_store_fingerprint(
+                pid, owner_acct, [3u8; 32], shard_size, [44u8; 32],
+            ),
+        };
+        let receipt =
+            StorageReceipt::sign(binding, now - 50, host.certificate(), host.device_keypair())
+                .unwrap();
+        let base = PlacementRecord {
+            id: pid,
+            owner_account_id: owner_acct,
+            file_id,
+            file_version_id: version_id,
+            chunk_index: 0,
+            shard_index: idx as u16,
+            source_size: shard_size,
+            source_hash: [44u8; 32],
+            storage_recipient_public_key: [3u8; 32],
+            host: None,
+            state: PlacementState::Pending,
+            receipt: None,
+            created_at: now - 60,
+            updated_at: now - 60,
+        };
+        pending.push(base.clone());
+        let mut done_row = base;
+        done_row.host = Some(PlacementHost {
+            account_id: host.account().account_id(),
+            device_peer_id: peer_id.to_bytes(),
+            addresses: Vec::new(),
+        });
+        done_row.state = PlacementState::Committed;
+        done_row.receipt = Some(receipt);
+        done_row.updated_at = now - 50;
+        committed.push(done_row);
+    }
+    let journal = JournalEntry {
+        id: Uuid::new_v4(),
+        owner_account_id: owner_acct,
+        kind: JournalKind::Upload,
+        state: JournalState::Prepared,
+        revision: 0,
+        placements: pending.iter().map(|r| r.id).collect(),
+        created_at: now - 60,
+        updated_at: now - 60,
+    };
+    db.begin_journal(&journal, &pending).unwrap();
+    db.advance_journal(journal.id, 0, JournalState::Applying, now - 50, &committed)
+        .unwrap();
+    db.advance_journal(journal.id, 1, JournalState::Committed, now - 49, &[])
+        .unwrap();
+
+    for host in &storage_hosts {
+        db.put_peer(
+            &host.device_keypair().public().to_peer_id().to_bytes(),
+            &PeerStats {
+                last_successful_audit: now - 30,
+                last_seen: now - 30,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    transfer.status = TransferStatus::Completed;
+    transfer.chunks_completed = 1;
+    transfer.bytes_transferred = source_size;
+    transfer.updated_at = now - 49;
+    let manifest = FileManifest {
+        storage: FileStorage::Direct,
+        profile,
+        id: file_id,
+        name: "alpha-14-shards.bin".into(),
+        size: source_size,
+        content_hash: intent.source_hash,
+        nonce: intent.nonce,
+        merkle_root: [8u8; 32],
+        created_at: now - 60,
+        expires_at: None,
+    };
+    db.finish_backup(&manifest, &transfer).unwrap();
+
+    // 1. Connected zero-storage bootnodes (6 storage + 2 bootnodes = 8 > 6) must NOT trigger
+    //    `run_open_mesh_diversity_rebalance` when all storage peers already hold shards.
+    let mut connected_all: Vec<PeerId> = storage_hosts
+        .iter()
+        .map(|h| h.device_keypair().public().to_peer_id())
+        .collect();
+    connected_all.extend(bootnodes.iter().copied());
+    let zero_storage_set: HashSet<PeerId> = bootnodes.iter().copied().collect();
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<NetworkCommand>(16);
+    let mock_net = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                NetworkCommand::GetConnectedPeers { response } => {
+                    let _ = response.send(connected_all.clone());
+                }
+                NetworkCommand::GetZeroStoragePeers { response } => {
+                    let _ = response.send(zero_storage_set.clone());
+                }
+                NetworkCommand::GetRelayedOnlyPeers { response } => {
+                    let _ = response.send(HashSet::new());
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let cfg = Arc::new(
+        crate::runtime_config::RuntimeConfig::new(
+            crate::config::BackditConfig::default(),
+            &temp.path().join("config.toml"),
+        )
+        .unwrap(),
+    );
+    let sentinel = Sentinel::new(Arc::clone(&db), shard_store, NetworkHandle { cmd_tx }, cfg);
+    sentinel.run_open_mesh_diversity_rebalance(now).await;
+    mock_net.abort();
+
+    let key = RepairKey {
+        file: file_id,
+        version: version_id,
+        stripe: 0,
+    };
+    assert!(
+        db.repair_job(key).unwrap().is_none(),
+        "zero-storage bootnodes must not queue diversity rebalance jobs"
+    );
+
+    // 2. Even if a diversity-rebalance repair job IS active on a healthy 14/14 DegradedAlpha
+    //    stripe, `reconcile_verified_file_health_with_db` must never clamp it down to 13/14.
+    let policy = crate::metadata::repair_policy::RepairPolicy::default();
+    db.request_manual_repair(key, now, &policy).unwrap();
+    assert!(db.repair_job(key).unwrap().is_some());
+
+    let durability = DurabilityMonitor::default();
+    super::audits::reconcile_verified_file_health_with_db(
+        &db,
+        Some(&durability),
+        now,
+        &HashSet::from([file_id]),
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+    let health = db.get_file_health(&file_id).unwrap().unwrap();
+    assert_eq!(
+        health.min_chunk_shards as usize,
+        crate::config::TOTAL_SHARDS,
+        "14/14 DegradedAlpha stripe must not be clamped to 13/14"
+    );
+    assert_eq!(health.healthy_shards, crate::config::TOTAL_SHARDS);
+    let cached_facts = durability
+        .cached_facts_for_test(&file_id)
+        .expect("durability entry recorded");
+    assert!(
+        cached_facts.is_intentional_small_swarm(),
+        "14/14 DegradedAlpha file must report intentional small-swarm durability, not degraded"
+    );
+}

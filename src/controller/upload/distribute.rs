@@ -548,6 +548,17 @@ impl Controller {
         }
         Ok(())
     }
+    pub(crate) async fn fingerprint_source(
+        &self,
+        path: PathBuf,
+    ) -> Result<crate::metadata::SourceFingerprint, ControllerError> {
+        self.workers
+            .spawn_blocking(move || crate::metadata::SourceFingerprint::compute(&path))
+            .await
+            .map_err(|_| ControllerError::Internal("Source fingerprint worker failed".into()))?
+            .map_err(ControllerError::from)
+    }
+
     pub(crate) async fn hash_source(
         &self,
         path: PathBuf,
@@ -576,7 +587,13 @@ impl Controller {
                     hash.update(&buffer[..count]);
                     size += count as u64;
                 }
-                Ok((size, hash.finalize().into()))
+                let root = if size == 0 {
+                    vault::compute_stripe_root_hash(0, &[])
+                } else {
+                    let stripe_hash: [u8; 32] = hash.finalize().into();
+                    vault::compute_stripe_root_hash(size, &[stripe_hash])
+                };
+                Ok((size, root))
             })
             .await
             .map_err(|_| ControllerError::Internal("Source verification worker failed".into()))?

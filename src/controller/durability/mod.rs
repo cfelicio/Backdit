@@ -243,6 +243,12 @@ impl DurabilityMonitor {
             .get(file)
             .is_some_and(|e| e.expires > now && e.facts.state != DurabilityState::Unknown)
     }
+
+    #[cfg(test)]
+    pub(crate) fn cached_facts_for_test(&self, file: &Uuid) -> Option<DurabilityFacts> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.get(file).map(|e| e.facts.clone())
+    }
 }
 impl Controller {
     pub(crate) fn routine_audits_allowed(&self) -> bool {

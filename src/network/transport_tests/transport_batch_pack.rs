@@ -313,7 +313,13 @@ async fn production_batch_pack_lost_waiter_restart_resumes_original_members_and_
         assert_eq!(record.member_ids.len(), 2);
         assert!(owner.db.list_all_file_manifests().unwrap().is_empty());
         let bytes = std::fs::read(&source).unwrap();
-        assert_eq!(Sha256::digest(&bytes)[..], record.source_hash);
+        assert_eq!(
+            crate::vault::compute_stripe_root_hash(
+                bytes.len() as u64,
+                &[Sha256::digest(&bytes).into()],
+            ),
+            record.source_hash
+        );
         assert!(bytes.ends_with(&originals[1]));
         let row = first_hosted_row(&owner, &host, physical, record.pack_version);
         let receipt = host

@@ -56,6 +56,58 @@ pub const VAULT_STRIPE_KEY_SALT: &[u8] = b"backdit/vault-stripe-key/v1";
 /// Domain-separation prefix for vault stripe XChaCha20-Poly1305 AEAD associated data.
 pub const VAULT_STRIPE_AAD_DOMAIN: &[u8] = b"backdit/vault-stripe-aad/v1\0";
 
+/// Domain-separation prefix for file-level root hashes over ordered per-stripe SHA-256 digests.
+pub const STRIPE_ROOT_HASH_DOMAIN: &[u8] = b"backdit/file-stripe-root/v1\0";
+
+/// Compute the domain-separated root hash committing to `file_size` and the ordered
+/// per-stripe SHA-256 hashes of a file.
+pub fn compute_stripe_root_hash(file_size: u64, stripe_hashes: &[[u8; 32]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(STRIPE_ROOT_HASH_DOMAIN);
+    hasher.update(file_size.to_be_bytes());
+    hasher.update((stripe_hashes.len() as u64).to_be_bytes());
+    for stripe_hash in stripe_hashes {
+        hasher.update(stripe_hash);
+    }
+    hasher.finalize().into()
+}
+
+#[cfg(test)]
+mod stripe_root_tests {
+    use super::*;
+
+    #[test]
+    fn stripe_root_hash_is_domain_separated_order_sensitive_and_size_bound() {
+        let h0: [u8; 32] = Sha256::digest(b"stripe-0").into();
+        let h1: [u8; 32] = Sha256::digest(b"stripe-1").into();
+        let root_a = compute_stripe_root_hash(16, &[h0, h1]);
+        let root_swapped = compute_stripe_root_hash(16, &[h1, h0]);
+        let root_diff_size = compute_stripe_root_hash(17, &[h0, h1]);
+        let root_empty = compute_stripe_root_hash(0, &[]);
+        assert_ne!(root_a, root_swapped);
+        assert_ne!(root_a, root_diff_size);
+        assert_ne!(root_empty, [0u8; 32]);
+        assert_eq!(root_a, compute_stripe_root_hash(16, &[h0, h1]));
+    }
+
+    #[test]
+    fn source_fingerprint_detects_size_and_boundary_changes_in_o1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let mut data = vec![0x42u8; 256 * 1024];
+        std::fs::write(&path, &data).unwrap();
+        let fp1 = crate::metadata::SourceFingerprint::compute(&path).unwrap();
+        assert_eq!(fp1.size, 256 * 1024);
+
+        // Mutate a byte in the last 64 KiB boundary without changing file size.
+        data[256 * 1024 - 1] ^= 0xFF;
+        std::fs::write(&path, &data).unwrap();
+        let fp2 = crate::metadata::SourceFingerprint::compute(&path).unwrap();
+        assert_ne!(fp1.boundary_hash, fp2.boundary_hash);
+        assert_ne!(fp1, fp2);
+    }
+}
+
 /// Cryptographic binding context for a single encrypted vault stripe.
 ///
 /// Binds every stripe's HKDF-SHA256 subkey and AEAD associated data to the exact

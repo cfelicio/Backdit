@@ -103,7 +103,16 @@ Ensure the directory is writable by the current user (in Docker with a host bind
         .with(file_layer)
         .init();
 
-    tracing::info!("📝 Logs written to: {}", log_dir.display());
+    // Avoid logging a duplicate startup banner from the transient zero-arg Windows Explorer
+    // launcher process that immediately respawns `backdit daemon --background --open`.
+    let is_windows_launcher_respawn = cfg!(target_os = "windows")
+        && std::env::args_os().len() <= 1
+        && std::env::var_os("BACKDIT_DETACHED").is_none();
+    if is_windows_launcher_respawn {
+        tracing::debug!("📝 Logs written to: {}", log_dir.display());
+    } else {
+        tracing::info!("📝 Logs written to: {}", log_dir.display());
+    }
 
     if let Err(e) = cli::run() {
         // Use tracing so errors are recorded in the log file even when the CLI is run headless.

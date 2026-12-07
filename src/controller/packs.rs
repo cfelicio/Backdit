@@ -77,7 +77,12 @@ impl PackBuilder {
         if copied != size || input.metadata().await?.len() != size {
             return Err(ControllerError::FileModified);
         }
-        member.hash = hash.finalize().into();
+        member.hash = if size == 0 {
+            crate::vault::compute_stripe_root_hash(0, &[])
+        } else {
+            let digest: [u8; 32] = hash.finalize().into();
+            crate::vault::compute_stripe_root_hash(size, &[digest])
+        };
         self.length += size;
         self.index.members.push(member);
         self.index.validate(self.length)?;

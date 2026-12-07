@@ -106,7 +106,7 @@ impl Controller {
             open_opts.mode(0o600);
         }
         let mut output_file = open_opts.open(&tmp_path).await?;
-        let mut hasher = Sha256::new();
+        let mut stripe_hashes: Vec<[u8; 32]> = Vec::with_capacity(num_chunks as usize);
         let cpu = PlacementCpu::with_workers(self.workers.clone());
 
         // Process each chunk
@@ -133,13 +133,15 @@ impl Controller {
 
             // The reconstructed stripe owns its memory lease. Keep both in the
             // CPU output if this waiter disappears while the large hash runs.
-            let (next_hasher, chunk_data) = cpu
+            let (stripe_hash, chunk_data) = cpu
                 .run(move || {
-                    hasher.update(&chunk_data);
-                    (hasher, chunk_data)
+                    let stripe_hash: [u8; 32] = Sha256::digest(&chunk_data).into();
+                    (stripe_hash, chunk_data)
                 })
                 .await?;
-            hasher = next_hasher;
+            if !chunk_data.is_empty() {
+                stripe_hashes.push(stripe_hash);
+            }
             output_file.write_all(&chunk_data).await?;
 
             // Update transfer progress
@@ -159,8 +161,8 @@ impl Controller {
         output_file.sync_all().await?;
         drop(output_file);
 
-        // Verify hash
-        let computed_hash: [u8; 32] = hasher.finalize().into();
+        // Verify domain-separated stripe root hash
+        let computed_hash = vault::compute_stripe_root_hash(file_manifest.size, &stripe_hashes);
         if computed_hash != file_manifest.content_hash {
             // Best-effort cleanup of partial output.
             let _ = tokio::fs::remove_file(&tmp_path).await;

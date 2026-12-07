@@ -282,12 +282,21 @@ impl PackRecord {
                     self.pack_version,
                     index.members.len(),
                 ))
-            || Sha256::digest(bytes)[..] != self.source_hash
+            || crate::vault::compute_stripe_root_hash(self.size, &[Sha256::digest(bytes).into()])
+                != self.source_hash
         {
             return Err(invalid());
         }
         let range = member.offset as usize..(member.offset + member.size) as usize;
-        if Sha256::digest(&bytes[range.clone()])[..] != member.hash {
+        let member_root = if member.size == 0 {
+            crate::vault::compute_stripe_root_hash(0, &[])
+        } else {
+            crate::vault::compute_stripe_root_hash(
+                member.size,
+                &[Sha256::digest(&bytes[range.clone()]).into()],
+            )
+        };
+        if member_root != member.hash {
             return Err(invalid());
         }
         Ok(range)
@@ -316,7 +325,7 @@ mod tests {
                 name: "member.bin".into(),
                 offset: PACK_HEADER_BYTES,
                 size: 3,
-                hash: Sha256::digest(b"abc").into(),
+                hash: crate::vault::compute_stripe_root_hash(3, &[Sha256::digest(b"abc").into()]),
             }],
         };
         let size = PACK_HEADER_BYTES + 3;
@@ -326,7 +335,7 @@ mod tests {
             &index,
             account.account_id(),
             size,
-            Sha256::digest(&source).into(),
+            crate::vault::compute_stripe_root_hash(size, &[Sha256::digest(&source).into()]),
             &account.recovery_key(),
         )
         .unwrap();

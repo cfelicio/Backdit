@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use uuid::Uuid;
 
 mod distribute;
@@ -197,7 +197,9 @@ impl Controller {
             .spawn_blocking(move || std::fs::canonicalize(path))
             .await
             .map_err(|_| ControllerError::Internal("Source path worker failed".into()))??;
-        let (size, hash) = self.hash_source(path.clone()).await?;
+        let fingerprint = self.fingerprint_source(path.clone()).await?;
+        let size = fingerprint.size;
+        let initial_hash = pack.as_ref().map(|p| p.source_hash).unwrap_or([0u8; 32]);
         let config = self.config.active();
         let policy = if config.network.mode == NetworkMode::FriendsOnly
             && config.network.allow_degraded_backups
@@ -226,7 +228,7 @@ impl Controller {
                 .unwrap_or_else(Uuid::new_v4),
             owner_account_id: self.owner_transfers.account_id(),
             source_size: size,
-            source_hash: hash,
+            source_hash: initial_hash,
             nonce: rand::random(),
             profile,
             policy,
@@ -256,13 +258,17 @@ impl Controller {
             error: None,
             source_path: Some(path.to_string_lossy().into_owned()),
             nonce: Some(backup.nonce),
-            content_hash: Some(hash),
+            content_hash: pack.as_ref().map(|p| p.source_hash),
         };
         let _driver = self.upload_driver(transfer.id)?;
         let intent = backup.clone();
         let progress = transfer.clone();
-        self.metadata_work(move |db| db.begin_backup_with_pack(&intent, &progress, pack.as_ref()))
-            .await?;
+        let fp = fingerprint.clone();
+        self.metadata_work(move |db| {
+            db.begin_backup_with_pack(&intent, &progress, pack.as_ref())?;
+            db.set_backup_source_fingerprint(intent.file_id, intent.file_version_id, &fp)
+        })
+        .await?;
         self.drive_upload(&path, &backup, &mut transfer, persist_local_source)
             .await
     }
@@ -296,9 +302,14 @@ impl Controller {
                     .ok_or_else(|| MetadataError::InvalidRecord("Backup intent is missing".into()))
             })
             .await?;
+        let hash_matches = if backup.source_hash == [0u8; 32] {
+            transfer.content_hash.is_none()
+        } else {
+            transfer.content_hash == Some(backup.source_hash)
+        };
         if backup.owner_account_id != self.owner_transfers.account_id()
             || transfer.nonce != Some(backup.nonce)
-            || transfer.content_hash != Some(backup.source_hash)
+            || !hash_matches
             || transfer.file_size != backup.source_size
             || transfer.total_chunks != backup.profile.stripe_count(backup.source_size)?
         {
@@ -312,7 +323,7 @@ impl Controller {
                 .as_ref()
                 .ok_or_else(|| ControllerError::Internal("Upload has no source path".into()))?,
         );
-        let (size, hash) = match self.hash_source(path.clone()).await {
+        let current_fp = match self.fingerprint_source(path.clone()).await {
             Ok(res) => res,
             Err(ControllerError::Io(ref err)) if err.kind() == std::io::ErrorKind::NotFound => {
                 transfer.status = TransferStatus::Failed;
@@ -324,7 +335,16 @@ impl Controller {
             }
             Err(err) => return Err(err),
         };
-        if size != backup.source_size || hash != backup.source_hash {
+        if current_fp.size != backup.source_size {
+            return Err(ControllerError::FileModified);
+        }
+        let saved_fp = self
+            .metadata_work(move |db| db.get_backup_source_fingerprint(file, backup.file_version_id))
+            .await?;
+        if let Some(expected_fp) = saved_fp
+            && (current_fp.size != expected_fp.size
+                || current_fp.boundary_hash != expected_fp.boundary_hash)
+        {
             return Err(ControllerError::FileModified);
         }
         transfer.status = TransferStatus::InProgress;
@@ -491,9 +511,14 @@ impl Controller {
     ) -> Result<Uuid, ControllerError> {
         let mut file = tokio::fs::File::open(path).await?;
         let cpu = PlacementCpu::with_workers(self.workers.clone());
-        let mut hasher = Sha256::new();
-        let mut total = 0u64;
-        let mut chunk = 0u32;
+        let mut chunk = transfer.chunks_completed.min(transfer.total_chunks);
+        let resume_offset = (chunk as u64)
+            .saturating_mul(backup.profile.stripe_bytes as u64)
+            .min(backup.source_size);
+        let mut total = resume_offset;
+        if resume_offset > 0 {
+            file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+        }
         let mut verified_pool: Vec<crate::network::protocol::HostEndpoint> = Vec::new();
 
         let live_counter = self
@@ -539,8 +564,6 @@ impl Controller {
                 return Err(ControllerError::FileModified);
             }
 
-            hasher.update(&buffer[..length]);
-
             let key = self.encryption_key;
             let nonce = backup.nonce;
             let stripe_ctx = vault::StripeContext::new(
@@ -549,8 +572,13 @@ impl Controller {
                 backup.file_version_id,
                 chunk,
             );
-            let (manifest, shards) = cpu
-                .run(move || vault::process_chunk(&buffer[..length], &key, &nonce, &stripe_ctx))
+            let (stripe_hash, (manifest, shards)) = cpu
+                .run(move || -> Result<([u8; 32], (ChunkManifest, Vec<Shard>)), vault::VaultError> {
+                    let stripe_hash: [u8; 32] = Sha256::digest(&buffer[..length]).into();
+                    let processed =
+                        vault::process_chunk(&buffer[..length], &key, &nonce, &stripe_ctx)?;
+                    Ok((stripe_hash, processed))
+                })
                 .await??;
 
             let id = backup.file_id;
@@ -594,14 +622,26 @@ impl Controller {
             transfer.bytes_transferred = total;
             transfer.updated_at = crate::common::time::unix_timestamp()?.max(transfer.updated_at);
             let progress = transfer.clone();
-            self.metadata_work(move |db| db.put_transfer(&progress))
-                .await?;
+            let version_id = backup.file_version_id;
+            self.metadata_work(move |db| {
+                db.record_backup_stripe_commit(id, version_id, chunk, stripe_hash, &progress)
+            })
+            .await?;
             chunk += 1;
         }
-        let actual: [u8; 32] = hasher.finalize().into();
+        let stripe_hashes = if transfer.total_chunks == 0 {
+            Vec::new()
+        } else {
+            let id = backup.file_id;
+            let version_id = backup.file_version_id;
+            let total_chunks = transfer.total_chunks;
+            self.metadata_work(move |db| db.list_backup_stripe_hashes(id, version_id, total_chunks))
+                .await?
+        };
+        let actual = vault::compute_stripe_root_hash(total, &stripe_hashes);
         if total != backup.source_size
             || file.metadata().await?.len() != backup.source_size
-            || actual != backup.source_hash
+            || (backup.source_hash != [0u8; 32] && actual != backup.source_hash)
             || chunk != transfer.total_chunks
         {
             return Err(ControllerError::FileModified);
@@ -628,6 +668,7 @@ impl Controller {
 
         transfer.status = TransferStatus::Completed;
         transfer.bytes_transferred = total;
+        transfer.content_hash = Some(actual);
         transfer.error = None;
         transfer.updated_at = crate::common::time::unix_timestamp()?.max(transfer.updated_at);
         let progress = transfer.clone();

@@ -163,7 +163,7 @@ impl PlacementCodec {
         io: &mut T,
         request: Request,
     ) -> io::Result<()> {
-        let request = self.validated_request(request).await?;
+        request.validate_shape(current_time()?)?;
         let control = serde_json::to_vec(&request.control).map_err(|_| invalid())?;
         let on_progress = request.on_wire_progress.clone();
         let payload = request

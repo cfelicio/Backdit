@@ -45,7 +45,7 @@ impl Request {
             permit: None,
             on_wire_progress: None,
         };
-        request.validate(now)?;
+        request.validate_shape(now)?;
         Ok(request)
     }
 

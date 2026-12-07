@@ -159,9 +159,22 @@ impl Controller {
                 let c = claim.clone();
                 let cg = admission.clone();
                 let done_now = crate::common::time::unix_timestamp().unwrap_or(now);
+                self.invalidate_file_durability(key.file);
+                let durability = self.durability.clone();
+                let touched: HashSet<uuid::Uuid> = std::iter::once(key.file).collect();
                 let _ = self
                     .metadata_work(move |db| {
-                        db.complete_healthy_repair_claim(&c, &cg, done_now, &policy)
+                        let _ = db.complete_healthy_repair_claim(&c, &cg, done_now, &policy);
+                        let empty: HashSet<PlacementId> = HashSet::new();
+                        crate::sentinel::audits::reconcile_verified_file_health_with_db(
+                            db,
+                            Some(&durability),
+                            done_now,
+                            &touched,
+                            &empty,
+                            &empty,
+                        );
+                        Ok(())
                     })
                     .await;
             }
@@ -355,7 +368,7 @@ impl Controller {
             })
             .await?;
 
-        if !at_target {
+        if !at_target && (verified_count < TOTAL_SHARDS || has_draining_shards) {
             let unverified_ids: HashSet<PlacementId> = observations
                 .iter()
                 .filter(|o| {

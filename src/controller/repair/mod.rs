@@ -85,6 +85,7 @@ impl Controller {
             excluded_peers: Vec::new(),
         };
 
+        let mut any_already_healthy = false;
         for key in repair_keys {
             match self.repair_stripe(key).await {
                 Ok(RepairOutcome::Repaired(published)) => {
@@ -92,7 +93,10 @@ impl Controller {
                     result.shards_regenerated += published;
                     result.new_peer_assignments += published;
                 }
-                Ok(RepairOutcome::AlreadyHealthy | RepairOutcome::DeferredLocalPressure) => {}
+                Ok(RepairOutcome::AlreadyHealthy) => {
+                    any_already_healthy = true;
+                }
+                Ok(RepairOutcome::DeferredLocalPressure) => {}
                 Err(
                     ControllerError::InsufficientPeers { .. }
                     | ControllerError::InsufficientPeersWithBreakdown { .. },
@@ -110,6 +114,25 @@ impl Controller {
                 file_id,
                 manifest.storage.source_size(manifest.size),
             );
+        } else if any_already_healthy {
+            self.invalidate_file_durability(file_id);
+            let durability = self.durability.clone();
+            let now = crate::common::time::unix_timestamp().unwrap_or(0);
+            let touched: HashSet<Uuid> = std::iter::once(file_id).collect();
+            let _ = self
+                .metadata_work(move |db| {
+                    let empty: HashSet<PlacementId> = HashSet::new();
+                    crate::sentinel::audits::reconcile_verified_file_health_with_db(
+                        db,
+                        Some(&durability),
+                        now,
+                        &touched,
+                        &empty,
+                        &empty,
+                    );
+                    Ok(())
+                })
+                .await;
         }
         Ok(result)
     }

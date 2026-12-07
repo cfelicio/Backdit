@@ -20,8 +20,21 @@ pub const MAX_DISCOVERY_CANDIDATES: usize = 48;
 pub const UNMAPPED_DISCOVERY_SLOTS: usize = MAX_DISCOVERY_CANDIDATES / 4;
 /// Bounded concurrency for candidate `discover_host` probes.
 pub const DISCOVERY_PROBE_CONCURRENCY: usize = 8;
-/// Early-stop target ceiling (probes halt once `min(needed_slots * 2, 32)` candidates qualify).
+/// Early-stop target ceiling for candidate probes.
 pub const DISCOVERY_EARLY_STOP_CAP: usize = 32;
+/// Tight per-probe dial timeout for disconnected on-demand partners during candidate discovery.
+pub const ON_DEMAND_PARTNER_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Tight per-probe `Hello` timeout during candidate discovery (instead of 60s shard transfer timeout).
+pub const DISCOVERY_HELLO_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+/// Maximum supplementary Kademlia walk time when connected peers < `TOTAL_SHARDS`.
+pub const DISCOVERY_KAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Maximum supplementary Kademlia walk time in small-mesh degraded mode when connected peers exist.
+pub const DISCOVERY_KAD_DEGRADED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum disconnected partners probed when degraded mode already has live connected hosts.
+pub const DEGRADED_ON_DEMAND_PARTNER_CAP: usize = 4;
+/// Overall cap for speculative on-demand partner probing when degraded mode already has live hosts.
+pub const DEGRADED_ON_DEMAND_OVERALL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(3);
 
 /// Hard per-stripe cap on hosts sharing any observed public IPv4 `/24` or IPv6 `/48`.
 pub const MAX_SHARDS_PER_PUBLIC_SUBNET: usize = 2;
@@ -386,8 +399,14 @@ where
     if need_probe {
         let mut raw_peers = input.connected_peers;
         if input.mode == NetworkMode::Open && raw_peers.len() < TOTAL_SHARDS {
-            let kad_peers = discover_kademlia().await;
-            raw_peers.extend(kad_peers);
+            let kad_timeout = if !input.enforce_distinct_accounts && !raw_peers.is_empty() {
+                DISCOVERY_KAD_DEGRADED_TIMEOUT
+            } else {
+                DISCOVERY_KAD_TIMEOUT
+            };
+            if let Ok(kad_peers) = tokio::time::timeout(kad_timeout, discover_kademlia()).await {
+                raw_peers.extend(kad_peers);
+            }
         }
 
         // Zero-RPC pre-filter: skip local self, banned peers, non-friends, already-reused peers,
@@ -461,32 +480,21 @@ where
             unmapped_peers.shuffle(&mut rng);
         }
 
-        // Reserve 25% of MAX_DISCOVERY_CANDIDATES (12 slots) for unmapped peers so newcomers
-        // are never starved, while allocating up to 16 slots for disconnected positive-credit
-        // partners before zero-credit connected strangers.
-        let max_unmapped_slots =
-            (MAX_DISCOVERY_CANDIDATES - on_demand_partners.len()).min(UNMAPPED_DISCOVERY_SLOTS);
+        // Probe already-connected peers FIRST (reserving up to UNMAPPED_DISCOVERY_SLOTS for
+        // unmapped newcomers so they are never starved), and only fall back to disconnected
+        // on-demand bilateral partners if connected peers do not satisfy `target_total`.
+        let max_unmapped_slots = MAX_DISCOVERY_CANDIDATES.min(UNMAPPED_DISCOVERY_SLOTS);
         let unmapped_reserved = unmapped_peers.len().min(max_unmapped_slots);
 
-        let mut probe_plan: Vec<PeerId> = Vec::with_capacity(MAX_DISCOVERY_CANDIDATES);
-        if on_demand_partners.is_empty() {
-            probe_plan.extend(unmapped_peers.iter().take(unmapped_reserved).copied());
-        } else {
-            let max_pair = on_demand_partners.len().max(unmapped_reserved);
-            for idx in 0..max_pair {
-                if idx < on_demand_partners.len() && probe_plan.len() < MAX_DISCOVERY_CANDIDATES {
-                    probe_plan.push(on_demand_partners[idx]);
-                }
-                if idx < unmapped_reserved && probe_plan.len() < MAX_DISCOVERY_CANDIDATES {
-                    probe_plan.push(unmapped_peers[idx]);
-                }
-            }
-        }
-        let mapped_take = (MAX_DISCOVERY_CANDIDATES - probe_plan.len()).min(mapped_peers.len());
-        probe_plan.extend(mapped_peers.iter().take(mapped_take).copied());
-        if probe_plan.len() < MAX_DISCOVERY_CANDIDATES && unmapped_reserved < unmapped_peers.len() {
-            let remaining = MAX_DISCOVERY_CANDIDATES - probe_plan.len();
-            probe_plan.extend(
+        let mut connected_plan: Vec<PeerId> = Vec::with_capacity(MAX_DISCOVERY_CANDIDATES);
+        connected_plan.extend(unmapped_peers.iter().take(unmapped_reserved).copied());
+        let mapped_take = (MAX_DISCOVERY_CANDIDATES - connected_plan.len()).min(mapped_peers.len());
+        connected_plan.extend(mapped_peers.iter().take(mapped_take).copied());
+        if connected_plan.len() < MAX_DISCOVERY_CANDIDATES
+            && unmapped_reserved < unmapped_peers.len()
+        {
+            let remaining = MAX_DISCOVERY_CANDIDATES - connected_plan.len();
+            connected_plan.extend(
                 unmapped_peers
                     .iter()
                     .skip(unmapped_reserved)
@@ -495,30 +503,28 @@ where
             );
         }
 
-        // Bounded concurrent probe loop with early termination once we have enough candidates.
+        // Probe connected peers up to `2 * needed_slots` (clamped to `connected_plan.len()` and
+        // `DISCOVERY_EARLY_STOP_CAP`) so public /24 subnet diversity has headroom on large meshes
+        // while small meshes (< 14 peers) finish in a single batch without waiting for 28 hosts.
         let target_total = input
             .needed_slots
             .saturating_mul(2)
             .clamp(1, DISCOVERY_EARLY_STOP_CAP)
-            .max(input.needed_slots)
-            .max(
-                on_demand_partners
-                    .len()
-                    .saturating_add(unmapped_reserved)
-                    .min(MAX_DISCOVERY_CANDIDATES),
-            );
+            .max(input.needed_slots);
+        let connected_target = target_total.min(connected_plan.len().max(1));
 
         let mut next_idx = 0usize;
         let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
 
-        while selected.len() < target_total
-            && (!in_flight.is_empty() || next_idx < probe_plan.len())
+        // Phase 1: Probe live connected peers first.
+        while selected.len() < connected_target
+            && (!in_flight.is_empty() || next_idx < connected_plan.len())
         {
             while in_flight.len() < DISCOVERY_PROBE_CONCURRENCY
-                && next_idx < probe_plan.len()
-                && selected.len() < target_total
+                && next_idx < connected_plan.len()
+                && selected.len() < connected_target
             {
-                let peer = probe_plan[next_idx];
+                let peer = connected_plan[next_idx];
                 next_idx += 1;
                 in_flight.push(probe_host(peer));
             }
@@ -545,8 +551,76 @@ where
                 Err(_) => {}
             }
         }
-        // Explicitly cancel/drop any speculative in-flight probe futures once target is met.
         drop(in_flight);
+
+        // Phase 2: Dial disconnected positive-credit on-demand partners after connected peers.
+        // Whenever live connected hosts are already available, cap partner probing tightly
+        // (`DEGRADED_ON_DEMAND_PARTNER_CAP` + `DEGRADED_ON_DEMAND_OVERALL_TIMEOUT`) so offline
+        // partners never cause a 15-30s 0% stall while online credited partners still join fast.
+        if !on_demand_partners.is_empty() {
+            let remaining_budget = MAX_DISCOVERY_CANDIDATES.saturating_sub(next_idx);
+            let has_live_hosts = !selected.is_empty();
+            let partner_cap = if has_live_hosts {
+                DEGRADED_ON_DEMAND_PARTNER_CAP.min(remaining_budget)
+            } else {
+                remaining_budget
+            };
+            let partner_plan: Vec<PeerId> =
+                on_demand_partners.into_iter().take(partner_cap).collect();
+            let overall_deadline = has_live_hosts
+                .then(|| tokio::time::Instant::now() + DEGRADED_ON_DEMAND_OVERALL_TIMEOUT);
+            let partner_target = if selected.len() >= target_total {
+                selected.len().saturating_add(partner_plan.len())
+            } else {
+                target_total
+            };
+            let mut p_idx = 0usize;
+            let mut partner_in_flight: FuturesUnordered<_> = FuturesUnordered::new();
+
+            while selected.len() < partner_target
+                && (!partner_in_flight.is_empty() || p_idx < partner_plan.len())
+            {
+                while partner_in_flight.len() < DISCOVERY_PROBE_CONCURRENCY
+                    && p_idx < partner_plan.len()
+                    && selected.len() < partner_target
+                {
+                    let peer = partner_plan[p_idx];
+                    p_idx += 1;
+                    partner_in_flight.push(probe_host(peer));
+                }
+                let next_res = if let Some(deadline) = overall_deadline {
+                    match tokio::time::timeout_at(deadline, partner_in_flight.next()).await {
+                        Ok(res) => res,
+                        Err(_) => break,
+                    }
+                } else {
+                    partner_in_flight.next().await
+                };
+                let Some(result) = next_res else {
+                    break;
+                };
+                match result {
+                    Ok(host) => {
+                        if host.account == input.owner_account {
+                            continue;
+                        }
+                        if input.enforce_distinct_accounts
+                            && (input.excluded_accounts.contains(&host.account)
+                                || !selected_accounts.insert(host.account))
+                        {
+                            continue;
+                        }
+                        connected_set.insert(host.peer);
+                        selected.push(host);
+                    }
+                    Err(ControllerError::Network(
+                        NetworkError::ChannelClosed | NetworkError::Shutdown(_),
+                    )) => return Err(NetworkError::ChannelClosed.into()),
+                    Err(_) => {}
+                }
+            }
+            drop(partner_in_flight);
+        }
     }
 
     // Batch-lookup bilateral balances and observed multiaddrs once per candidate selection.
@@ -759,9 +833,34 @@ impl Controller {
                 let hints = partner_hints.get(&peer).cloned();
                 async move {
                     if let Some(hints) = hints {
-                        let _ = net.connect_placement_peer(peer, hints).await;
+                        match tokio::time::timeout(
+                            ON_DEMAND_PARTNER_DIAL_TIMEOUT,
+                            net.connect_placement_peer(peer, hints),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => return Err(err.into()),
+                            Err(_) => {
+                                return Err(NetworkError::PeerUnreachable(
+                                    "On-demand partner dial timed out".into(),
+                                )
+                                .into());
+                            }
+                        }
                     }
-                    transfers.discover_host(peer).await
+                    match tokio::time::timeout(
+                        DISCOVERY_HELLO_PROBE_TIMEOUT,
+                        transfers.discover_host(peer),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(NetworkError::PeerUnreachable(
+                            "Host discovery probe timed out".into(),
+                        )
+                        .into()),
+                    }
                 }
             },
             |accounts| {

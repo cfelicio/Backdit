@@ -30,6 +30,7 @@ records! {
     22 => super::placement::JournalEntry,
     23 => super::host_placement::HostedPlacementRecord, 24 => crate::device::DeviceRevocation,
     26 => super::upload_ops::UploadCompletion,
+    43 => super::placement::SourceFingerprint,
 }
 
 // New record kinds explicitly distinguish the Phase 7 serialized layouts.

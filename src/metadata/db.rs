@@ -139,6 +139,7 @@ impl MetadataDb {
                 TABLE_HOST_PLACEMENTS.name(),
                 TABLE_DEVICE_REVOCATIONS.name(),
                 TABLE_BACKUP_INTENTS.name(),
+                TABLE_BACKUP_STRIPE_HASHES.name(),
                 TABLE_PACKS.name(),
                 TABLE_PACK_MEMBERS.name(),
                 TABLE_PLACEMENT_INDEX.name(),
@@ -195,6 +196,7 @@ impl MetadataDb {
             let _ = write_txn.open_table(TABLE_HOST_PLACEMENTS)?;
             let _ = write_txn.open_table(TABLE_DEVICE_REVOCATIONS)?;
             let _ = write_txn.open_table(TABLE_BACKUP_INTENTS)?;
+            let _ = write_txn.open_table(TABLE_BACKUP_STRIPE_HASHES)?;
             let _ = write_txn.open_table(TABLE_PACKS)?;
             let _ = write_txn.open_table(TABLE_PACK_MEMBERS)?;
             let _ = write_txn.open_table(TABLE_PLACEMENT_INDEX)?;

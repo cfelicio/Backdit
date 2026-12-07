@@ -11,10 +11,9 @@ use crate::{
     },
     network::protocol::{HostEndpoint, PlacementClient, PlacementClientPool, RequestOperation},
     storage::memory::LockedBuffer,
-    workers::{PlacementCpu, WorkerSet},
+    workers::WorkerSet,
 };
 use libp2p::PeerId;
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -304,14 +303,14 @@ impl OwnerTransfers {
                 context: "owner Store retry length".into(),
             });
         }
-        let candidate = source.clone();
-        let digest: [u8; 32] = PlacementCpu::with_workers(self.workers.clone())
-            .run(move || Sha256::digest(&candidate).into())
-            .await?;
-        if source.len() as u64 != placement.source_size || digest != placement.source_hash {
-            return Err(ControllerError::HashMismatch {
-                context: "owner Store retry source".into(),
-            });
+        #[cfg(debug_assertions)]
+        {
+            use sha2::{Digest, Sha256};
+            debug_assert_eq!(
+                Sha256::digest(&source)[..],
+                placement.source_hash[..],
+                "outbound shard digest mismatch before Store"
+            );
         }
         if journal.state == JournalState::Committed && placement.state == PlacementState::Committed
         {

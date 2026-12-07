@@ -286,8 +286,15 @@ pub fn handle_swarm_event(
             }
         }
         SwarmEvent::ExternalAddrConfirmed { address } => {
-            info!(external_addr = %address, "External address confirmed");
-            log_external_addresses(swarm, "external_addr_confirmed");
+            if ctx
+                .nat_hysteresis
+                .should_log_external_addr_confirmed(&address)
+            {
+                info!(external_addr = %address, "External address confirmed");
+                log_external_addresses(swarm, "external_addr_confirmed");
+            } else {
+                debug!(external_addr = %address, "External address re-confirmed (unchanged)");
+            }
         }
         SwarmEvent::ExternalAddrExpired { address } => {
             // `ExternalAddrExpired` clears the swarm-side confirmation; drop our cached per-family

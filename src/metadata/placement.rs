@@ -17,6 +17,79 @@ pub enum BackupPolicy {
     DegradedAlpha,
 }
 
+/// Fast O(1) source-file identity fingerprint for zero-pre-pass upload startup and resume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFingerprint {
+    pub size: u64,
+    pub modified_unix_nanos: u128,
+    /// SHA-256 over file size + first 64 KiB + last 64 KiB (or entire file when <= 128 KiB).
+    pub boundary_hash: [u8; 32],
+}
+
+impl SourceFingerprint {
+    const BOUNDARY_SAMPLE_BYTES: usize = 64 * 1024;
+
+    /// Compute an O(1) fingerprint of a regular file on disk (reads at most 128 KiB).
+    pub fn compute(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Backup source must be a regular file",
+            ));
+        }
+        let size = meta.len();
+        let modified_unix_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"backdit/source-fingerprint/v1\0");
+        hasher.update(size.to_be_bytes());
+        let mut buf = vec![0u8; Self::BOUNDARY_SAMPLE_BYTES];
+        if size <= (Self::BOUNDARY_SAMPLE_BYTES as u64) * 2 {
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+        } else {
+            let mut read_head = 0usize;
+            while read_head < Self::BOUNDARY_SAMPLE_BYTES {
+                let n = file.read(&mut buf[read_head..])?;
+                if n == 0 {
+                    break;
+                }
+                read_head += n;
+            }
+            hasher.update(&buf[..read_head]);
+
+            file.seek(SeekFrom::Start(size - Self::BOUNDARY_SAMPLE_BYTES as u64))?;
+            let mut read_tail = 0usize;
+            while read_tail < Self::BOUNDARY_SAMPLE_BYTES {
+                let n = file.read(&mut buf[read_tail..])?;
+                if n == 0 {
+                    break;
+                }
+                read_tail += n;
+            }
+            hasher.update(&buf[..read_tail]);
+        }
+        Ok(Self {
+            size,
+            modified_unix_nanos,
+            boundary_hash: hasher.finalize().into(),
+        })
+    }
+}
+
 /// Immutable owner intent, written with transfer progress before any Store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupIntent {

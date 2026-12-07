@@ -1,6 +1,6 @@
-# Backdit Architecture (`v0.1.14`)
+# Backdit Architecture (`v0.1.15`)
 
-Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.14` architecture directly against `src/`.
+Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.15` architecture directly against `src/`.
 
 ---
 
@@ -42,14 +42,14 @@ Backdit separates two independent roles inside every daemon:
 2. **Compression (`Zstd`):** Each stripe is compressed with Zstd (level `3`) before encryption.
 3. **Client-side AEAD (`XChaCha20-Poly1305`):** Compressed stripe bytes are encrypted using a per-object/per-version HKDF-SHA256 subkey derived from `file_root` (`VAULT_STRIPE_KEY_SALT = "backdit/vault-stripe-key/v1"`), an explicit AEAD AAD (`VAULT_STRIPE_AAD_DOMAIN = "backdit/vault-stripe-aad/v1\0"` binding `owner_account_id`, `object_id`, `version_id`, and `chunk_index` via `StripeContext`), and a per-stripe 24-byte nonce derived by XORing the little-endian `chunk_index` into the file's random 24-byte base nonce (`derive_chunk_nonce` in `src/vault/mod.rs`).
 4. **Reed-Solomon `8+6` (`ERASURE_K = 8`, `ERASURE_M = 6`):** Ciphertext is padded to a multiple of `8` and encoded into `TOTAL_SHARDS = 14` shards (`reed_solomon_erasure::galois_8`). Any `8` of `14` shards reconstruct the stripe (tolerating up to `6` simultaneous host failures). On decode (`reconstruct_chunk_bounded`), AEAD-verified `0..ERASURE_K` trial unpadding removes padding without needing an extra per-chunk length table.
-5. **Integrity:** Each shard is hashed with `SHA-256`, and shard hashes are recorded in `FileManifest` / `PlacementRecord`.
+5. **Single-Pass Multi-TB Integrity (`compute_stripe_root_hash` & `SourceFingerprint`):** Fresh uploads and resumes avoid any upfront `O(file_size)` full-file read/hash pass by binding an `O(1)` `SourceFingerprint` (`size` + `modified_unix_nanos` + 128 KiB head/tail boundary SHA-256) on startup so `InProgress` transfers appear immediately. As each 64 MiB stripe commits, its plaintext `SHA-256` digest is persisted in `TABLE_BACKUP_STRIPE_HASHES`; on completion, `vault::compute_stripe_root_hash` finalizes a domain-separated root hash (`backdit/file-stripe-root/v1\0 || file_size || stripe_count || stripe_hashes...`) into `BackupIntent`, `TransferProgress`, and `FileManifest`, verified identically on `backdit get`. Each RS shard is hashed once in parallel inside `vault::process_chunk` and recorded in `PlacementRecord`.
 
 ### 2.2 Small-File Packing (`src/packs.rs`)
 To avoid per-file `8+6` placement overhead for thousands of small files, batch uploads and local directory backups pack small files into immutable `64 MiB` (`PACK_TARGET`) containers:
 - Up to `MAX_PACK_MEMBERS = 256` files per pack (`48`-byte header + contiguous member slices + encrypted `PackIndex`).
 - Packs are uploaded as a single physical `FileStorage::PackData` object (`8+6`), while individual files retain logical `FileManifest` entries (`FileStorage::Packed`) referencing their byte range inside the pack.
 
-### 2.3 Explicit Storage Semantics (`v0.1.14`)
+### 2.3 Explicit Storage Semantics (`v0.1.15`)
 Backdit is an explicit offsite object store:
 - No filesystem watcher or live background folder sync.
 - No built-in snapshot history, soft-delete trash, or cross-file deduplication.

@@ -286,6 +286,46 @@ pub(in crate::network) fn drop_bootnode_relays_after_migration(
         );
     }
 }
+
+/// Drops all active relay client listeners and evicts stale `/p2p-circuit` external addresses
+/// after promoting `PRIVATE -> PUBLIC` so direct public peers stop advertising relay circuits.
+pub(in crate::network) fn drop_all_relay_reservations(
+    swarm: &mut Swarm<BackditBehaviour>,
+    headroom: &mut ConnectionHeadroom,
+    relay_listeners: &mut std::collections::HashMap<ListenerId, PeerId>,
+    nat_hysteresis: &mut crate::network::events::NatHysteresis,
+    bootnode_peers: &HashSet<PeerId>,
+) -> bool {
+    let to_drop: Vec<(ListenerId, PeerId)> = relay_listeners.drain().collect();
+    let evicted_listeners = to_drop.len();
+    for (lid, relay_peer) in to_drop {
+        let _ = swarm.remove_listener(lid);
+        if !bootnode_peers.contains(&relay_peer) {
+            swarm.behaviour().keep_alive.unpin(&relay_peer);
+        }
+        headroom.remove_relay_reservation(&relay_peer);
+    }
+    let stale_external: Vec<Multiaddr> = swarm
+        .external_addresses()
+        .filter(|addr| addr.iter().any(|p| p == Protocol::P2pCircuit))
+        .cloned()
+        .collect();
+    let evicted_external = stale_external.len();
+    for addr in &stale_external {
+        swarm.remove_external_address(addr);
+    }
+    if evicted_listeners > 0 || evicted_external > 0 {
+        nat_hysteresis.clear_logged_circuit_externals();
+        info!(
+            evicted_listeners,
+            evicted_external,
+            "Evicted stale Circuit Relay v2 reservations after PRIVATE -> PUBLIC promotion"
+        );
+        true
+    } else {
+        false
+    }
+}
 pub(super) struct ListenerSetup<'a> {
     pub(super) config: &'a NetworkConfig,
     pub(super) effective_bootnodes: &'a [String],

@@ -4,6 +4,26 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] - 2026-12-06
+
+### Fixed
+- **False `14 → 13` `DegradedAlpha` degradation & infinite diversity-rebalance loop (`src/sentinel/maintenance.rs`, `src/sentinel/audits.rs`, `src/controller/repair/execute.rs`, `src/controller/repair/mod.rs`):**
+  - `run_open_mesh_diversity_rebalance` now excludes `zero_storage_peers`, `relayed_only_peers`, and `bootstrap_only_peers` (and checks for at least one connected storage peer not already holding the stripe) so zero-storage bootnodes never trigger endless rebalance jobs on `< 14`-host alpha meshes.
+  - `reconcile_verified_file_health_with_db` and `repair_stripe_inner` no longer clamp a verified `14/14` `DegradedAlpha` stripe down to `13/14 Degraded` while an opportunistic diversity-rebalance job is active, and completing an `AlreadyHealthy` repair claim (or manual `POST /api/v1/files/:id/repair` with 0 regenerated shards) immediately invalidates and re-reconciles file durability.
+- **Eliminated 10–20s Stripe 0 `0%` upload stall (`src/controller/distribution/selection.rs`):**
+  - Probes live connected peers **before** disconnected `on_demand_partners`, fails fast on unreachable partner dials (no longer discarding `connect_placement_peer` errors into a 60s `Hello` probe), applies tight per-probe timeouts (`5s` dial / `6s` Hello), caps supplementary Kademlia walks to `2–3s`, and caps speculative disconnected-partner probing when live hosts are already available.
+- **NAT `PRIVATE -> PUBLIC` relay cleanup, `ExternalAddrConfirmed` log dedup, & AutoNAT `DirectDialBackoff` exemption (`src/network/builder/setup.rs`, `src/network/builder/event_loop.rs`, `src/network/events/handlers.rs`, `src/network/events/commands.rs`, `src/network/events/mod.rs`):**
+  - Promoting `PRIVATE -> PUBLIC` now actively drops relay client listeners, evicts stale `/p2p-circuit` external addresses, and pushes updated Identify.
+  - Deduplicated `swarm.add_external_address` and `ExternalAddrConfirmed` `INFO` logging so unchanged 2-minute AutoNAT probe confirmations log at `debug!` instead of spamming `INFO`.
+  - AutoNAT server `InboundProbeEvent::Request` clears existing `DirectDialBackoff` on the requesting peer and its probed addresses, and inbound AutoNAT dial-back errors are exempt from recording `DirectDialBackoff` strikes so re-opening a firewall port re-confirms `PUBLIC` immediately.
+- **Deduplicated Windows startup `Logs written to:` banner (`src/main.rs`):** Transient zero-arg Windows launcher processes log the banner at `debug!` instead of emitting a duplicate `INFO` line alongside the detached daemon.
+
+### Changed
+- **True single-pass multi-TB streaming uploads & domain-separated stripe root hash (`src/vault/mod.rs`, `src/metadata/placement.rs`, `src/metadata/tables.rs`, `src/metadata/backup_ops.rs`, `src/controller/upload/mod.rs`, `src/controller/download.rs`, `src/packs.rs`):**
+  - Removed the upfront `O(file_size)` `hash_source` full-file pre-pass on fresh uploads and `resume_upload`, replacing it with an `O(1)` `SourceFingerprint` (`size` + `modified_unix_nanos` + 128 KiB head/tail `boundary_hash`) so `InProgress` transfers appear immediately on millisecond 1 even for multi-TB files.
+  - Replaced the linear full-file SHA-256 with a domain-separated root hash (`backdit/file-stripe-root/v1\0 || file_size || stripe_count || stripe_hashes...`) computed on `PlacementCpu` as each stripe commits (`TABLE_BACKUP_STRIPE_HASHES`), finalized into `BackupIntent`/`TransferProgress`/`FileManifest` on completion, resumed in `O(1)` via direct seek to `chunks_completed`, and verified identically on `backdit get`.
+- **Eliminated 4 redundant outbound per-shard SHA-256 passes (`src/controller/placements/mod.rs`, `src/network/protocol/client/mod.rs`, `src/network/protocol/wire/messages.rs`, `src/network/protocol/wire/codec.rs`):** Outbound shards are now hashed once in parallel inside `vault::process_chunk` (with `debug_assert_eq!` checks in debug/test builds), while preserving full inbound receiver-side cryptographic verification untouched.
+
 ## [0.1.14] - 2026-12-06
 
 ### Added

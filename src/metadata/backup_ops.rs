@@ -66,13 +66,18 @@ impl MetadataDb {
         pack: Option<&crate::packs::PackRecord>,
     ) -> Result<(), MetadataError> {
         intent.validate()?;
+        let hash_matches = if intent.source_hash == [0u8; 32] {
+            transfer.content_hash.is_none() || transfer.content_hash == Some([0u8; 32])
+        } else {
+            transfer.content_hash == Some(intent.source_hash)
+        };
         if transfer.direction != TransferDirection::Upload
             || transfer.status != TransferStatus::InProgress
             || transfer.file_id != Some(intent.file_id)
             || transfer.file_size != intent.source_size
             || transfer.total_chunks != intent.profile.stripe_count(intent.source_size)?
             || transfer.nonce != Some(intent.nonce)
-            || transfer.content_hash != Some(intent.source_hash)
+            || !hash_matches
             || transfer.chunks_completed != 0
             || transfer.bytes_transferred != 0
         {
@@ -289,21 +294,26 @@ impl MetadataDb {
         transfer: &TransferProgress,
         members: Option<&[FileManifest]>,
     ) -> Result<(), MetadataError> {
-        let intent = self
+        let mut intent = self
             .get_backup_intent(manifest.id)?
             .ok_or_else(|| invalid("backup intent is missing"))?;
+        let hash_matches = if intent.source_hash == [0u8; 32] {
+            transfer.content_hash == Some(manifest.content_hash)
+        } else {
+            manifest.content_hash == intent.source_hash
+                && transfer.content_hash == Some(intent.source_hash)
+        };
         if manifest.profile != intent.profile
             || (members.is_some() != (manifest.storage == FileStorage::PackData))
             || matches!(manifest.storage, FileStorage::Packed { .. })
             || manifest.size != intent.source_size
-            || manifest.content_hash != intent.source_hash
+            || !hash_matches
             || manifest.nonce != intent.nonce
             || transfer.file_id != Some(manifest.id)
             || transfer.status != TransferStatus::Completed
             || transfer.direction != TransferDirection::Upload
             || transfer.file_size != intent.source_size
             || transfer.total_chunks != intent.profile.stripe_count(intent.source_size)?
-            || transfer.content_hash != Some(intent.source_hash)
             || transfer.bytes_transferred != intent.source_size
             || transfer.chunks_completed as u64
                 != intent.profile.stripe_count(intent.source_size)? as u64
@@ -356,6 +366,23 @@ impl MetadataDb {
                 manifest.id.as_bytes().as_slice(),
                 serialize(manifest)?.as_slice(),
             )?;
+            if intent.source_hash == [0u8; 32] {
+                intent.source_hash = manifest.content_hash;
+                transaction.open_table(TABLE_BACKUP_INTENTS)?.insert(
+                    intent.file_id.as_bytes().as_slice(),
+                    serialize(&intent)?.as_slice(),
+                )?;
+            }
+            {
+                let mut stripe_hashes = transaction.open_table(TABLE_BACKUP_STRIPE_HASHES)?;
+                let fp_key = backup_fingerprint_key(intent.file_id, intent.file_version_id);
+                stripe_hashes.remove(fp_key.as_slice())?;
+                for chunk in 0..transfer.chunks_completed {
+                    let sh_key =
+                        backup_stripe_hash_key(intent.file_id, intent.file_version_id, chunk);
+                    stripe_hashes.remove(sh_key.as_slice())?;
+                }
+            }
             transaction.open_table(TABLE_TRANSFERS)?.insert(
                 transfer.id.as_bytes().as_slice(),
                 serialize(transfer)?.as_slice(),
@@ -385,6 +412,100 @@ impl MetadataDb {
             });
         Ok(())
     }
+
+    pub fn set_backup_source_fingerprint(
+        &self,
+        file: Uuid,
+        version: Uuid,
+        fingerprint: &super::SourceFingerprint,
+    ) -> Result<(), MetadataError> {
+        let key = backup_fingerprint_key(file, version);
+        let bytes = serialize(fingerprint)?;
+        let write_txn = self.begin_write_critical()?;
+        {
+            let mut table = write_txn.open_table(TABLE_BACKUP_STRIPE_HASHES)?;
+            table.insert(key.as_slice(), bytes.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_backup_source_fingerprint(
+        &self,
+        file: Uuid,
+        version: Uuid,
+    ) -> Result<Option<super::SourceFingerprint>, MetadataError> {
+        let key = backup_fingerprint_key(file, version);
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(TABLE_BACKUP_STRIPE_HASHES)?;
+        table
+            .get(key.as_slice())?
+            .map(|v| deserialize(v.value()))
+            .transpose()
+    }
+
+    /// Atomically persist a stripe's SHA-256 digest alongside the transfer checkpoint.
+    pub fn record_backup_stripe_commit(
+        &self,
+        file: Uuid,
+        version: Uuid,
+        chunk: u32,
+        stripe_hash: [u8; 32],
+        transfer: &TransferProgress,
+    ) -> Result<(), MetadataError> {
+        let sh_key = backup_stripe_hash_key(file, version, chunk);
+        let transfer_bytes = serialize(transfer)?;
+        let write_txn = self.begin_write_critical()?;
+        {
+            let mut stripe_hashes = write_txn.open_table(TABLE_BACKUP_STRIPE_HASHES)?;
+            stripe_hashes.insert(sh_key.as_slice(), stripe_hash.as_slice())?;
+            let mut transfers = write_txn.open_table(TABLE_TRANSFERS)?;
+            transfers.insert(transfer.id.as_bytes().as_slice(), transfer_bytes.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Load ordered per-stripe SHA-256 digests for `0..total_chunks`.
+    pub fn list_backup_stripe_hashes(
+        &self,
+        file: Uuid,
+        version: Uuid,
+        total_chunks: u32,
+    ) -> Result<Vec<[u8; 32]>, MetadataError> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(TABLE_BACKUP_STRIPE_HASHES)?;
+        let mut hashes = Vec::with_capacity(total_chunks as usize);
+        for chunk in 0..total_chunks {
+            let key = backup_stripe_hash_key(file, version, chunk);
+            let value = table
+                .get(key.as_slice())?
+                .ok_or_else(|| invalid("missing persisted stripe hash for backup completion"))?;
+            let bytes: [u8; 32] = value
+                .value()
+                .try_into()
+                .map_err(|_| invalid("invalid persisted stripe hash length"))?;
+            hashes.push(bytes);
+        }
+        Ok(hashes)
+    }
+}
+
+fn backup_fingerprint_key(file: Uuid, version: Uuid) -> [u8; 34] {
+    let mut key = [0u8; 34];
+    key[0..2].copy_from_slice(b"fp");
+    key[2..18].copy_from_slice(file.as_bytes());
+    key[18..34].copy_from_slice(version.as_bytes());
+    key
+}
+
+fn backup_stripe_hash_key(file: Uuid, version: Uuid, chunk: u32) -> [u8; 38] {
+    let mut key = [0u8; 38];
+    key[0..2].copy_from_slice(b"sh");
+    key[2..18].copy_from_slice(file.as_bytes());
+    key[18..34].copy_from_slice(version.as_bytes());
+    key[34..38].copy_from_slice(&chunk.to_be_bytes());
+    key
 }
 
 /// Maximum matching: one host account supplies at most one failure domain.

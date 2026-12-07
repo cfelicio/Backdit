@@ -675,16 +675,25 @@ pub(crate) fn reconcile_verified_file_health_with_db(
             let mut present = graph.iter().filter(|hosts| !hosts.is_empty()).count();
             let mut chunk_independent = independent_shard_hosts(&graph);
             if db.repair_job(key).ok().flatten().is_some() {
-                any_failed = true;
-                let max_degraded = db
+                let evidence_count = db
                     .repair_state(key)
                     .ok()
                     .flatten()
-                    .and_then(|state| state.evidence.map(|e| usize::from(e.count())))
-                    .filter(|&count| count < crate::config::TOTAL_SHARDS)
-                    .unwrap_or(crate::config::TOTAL_SHARDS.saturating_sub(1));
-                present = present.min(max_degraded);
-                chunk_independent = chunk_independent.min(max_degraded);
+                    .and_then(|state| state.evidence.map(|e| usize::from(e.count())));
+                // Opportunistic diversity rebalance on a healthy 14/14 DegradedAlpha stripe
+                // must never clamp `present` down to 13/14 Degraded.
+                let is_healthy_alpha_rebalance = backup.policy
+                    == crate::metadata::BackupPolicy::DegradedAlpha
+                    && present >= crate::config::TOTAL_SHARDS
+                    && evidence_count.is_none_or(|c| c >= crate::config::TOTAL_SHARDS);
+                if !is_healthy_alpha_rebalance {
+                    any_failed = true;
+                    let max_degraded = evidence_count
+                        .filter(|&count| count < crate::config::TOTAL_SHARDS)
+                        .unwrap_or(crate::config::TOTAL_SHARDS.saturating_sub(1));
+                    present = present.min(max_degraded);
+                    chunk_independent = chunk_independent.min(max_degraded);
+                }
             }
             total_verified_shards += present;
             minimum = minimum.min(present);

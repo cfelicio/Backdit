@@ -704,6 +704,33 @@ pub(super) fn handle_autonat_event(
     ctx: &mut EventHandlerContext<'_>,
 ) {
     match event {
+        autonat::Event::InboundProbe(autonat::InboundProbeEvent::Request {
+            peer,
+            addresses,
+            ..
+        }) => {
+            let now = std::time::Instant::now();
+            ctx.nat_hysteresis.note_inbound_autonat_probe(peer, now);
+            let policy = ctx.nat_hysteresis.dial_policy();
+            policy.clear_direct_backoff_peer(&peer);
+            for addr in &addresses {
+                policy.clear_direct_backoff_addr(addr);
+            }
+            debug!(
+                peer = %peer,
+                addrs = addresses.len(),
+                "Cleared DirectDialBackoff for peer requesting AutoNAT dial-back probe"
+            );
+        }
+        autonat::Event::InboundProbe(autonat::InboundProbeEvent::Error { peer, error, .. }) => {
+            ctx.nat_hysteresis
+                .note_inbound_autonat_probe(peer, std::time::Instant::now());
+            debug!(
+                peer = %peer,
+                error = ?error,
+                "AutoNAT server inbound dial-back probe failed (exempt from DirectDialBackoff)"
+            );
+        }
         autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Response {
             peer,
             address,
@@ -713,7 +740,9 @@ pub(super) fn handle_autonat_event(
             if ctx.nat_hysteresis.is_confirmable_public_addr(&canonical) {
                 let is_bootnode = ctx.bootnode_peers.contains(&peer);
                 let promoted = ctx.nat_hysteresis.on_direct_probe_success(&canonical);
-                swarm.add_external_address(canonical.clone());
+                if !swarm.external_addresses().any(|a| a == &canonical) {
+                    swarm.add_external_address(canonical.clone());
+                }
                 // Probe the sibling transport (TCP <-> QUIC) rather than blindly advertising it,
                 // so an unforwarded transport cannot pollute `external_addresses` and trigger
                 // false `Public -> Private` AutoNAT demotions.
@@ -787,7 +816,9 @@ pub(super) fn handle_autonat_event(
                     info!("🌐 NAT Status: PUBLIC - Node is directly dialable");
                     info!("   Dialable address: {}", canonical);
                     // Add first, then list: the log must reflect the post-add address set.
-                    swarm.add_external_address(canonical.clone());
+                    if !swarm.external_addresses().any(|a| a == &canonical) {
+                        swarm.add_external_address(canonical.clone());
+                    }
                     ctx.nat_hysteresis.note_confirmed(&canonical);
                     log_external_addresses(swarm, "autonat_v1_status_public");
                     swarm

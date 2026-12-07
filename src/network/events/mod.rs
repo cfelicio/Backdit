@@ -82,6 +82,12 @@ pub struct NatHysteresis {
     /// Deduplicated relay circuit advertisements logged per `(relay_peer, ip_family)`.
     logged_relay_circuits:
         HashMap<(PeerId, Option<crate::network::ip_family::IpFamily>), Multiaddr>,
+    /// External addresses already logged at `info!` on `ExternalAddrConfirmed` so repeat
+    /// AutoNAT probe confirmations do not spam INFO logs every 2 minutes.
+    logged_confirmed_external: HashSet<Multiaddr>,
+    /// Peers currently undergoing an AutoNAT server inbound dial-back probe (exempt from
+    /// `DirectDialBackoff` strikes during the probe window).
+    inbound_autonat_probes: HashMap<PeerId, std::time::Instant>,
     /// Shared dial policy for Kademlia circuit-address hygiene and transport dial enforcement.
     dial_policy: std::sync::Arc<crate::network::relay_addr::DialPolicy>,
 }
@@ -103,6 +109,8 @@ impl NatHysteresis {
             probed_port_candidates: HashSet::new(),
             confirmed: HashSet::new(),
             logged_relay_circuits: HashMap::new(),
+            logged_confirmed_external: HashSet::new(),
+            inbound_autonat_probes: HashMap::new(),
             dial_policy: crate::network::relay_addr::DialPolicy::new(),
         }
     }
@@ -169,6 +177,22 @@ impl NatHysteresis {
         let canonical = crate::network::address_hygiene::strip_trailing_p2p(addr);
         self.confirmed.remove(&canonical);
         self.confirmed.remove(addr);
+        self.logged_confirmed_external.remove(&canonical);
+        self.logged_confirmed_external.remove(addr);
+    }
+
+    /// Returns `true` the first time `addr` is confirmed (so `ExternalAddrConfirmed` logs once
+    /// at `info!`), and `false` for unchanged repeat confirmations (logged at `debug!`).
+    pub fn should_log_external_addr_confirmed(&mut self, addr: &Multiaddr) -> bool {
+        const MAX_LOGGED: usize = 64;
+        let canonical = crate::network::address_hygiene::strip_trailing_p2p(addr);
+        if self.logged_confirmed_external.contains(&canonical) {
+            return false;
+        }
+        if self.logged_confirmed_external.len() >= MAX_LOGGED {
+            self.logged_confirmed_external.clear();
+        }
+        self.logged_confirmed_external.insert(canonical)
     }
 
     /// Returns a snapshot of all currently confirmed direct external addresses.
@@ -179,6 +203,52 @@ impl NatHysteresis {
     /// Clears all confirmed direct external addresses (e.g., upon `PUBLIC -> PRIVATE` demotion).
     pub fn clear_confirmed(&mut self) {
         self.confirmed.clear();
+        self.logged_confirmed_external.retain(|addr| {
+            addr.iter()
+                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+        });
+    }
+
+    /// Clears all logged `/p2p-circuit` external addresses (e.g., upon `PRIVATE -> PUBLIC` promotion).
+    pub fn clear_logged_circuit_externals(&mut self) {
+        self.logged_relay_circuits.clear();
+        self.logged_confirmed_external.retain(|addr| {
+            !addr
+                .iter()
+                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+        });
+    }
+
+    /// Record that our AutoNAT server is executing an inbound dial-back probe for `peer`.
+    pub fn note_inbound_autonat_probe(&mut self, peer: PeerId, now: std::time::Instant) {
+        const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        const MAX_TRACKED: usize = 256;
+        self.inbound_autonat_probes
+            .retain(|_, ts| now.saturating_duration_since(*ts) < PROBE_TTL);
+        if self.inbound_autonat_probes.len() >= MAX_TRACKED
+            && !self.inbound_autonat_probes.contains_key(&peer)
+            && let Some(oldest) = self
+                .inbound_autonat_probes
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(p, _)| *p)
+        {
+            self.inbound_autonat_probes.remove(&oldest);
+        }
+        self.inbound_autonat_probes.insert(peer, now);
+    }
+
+    /// Returns `true` if `peer` recently triggered an AutoNAT server dial-back probe so
+    /// probe dial failures do not penalize `DirectDialBackoff`.
+    pub fn is_recent_inbound_autonat_probe(
+        &mut self,
+        peer: &PeerId,
+        now: std::time::Instant,
+    ) -> bool {
+        const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        self.inbound_autonat_probes
+            .retain(|_, ts| now.saturating_duration_since(*ts) < PROBE_TTL);
+        self.inbound_autonat_probes.contains_key(peer)
     }
 
     /// Returns `true` if this `/p2p-circuit` listen address should be logged at `info!` level:
@@ -1746,5 +1816,63 @@ mod tests {
             "3rd circuit failure must escalate to 60m tier (got {:?})",
             d3
         );
+    }
+
+    #[test]
+    fn external_addr_confirmed_deduplicates_and_private_to_public_clears_circuit_logs() {
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+        let direct: Multiaddr = "/ip4/50.68.114.30/udp/9010/quic-v1".parse().unwrap();
+        let relay_peer = PeerId::random();
+        let local_peer = PeerId::random();
+        let circuit: Multiaddr = format!(
+            "/ip4/35.210.142.184/udp/9010/quic-v1/p2p/{relay_peer}/p2p-circuit/p2p/{local_peer}"
+        )
+        .parse()
+        .unwrap();
+
+        assert!(h.should_log_external_addr_confirmed(&direct));
+        assert!(
+            !h.should_log_external_addr_confirmed(&direct),
+            "repeat confirmation of unchanged direct address must be deduplicated"
+        );
+        assert!(h.should_log_external_addr_confirmed(&circuit));
+
+        // PRIVATE -> PUBLIC circuit eviction clears circuit logs but keeps direct dedup intact.
+        h.clear_logged_circuit_externals();
+        assert!(!h.should_log_external_addr_confirmed(&direct));
+        assert!(h.should_log_external_addr_confirmed(&circuit));
+
+        // Expiry re-arms INFO logging for the expired direct address.
+        h.note_expired(&direct);
+        assert!(h.should_log_external_addr_confirmed(&direct));
+    }
+
+    #[test]
+    fn inbound_autonat_probe_clears_direct_backoff_and_tracks_exemption_window() {
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, false);
+        let peer = PeerId::random();
+        let addr: Multiaddr = "/ip4/50.68.114.30/udp/9010/quic-v1".parse().unwrap();
+        let t0 = std::time::Instant::now();
+
+        // Engage DirectDialBackoff (2 consecutive failures).
+        h.dial_policy()
+            .record_direct_dial_failure(Some(peer), &addr, t0);
+        h.dial_policy()
+            .record_direct_dial_failure(Some(peer), &addr, t0);
+        assert!(
+            h.dial_policy()
+                .is_direct_dial_blocked(Some(&peer), Some(&addr), t0)
+        );
+
+        // Inbound AutoNAT probe marks peer exempt and clears backoff.
+        h.note_inbound_autonat_probe(peer, t0);
+        h.dial_policy().clear_direct_backoff_peer(&peer);
+        h.dial_policy().clear_direct_backoff_addr(&addr);
+        assert!(h.is_recent_inbound_autonat_probe(&peer, t0 + std::time::Duration::from_secs(10)));
+        assert!(
+            !h.dial_policy()
+                .is_direct_dial_blocked(Some(&peer), Some(&addr), t0)
+        );
+        assert!(!h.is_recent_inbound_autonat_probe(&peer, t0 + std::time::Duration::from_secs(61)));
     }
 }

@@ -954,13 +954,17 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             "Recorded circuit dial failure backoff in DialPolicy"
                         );
                     }
+                    let is_autonat_inbound_probe = peer_id.is_some_and(|p| {
+                        nat_hysteresis.is_recent_inbound_autonat_probe(&p, now)
+                    });
                     // Count at most one soft failure per IP family per OutgoingConnectionError so
                     // multi-address fanout to a single unreachable peer does not burn 3 strikes at once.
                     let mut counted_soft_family = [false; 2];
                     for (addr, hard) in ip_family::classify_dial_error(error) {
                         // Record per-peer / per-addr direct-dial backoff for departed/offline
-                        // peers (bootnodes are exempt inside `DialPolicy`).
-                        if !addr.iter().any(|p| p == Protocol::P2pCircuit)
+                        // peers (bootnodes and AutoNAT server dial-back probes are exempt).
+                        if !is_autonat_inbound_probe
+                            && !addr.iter().any(|p| p == Protocol::P2pCircuit)
                             && let Some(delay) = nat_hysteresis
                                 .dial_policy()
                                 .record_direct_dial_failure(*peer_id, &addr, now)
@@ -1134,10 +1138,21 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             relay_policy!(),
                         );
                     } else if new_nat == crate::network::events::EffectiveNatStatus::Public {
-                        if swarm.behaviour_mut().relay_server.set_public_enabled(true) {
+                        let relay_server_changed =
+                            swarm.behaviour_mut().relay_server.set_public_enabled(true);
+                        if relay_server_changed {
                             info!(
                                 "Node is PUBLIC: enabled signaling-only community Circuit Relay v2 server (60s / 128 KiB)"
                             );
+                        }
+                        let circuits_evicted = super::setup::drop_all_relay_reservations(
+                            &mut swarm,
+                            &mut headroom,
+                            &mut relay_listeners,
+                            &mut nat_hysteresis,
+                            &bootnode_peers,
+                        );
+                        if relay_server_changed || circuits_evicted {
                             let connected: Vec<PeerId> = swarm.connected_peers().copied().collect();
                             swarm.behaviour_mut().identify.push(connected);
                         }

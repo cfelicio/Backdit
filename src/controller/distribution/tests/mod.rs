@@ -571,3 +571,158 @@ async fn test_public_subnet_hard_cap_relayed_bucket_tenure_and_pool_open_prefere
     assert_eq!(chosen[0].peer, sybil_peers[6]);
     assert_eq!(chosen[1].peer, sybil_peers[7]);
 }
+
+#[tokio::test]
+async fn connected_peers_probed_before_disconnected_partners_and_early_stop_at_needed_slots() {
+    let local_peer = make_peer_id(0);
+    let owner_account = make_account_id();
+    let friends = HashSet::new();
+    let banned = HashSet::new();
+    let excluded = HashSet::new();
+
+    // 14 live connected peers + 8 disconnected on-demand partners.
+    let mut connected_peers = Vec::new();
+    let mut partner_peers = Vec::new();
+    let mut accts = HashMap::new();
+    for i in 0..14u8 {
+        let p = make_peer_id(10 + i);
+        let a = make_account_id();
+        connected_peers.push(p);
+        accts.insert(p, a);
+    }
+    for i in 0..8u8 {
+        let p = make_peer_id(50 + i);
+        let a = make_account_id();
+        partner_peers.push(p);
+        accts.insert(p, a);
+    }
+    let partner_set: HashSet<PeerId> = partner_peers.iter().copied().collect();
+    let probe_order = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let mut reuse = Vec::new();
+
+    let chosen = select_candidate_hosts_with(
+        CandidateDiscoveryInput {
+            local_peer,
+            connected_peers: connected_peers.clone(),
+            partner_peers,
+            mode: NetworkMode::Open,
+            friends: &friends,
+            banned_peers: &banned,
+            owner_account,
+            excluded_accounts: &excluded,
+            enforce_distinct_accounts: true,
+            needed_slots: 14,
+            allow_local_network: true,
+            pool_closed_peers: &HashSet::new(),
+            peer_audit_counts: &HashMap::new(),
+        },
+        &mut reuse,
+        || async { Vec::new() },
+        |p| accts.get(p).copied(),
+        |peer| {
+            let account = accts[&peer];
+            let probe_order = probe_order.clone();
+            async move {
+                probe_order.lock().unwrap().push(peer);
+                Ok(HostEndpoint { account, peer })
+            }
+        },
+        |req| async move { req.into_iter().map(|a| (a, 0)).collect() },
+        |_| async move { HashMap::new() },
+    )
+    .await
+    .unwrap();
+
+    assert!(chosen.len() >= 14);
+    let order = probe_order.lock().unwrap();
+    assert!(
+        order[..14].iter().all(|p| !partner_set.contains(p)),
+        "all 14 live connected peers must be probed before any disconnected on-demand partners"
+    );
+    let partners_probed = order.iter().filter(|p| partner_set.contains(p)).count();
+    assert!(
+        partners_probed <= selection::DEGRADED_ON_DEMAND_PARTNER_CAP,
+        "speculative disconnected partner probes must be capped when live hosts are already present"
+    );
+}
+
+#[tokio::test]
+async fn small_mesh_degraded_selection_finishes_fast_without_stalling_on_dead_partners() {
+    let local_peer = make_peer_id(0);
+    let owner_account = make_account_id();
+    let friends = HashSet::new();
+    let banned = HashSet::new();
+    let excluded = HashSet::new();
+
+    // 6 live connected peers + 12 unreachable disconnected partners.
+    let mut connected_peers = Vec::new();
+    let mut partner_peers = Vec::new();
+    let mut accts = HashMap::new();
+    for i in 0..6u8 {
+        let p = make_peer_id(10 + i);
+        let a = make_account_id();
+        connected_peers.push(p);
+        accts.insert(p, a);
+    }
+    for i in 0..12u8 {
+        let p = make_peer_id(50 + i);
+        let a = make_account_id();
+        partner_peers.push(p);
+        accts.insert(p, a);
+    }
+    let connected_set: HashSet<PeerId> = connected_peers.iter().copied().collect();
+    let partner_probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reuse = Vec::new();
+
+    let started = std::time::Instant::now();
+    let chosen = select_candidate_hosts_with(
+        CandidateDiscoveryInput {
+            local_peer,
+            connected_peers,
+            partner_peers,
+            mode: NetworkMode::Open,
+            friends: &friends,
+            banned_peers: &banned,
+            owner_account,
+            excluded_accounts: &excluded,
+            enforce_distinct_accounts: false,
+            needed_slots: 14,
+            allow_local_network: true,
+            pool_closed_peers: &HashSet::new(),
+            peer_audit_counts: &HashMap::new(),
+        },
+        &mut reuse,
+        || async { Vec::new() },
+        |p| accts.get(p).copied(),
+        |peer| {
+            let is_connected = connected_set.contains(&peer);
+            let account = accts[&peer];
+            let partner_probes = partner_probes.clone();
+            async move {
+                if is_connected {
+                    Ok(HostEndpoint { account, peer })
+                } else {
+                    partner_probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(ControllerError::Network(
+                        crate::network::NetworkError::PeerUnreachable("offline partner".into()),
+                    ))
+                }
+            }
+        },
+        |req| async move { req.into_iter().map(|a| (a, 0)).collect() },
+        |_| async move { HashMap::new() },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(chosen.len(), 6);
+    assert!(
+        partner_probes.load(std::sync::atomic::Ordering::Relaxed)
+            <= selection::DEGRADED_ON_DEMAND_PARTNER_CAP,
+        "degraded small mesh must cap speculative dead partner probes"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "small-mesh candidate selection must finish promptly"
+    );
+}

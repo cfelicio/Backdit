@@ -189,15 +189,12 @@ impl PlacementClient {
         if source.is_empty() || source.len() > sealing::MAX_REMOTE_BYTES {
             return Err(NetworkError::CorruptedPlacement);
         }
-        let candidate = source.clone();
-        let digest: [u8; 32] = self
-            .cpu
-            .run(move || Sha256::digest(&candidate).into())
-            .await
-            .map_err(cpu_error)?;
-        if digest != expected_hash {
-            return Err(NetworkError::CorruptedPlacement);
-        }
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            Sha256::digest(&source)[..],
+            expected_hash[..],
+            "outbound store_owned_with_progress digest mismatch"
+        );
         let reply = self
             .exchange_with_progress(
                 RequestOperation::Store {

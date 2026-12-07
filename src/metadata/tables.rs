@@ -89,6 +89,10 @@ pub const TABLE_DEVICE_REVOCATIONS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("device_revocations");
 pub const TABLE_BACKUP_INTENTS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("backup_intents");
+/// In-progress per-stripe SHA-256 hashes and source fingerprints for single-pass streaming uploads.
+/// Key: file_id (16B) || file_version_id (16B) || chunk_index (4B BE), or `b"fp"` || file_id || version_id.
+pub const TABLE_BACKUP_STRIPE_HASHES: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("backup_stripe_hashes");
 /// file/version/chunk/shard/placement -> originating upload/repair journal UUID.
 pub const TABLE_PLACEMENT_INDEX: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("placement_index");

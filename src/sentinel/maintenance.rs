@@ -469,14 +469,29 @@ impl Sentinel {
         if self.config.active().network.mode != crate::config::NetworkMode::Open {
             return;
         }
-        let connected_count = self
-            .network
-            .get_connected_peers()
-            .await
-            .map_or(0, |p| p.len());
-        if connected_count < 2 {
+        let connected_peers = self.network.get_connected_peers().await.unwrap_or_default();
+        if connected_peers.len() < 2 {
             return;
         }
+        let zero_storage = self.network.zero_storage_peers().await;
+        let relayed_only = self.network.relayed_only_peers().await;
+        let bootstrap_only = self
+            .placement_pool
+            .as_ref()
+            .map(|p| p.bootstrap_only_peers())
+            .unwrap_or_default();
+        let eligible_storage_peers: HashSet<PeerId> = connected_peers
+            .into_iter()
+            .filter(|peer| {
+                !zero_storage.contains(peer)
+                    && !relayed_only.contains(peer)
+                    && !bootstrap_only.contains(peer)
+            })
+            .collect();
+        if eligible_storage_peers.len() < 2 {
+            return;
+        }
+        let connected_count = eligible_storage_peers.len();
         let Ok(files) = self.db.list_files() else {
             return;
         };
@@ -530,9 +545,21 @@ impl Sentinel {
                 if distinct_accounts.len() >= crate::config::TOTAL_SHARDS {
                     continue;
                 }
+                let committed_peers: HashSet<PeerId> = committed
+                    .iter()
+                    .filter_map(|p| {
+                        p.host
+                            .as_ref()
+                            .and_then(|h| PeerId::from_bytes(&h.device_peer_id).ok())
+                    })
+                    .collect();
+                let has_new_storage_peer = eligible_storage_peers
+                    .iter()
+                    .any(|peer| !committed_peers.contains(peer));
                 all_stripes_diverse = false;
                 if queued >= MAX_REBALANCE_STRIPES_PER_CYCLE
                     || connected_count <= distinct_accounts.len()
+                    || !has_new_storage_peer
                 {
                     continue;
                 }
