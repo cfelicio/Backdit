@@ -647,6 +647,13 @@ impl BootnodeDialer {
             return;
         }
         let now = Instant::now();
+        // Exempt resolved direct bootnode endpoints from direct-dial backoff so bootnode
+        // reconnection stays responsive across transient WAN outages.
+        let policy = swarm.behaviour().keep_alive.dial_policy().clone();
+        policy.register_bootnode_peer(resolved.peer);
+        for addr in resolved.quic.iter().chain(&resolved.tcp) {
+            policy.register_bootnode_addr(addr);
+        }
         let gate = ip_family::global();
         let mut quic = gate.filter_dial_addrs(resolved.quic, now).addrs;
         let mut tcp = gate.filter_dial_addrs(resolved.tcp, now).addrs;

@@ -13,10 +13,14 @@ pub struct ResponseControl {
     pub body: ResponseOperation,
 }
 
+/// Optional callback invoked with cumulative payload bytes written to the outbound stream.
+pub type WireProgressCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
 pub struct Request {
     pub control: RequestControl,
     pub payload: Option<UnsealedPayload>,
     pub(in crate::network::protocol) permit: Option<RequestPermit>,
+    pub(crate) on_wire_progress: Option<WireProgressCallback>,
 }
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -39,9 +43,15 @@ impl Request {
             control: RequestControl { auth, body },
             payload,
             permit: None,
+            on_wire_progress: None,
         };
         request.validate(now)?;
         Ok(request)
+    }
+
+    pub fn with_wire_progress(mut self, callback: Option<WireProgressCallback>) -> Self {
+        self.on_wire_progress = callback;
+        self
     }
     pub fn authorize<'a>(
         &'a self,

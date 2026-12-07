@@ -39,7 +39,7 @@ pub(in crate::network) fn build_swarm_with_options(
     // `libp2p-dns` immediately dials the routable family without `NetworkUnreachable` errors.
     // Placing `DialPolicyGuardTransport` on the outside blocks unroutable hops and backed-off /
     // cross-family `/p2p-circuit/p2p/<target>` dials from *every* behaviour (including Kademlia).
-    let dial_policy = crate::network::relay_addr::DialPolicy::new();
+    let dial_policy = crate::network::relay_addr::DialPolicy::with_local_peer(peer_id);
     let mut yamux_config = yamux::Config::default();
     yamux_config.set_max_num_streams(2048); // Default is 256, too low for many shards
 

@@ -7,7 +7,9 @@ pub(super) fn try_add_kad_address(
     addr: Multiaddr,
     allow_peer_loopback: bool,
 ) {
-    if crate::network::address_hygiene::is_ephemeral_nat_udp_addr(&addr) {
+    if crate::network::address_hygiene::is_ephemeral_nat_udp_addr(&addr)
+        || crate::network::relay_addr::is_self_relay_circuit(&addr, swarm.local_peer_id())
+    {
         return;
     }
     if !(crate::network::address_hygiene::is_dialable_addr_with_policy(
@@ -435,14 +437,47 @@ pub(super) fn handle_identify_event(
             ctx.pow_verified_peers.clear();
         }
         ctx.pow_verified_peers.insert(peer_id);
-        // Strip ephemeral NAT-mapped UDP ports (e.g. `:1024`, `:52914`) from remote Identify
-        // listen addresses so they never enter DialPolicy, reliable-peer caches, or Kademlia.
+        // Strip ephemeral NAT-mapped UDP ports (e.g. `:1024`, `:52914`) and self-relay circuit
+        // addresses (`/p2p/<local_peer_id>/p2p-circuit/...`) from remote Identify listen addresses
+        // so they never enter DialPolicy, reliable-peer caches, or Kademlia.
+        let local_peer = *swarm.local_peer_id();
         let clean_listen_addrs: Vec<Multiaddr> = info
             .listen_addrs
             .iter()
-            .filter(|a| !crate::network::address_hygiene::is_ephemeral_nat_udp_addr(a))
+            .filter(|a| {
+                !crate::network::address_hygiene::is_ephemeral_nat_udp_addr(a)
+                    && !crate::network::relay_addr::is_self_relay_circuit(a, &local_peer)
+            })
             .cloned()
             .collect();
+
+        // Prune previously advertised global direct or `/p2p-circuit` addresses that were dropped
+        // in this Identify update (e.g. PUBLIC -> PRIVATE demotion or relay migration) from Kademlia.
+        if !clean_listen_addrs.is_empty() {
+            let tracked_set: HashSet<Multiaddr> = clean_listen_addrs
+                .iter()
+                .filter(|a| {
+                    a.iter()
+                        .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
+                        || crate::network::address_hygiene::is_direct_routable_external_addr(a)
+                })
+                .cloned()
+                .collect();
+            let dropped = ctx
+                .build_hash_state
+                .replace_peer_identify_addrs(peer_id, tracked_set);
+            for old_addr in dropped {
+                swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .remove_address(&peer_id, &old_addr);
+                debug!(
+                    peer_id = %peer_id,
+                    dropped_addr = %old_addr,
+                    "Pruned dropped address from Kademlia after Identify update"
+                );
+            }
+        }
 
         // Dynamically manage the AutoNAT v1 server pool: only register peers that are confirmed
         // PUBLIC (advertising `/libp2p/circuit/relay/0.2.0/hop` + `/libp2p/autonat/1.0.0`) with

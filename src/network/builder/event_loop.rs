@@ -240,6 +240,9 @@ pub(in crate::network) async fn run_network_loop_with_options(
     > = std::collections::HashMap::new();
     let mut relayed_only_since: std::collections::HashMap<PeerId, Instant> =
         std::collections::HashMap::new();
+    // Tracks peers whose current relayed session already recorded a DCUtR failure so
+    // `ConnectionClosed` does not double-strike `CircuitDialBackoff`.
+    let mut dcutr_failed_this_session: HashSet<PeerId> = HashSet::new();
     struct PendingDirectPlacement {
         peer: PeerId,
         request: crate::network::protocol::Request,
@@ -302,10 +305,17 @@ pub(in crate::network) async fn run_network_loop_with_options(
         )?;
     tokio::pin!(kad_recovery_sleep);
 
-    // Bootnodes are pinned so their (single, QUIC-preferred) connection never idles out, and are
+    // Bootnodes are pinned so their (single, QUIC-preferred) connection never idles out,
+    // exempted from long direct-dial backoff (both PeerId and configured direct addresses), and
     // dialed through concurrent A+AAAA resolution instead of a sequential `/dns/` dial.
     for peer in &bootnode_peers {
         swarm.behaviour().keep_alive.pin(*peer);
+        nat_hysteresis.dial_policy().register_bootnode_peer(*peer);
+    }
+    for raw_bootnode in &effective_bootnodes {
+        if let Ok(addr) = raw_bootnode.parse::<Multiaddr>() {
+            nat_hysteresis.dial_policy().register_bootnode_addr(&addr);
+        }
     }
     let (mut bootnode_dialer, mut bootnode_rx) = BootnodeDialer::new(&effective_bootnodes);
     bootnode_dialer.request(|peer| swarm.is_connected(peer), &banned_peers);
@@ -621,6 +631,13 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             let _ = response.send(Err(NetworkError::Dial(
                                 "Address family is unreachable from this host".into(),
                             )));
+                        } else if nat_hysteresis
+                            .dial_policy()
+                            .should_block_dial(&addr, Instant::now())
+                        {
+                            let _ = response.send(Err(NetworkError::Dial(
+                                "Address is currently blocked by DialPolicy".into(),
+                            )));
                         } else {
                             handle_command(&mut swarm, NetworkCommand::Dial { addr, response }, &mut pending);
                         }
@@ -855,6 +872,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             }
                         } else {
                             relayed_only_since.remove(peer_id);
+                            dcutr_failed_this_session.remove(peer_id);
                             if !pending_direct_placements.is_empty() {
                                 let mut remaining =
                                     Vec::with_capacity(pending_direct_placements.len());
@@ -911,7 +929,10 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         );
                     }
                 }
-                if let libp2p::swarm::SwarmEvent::OutgoingConnectionError { error, .. } = &event {
+                if let libp2p::swarm::SwarmEvent::OutgoingConnectionError {
+                    peer_id, error, ..
+                } = &event
+                {
                     let now = Instant::now();
                     // Back off failed `/p2p-circuit/p2p/<target>` dials (`ResourceLimitExceeded`,
                     // `Unsupported`, `ReservationRefused`, `NoReservation`, `Canceled`) so a
@@ -937,6 +958,20 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     // multi-address fanout to a single unreachable peer does not burn 3 strikes at once.
                     let mut counted_soft_family = [false; 2];
                     for (addr, hard) in ip_family::classify_dial_error(error) {
+                        // Record per-peer / per-addr direct-dial backoff for departed/offline
+                        // peers (bootnodes are exempt inside `DialPolicy`).
+                        if !addr.iter().any(|p| p == Protocol::P2pCircuit)
+                            && let Some(delay) = nat_hysteresis
+                                .dial_policy()
+                                .record_direct_dial_failure(*peer_id, &addr, now)
+                        {
+                            tracing::debug!(
+                                peer_id = ?peer_id,
+                                addr = %addr,
+                                backoff_secs = delay.as_secs(),
+                                "Recorded direct-dial failure backoff in DialPolicy"
+                            );
+                        }
                         if !hard
                             && let Some(fam) = ip_family::dial_family(&addr)
                         {
@@ -974,14 +1009,29 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     {
                         ip_gate.note_connection_closed(closed_addr);
                     }
-                    if *num_established == 0 {
+                    let was_relayed_only = if *num_established == 0 {
                         peer_conn_addrs.remove(peer_id);
-                        relayed_only_since.remove(peer_id);
+                        relayed_only_since.remove(peer_id).is_some()
                     } else if let Some(conns) = peer_conn_addrs.get_mut(peer_id) {
                         conns.retain(|(cid, _, _)| cid != connection_id);
                         if conns.is_empty() {
                             peer_conn_addrs.remove(peer_id);
-                            relayed_only_since.remove(peer_id);
+                            relayed_only_since.remove(peer_id).is_some()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if *num_established == 0 {
+                        let already_backed_off = dcutr_failed_this_session.remove(peer_id);
+                        if was_relayed_only && !already_backed_off {
+                            let backoff = routes.record_dcutr_failure(*peer_id, Instant::now());
+                            info!(
+                                peer_id = %peer_id,
+                                backoff_secs = backoff.as_secs(),
+                                "Relayed connection closed without direct upgrade; escalating circuit redial backoff"
+                            );
                         }
                     }
                     if let Some(conns) = loopback_conns.get_mut(peer_id) {
@@ -1102,6 +1152,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 {
                     let peer = dcutr_ev.remote_peer_id;
                     let backoff = routes.record_dcutr_failure(peer, Instant::now());
+                    dcutr_failed_this_session.insert(peer);
                     let has_direct = peer_conn_addrs.get(&peer).is_some_and(|conns| {
                         conns.iter().any(|(_, _, addr)| {
                             !addr

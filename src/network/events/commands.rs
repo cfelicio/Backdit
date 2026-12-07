@@ -4,6 +4,26 @@ use super::handlers::{
 };
 use super::*;
 
+/// Returns `true` when an `OutgoingConnectionError` represents a genuine network dial failure
+/// that should increment the user-visible `dial_fail` counter.
+///
+/// Pure local policy rejections (`TransportError::MultiaddrNotSupported` from
+/// `DialPolicyGuardTransport` / `IpFamilyGuardTransport`) and benign races
+/// (`DialError::DialPeerConditionFalse`) are excluded so intentional 0ms skips never inflate
+/// `dial_fail`.
+pub(crate) fn should_count_dial_failure(error: &libp2p::swarm::DialError) -> bool {
+    match error {
+        libp2p::swarm::DialError::DialPeerConditionFalse(_) => false,
+        libp2p::swarm::DialError::Transport(failures) => {
+            !failures.is_empty()
+                && !failures
+                    .iter()
+                    .all(|(_, err)| matches!(err, libp2p::TransportError::MultiaddrNotSupported(_)))
+        }
+        _ => true,
+    }
+}
+
 /// Handle a network command.
 pub fn handle_command(
     swarm: &mut Swarm<BackditBehaviour>,
@@ -387,9 +407,12 @@ pub fn handle_swarm_event(
             debug!(event = "incoming_connection_error", error = ?error, "Incoming connection error");
         }
         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
-            // Connectivity metrics: failed outbound dials.
-            metrics::inc_dial_failure();
-            debug!(event = "outgoing_connection_error", peer_id = ?peer_id, error = ?error, "Outgoing connection error");
+            if should_count_dial_failure(&error) {
+                metrics::inc_dial_failure();
+                debug!(event = "outgoing_connection_error", peer_id = ?peer_id, error = ?error, "Outgoing connection error");
+            } else {
+                tracing::trace!(event = "outgoing_connection_skipped", peer_id = ?peer_id, error = ?error, "Skipped local policy / benign condition dial error");
+            }
         }
         SwarmEvent::Behaviour(BackditBehaviourEvent::Kademlia(event)) => {
             handle_kademlia_event(event, ctx.pending);

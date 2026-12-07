@@ -74,9 +74,13 @@ pub(crate) struct PlacementRoutes {
     flights: HashMap<PeerId, Flight>,
     routes: HashMap<PeerId, CachedRoute>,
     observed_endpoints: HashMap<PeerId, HashMap<ConnectionId, Multiaddr>>,
+    /// Global direct addresses explicitly advertised by each peer in Identify `listen_addrs`.
+    /// Used both to avoid persisting ephemeral/unadvertised NAT pinholes from DCUtR connections
+    /// and to detect genuinely *new* global direct addresses before resetting `CircuitDialBackoff`.
+    advertised_global_direct: HashMap<PeerId, HashSet<Multiaddr>>,
     negative: HashMap<PeerId, Instant>,
-    /// Shared dial policy (per-peer DCUtR backoff + cross-family incompatibility), also
-    /// enforced at the outer transport boundary (`DialPolicyGuardTransport`).
+    /// Shared dial policy (per-peer DCUtR/circuit backoff, direct-dial backoff, self-relay &
+    /// cross-family incompatibility), also enforced at `DialPolicyGuardTransport`.
     dial_policy: std::sync::Arc<super::relay_addr::DialPolicy>,
     // Dropping a waiter cannot cancel one particular Swarm dial. Keep its
     // admission until the connection event, including after flight cancellation.
@@ -199,7 +203,19 @@ impl PlacementRoutes {
 
     /// Remember the most recent usable observation of this exact transport peer.
     pub(crate) fn remember_route(&mut self, peer: PeerId, address: &Multiaddr) {
+        if let Some(local) = self.dial_policy.local_peer()
+            && super::relay_addr::is_self_relay_circuit(address, &local)
+        {
+            return;
+        }
         self.cache_address(peer, address, true);
+    }
+
+    fn is_advertised_global_direct(&self, peer: &PeerId, addr: &Multiaddr) -> bool {
+        let canonical = super::address_hygiene::strip_trailing_p2p(addr);
+        self.advertised_global_direct
+            .get(peer)
+            .is_some_and(|set| set.contains(&canonical))
     }
 
     fn cache_address(&mut self, peer: PeerId, address: &Multiaddr, recent: bool) {
@@ -397,25 +413,43 @@ impl PlacementRoutes {
         let ip_gate = super::ip_family::global();
         self.dial_policy.note_peer_addrs(peer, &addresses);
         let skip_circuit = self.dial_policy.is_circuit_blocked(&peer, now);
+        let local_peer = self.dial_policy.local_peer();
         let mut addresses = ip_gate.filter_dial_addrs(addresses, now).addrs;
-        if skip_circuit {
-            addresses.retain(|a| {
-                !a.iter()
-                    .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
-            });
-            if addresses.is_empty() {
-                tracing::debug!(
-                    peer = %peer,
-                    "Skipping /p2p-circuit dial (peer in DCUtR backoff or cross-family incompatible)"
-                );
-                return Err(NetworkError::PeerUnreachable(
-                    "Circuit dial skipped (DCUtR backoff or cross-family incompatible)".into(),
-                ));
+        addresses.retain(|a| {
+            if let Some(local) = local_peer
+                && super::relay_addr::is_self_relay_circuit(a, &local)
+            {
+                return false;
             }
+            let is_circuit = a
+                .iter()
+                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit);
+            if is_circuit {
+                !skip_circuit && !self.dial_policy.should_block_dial(a, now)
+            } else {
+                !self
+                    .dial_policy
+                    .is_direct_dial_blocked(Some(&peer), Some(a), now)
+                    && !self.dial_policy.should_block_dial(a, now)
+            }
+        });
+        if addresses.is_empty() {
+            tracing::debug!(
+                peer = %peer,
+                "Skipping dial (all candidate addresses blocked by DialPolicy)"
+            );
+            return Err(NetworkError::PeerUnreachable(
+                "All candidate addresses blocked by DialPolicy".into(),
+            ));
         }
         // Deduplicate /p2p-circuit addresses to at most 1 canonical circuit per relay so Swarm
         // never opens 5 parallel circuits through the same relay.
         let addresses = super::relay_addr::deduplicate_circuit_addrs(addresses, ip_gate, now);
+        if addresses.is_empty() {
+            return Err(NetworkError::PeerUnreachable(
+                "No usable addresses remain after circuit deduplication".into(),
+            ));
+        }
         let options = DialOpts::peer_id(peer)
             // An independently active dial may succeed for these waiters too.
             // Do not reject just because a behaviour already began dialing.
@@ -465,20 +499,30 @@ impl PlacementRoutes {
                     );
                     return;
                 }
-                self.record_observed_endpoint(
-                    *peer_id,
-                    *connection_id,
-                    endpoint.get_remote_address().clone(),
-                );
-                if !endpoint
-                    .get_remote_address()
+                let remote_addr = endpoint.get_remote_address();
+                self.record_observed_endpoint(*peer_id, *connection_id, remote_addr.clone());
+                let is_relayed = remote_addr
                     .iter()
-                    .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
-                {
-                    self.dial_policy.clear_peer(peer_id);
+                    .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit);
+                // Any established connection clears direct-dial backoff (both PeerId and addr keys);
+                // only a *direct* connection clears CircuitDialBackoff so relayed connections never
+                // reset exponential circuit backoff.
+                self.dial_policy.clear_direct_backoff_peer(peer_id);
+                self.dial_policy.clear_direct_backoff_addr(remote_addr);
+                if !is_relayed {
+                    self.dial_policy.clear_circuit_backoff(peer_id);
                 }
                 if let ConnectedPoint::Dialer { address, .. } = endpoint {
-                    self.remember_route(*peer_id, address);
+                    // Only cache a global direct connection endpoint if the peer explicitly
+                    // advertised it in Identify `listen_addrs`. Unadvertised NAT/DCUtR pinholes
+                    // (e.g. `:1056`, `50.64.38.216:9010` on a PRIVATE peer) stay ephemeral for
+                    // this live connection only. Non-global loopback/private endpoints (local
+                    // tests) remain cacheable.
+                    let is_global_direct = !is_relayed
+                        && super::address_hygiene::is_direct_routable_external_addr(address);
+                    if !is_global_direct || self.is_advertised_global_direct(peer_id, address) {
+                        self.remember_route(*peer_id, address);
+                    }
                 }
                 self.negative.remove(peer_id);
                 self.finish(swarm, *peer_id, Ok(()), false);
@@ -518,8 +562,71 @@ impl PlacementRoutes {
                 if allowed(peer_id) {
                     let now = Instant::now();
                     let ip_gate = super::ip_family::global();
-                    let filtered: Vec<Multiaddr> = info
+                    let local_peer = self.dial_policy.local_peer();
+                    let clean_addrs: Vec<Multiaddr> = info
                         .listen_addrs
+                        .iter()
+                        .filter(|addr| {
+                            !super::address_hygiene::is_ephemeral_nat_udp_addr(addr)
+                                && local_peer.is_none_or(|local| {
+                                    !super::relay_addr::is_self_relay_circuit(addr, &local)
+                                })
+                        })
+                        .cloned()
+                        .collect();
+
+                    // Track global direct addresses explicitly advertised by this peer in Identify
+                    // and detect genuinely *new* global direct addresses (Guardrail #2: unchanged
+                    // addresses or non-global LAN/RFC1918 addresses never re-trigger `clear_peer`).
+                    let incoming_global_direct: HashSet<Multiaddr> = clean_addrs
+                        .iter()
+                        .filter(|addr| {
+                            super::address_hygiene::is_direct_routable_external_addr(addr)
+                        })
+                        .map(super::address_hygiene::strip_trailing_p2p)
+                        .collect();
+                    let had_new_global_direct = {
+                        let prev = self.advertised_global_direct.get(peer_id);
+                        incoming_global_direct
+                            .iter()
+                            .any(|addr| prev.is_none_or(|seen| !seen.contains(addr)))
+                    };
+                    if incoming_global_direct.is_empty() {
+                        self.advertised_global_direct.remove(peer_id);
+                    } else if self.advertised_global_direct.len() < 2_048
+                        || self.advertised_global_direct.contains_key(peer_id)
+                    {
+                        self.advertised_global_direct
+                            .insert(*peer_id, incoming_global_direct);
+                    }
+                    if had_new_global_direct {
+                        self.dial_policy.clear_peer(peer_id);
+                    }
+
+                    // Prune previously cached global direct or circuit addresses that disappeared
+                    // from a non-empty Identify update (e.g. PUBLIC -> PRIVATE or relay migration).
+                    if !clean_addrs.is_empty() {
+                        let current_canonical: HashSet<Multiaddr> = clean_addrs
+                            .iter()
+                            .map(super::address_hygiene::strip_trailing_p2p)
+                            .collect();
+                        if let Some(route) = self.routes.get_mut(peer_id) {
+                            route.addresses.retain(|cached| {
+                                let is_circuit = cached
+                                    .iter()
+                                    .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit);
+                                let is_global =
+                                    super::address_hygiene::is_routable_external_addr(cached);
+                                if !is_circuit && !is_global {
+                                    return true;
+                                }
+                                current_canonical
+                                    .contains(&super::address_hygiene::strip_trailing_p2p(cached))
+                            });
+                        }
+                    }
+
+                    let filtered: Vec<Multiaddr> = clean_addrs
                         .iter()
                         .filter(|addr| ip_gate.allows_addr(addr, now))
                         .cloned()
@@ -531,21 +638,7 @@ impl PlacementRoutes {
                         MAX_ADDRESSES,
                         false,
                     );
-                    // Reset DCUtR backoff if the peer advertises a newly learned direct address.
-                    let had_new_direct = bounded.iter().any(|addr| {
-                        !addr
-                            .iter()
-                            .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
-                            && !self
-                                .routes
-                                .get(peer_id)
-                                .is_some_and(|r| r.addresses.contains(addr))
-                    });
-                    if had_new_direct {
-                        self.dial_policy.clear_peer(peer_id);
-                    }
-                    self.dial_policy
-                        .note_peer_addrs(*peer_id, &info.listen_addrs);
+                    self.dial_policy.note_peer_addrs(*peer_id, &clean_addrs);
                     for address in bounded.iter().rev() {
                         self.remember_route(*peer_id, address);
                     }

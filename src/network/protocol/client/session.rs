@@ -181,7 +181,7 @@ impl PlacementClient {
         body: RequestOperation,
         source: Option<Arc<[u8]>>,
     ) -> Result<Response, NetworkError> {
-        self.exchange_with_retry_policy(body, source, true).await
+        self.exchange_with_progress(body, source, true, None).await
     }
 
     pub(super) async fn exchange_with_retry_policy(
@@ -190,13 +190,24 @@ impl PlacementClient {
         source: Option<Arc<[u8]>>,
         retry_unreachable: bool,
     ) -> Result<Response, NetworkError> {
+        self.exchange_with_progress(body, source, retry_unreachable, None)
+            .await
+    }
+
+    pub(super) async fn exchange_with_progress(
+        &self,
+        body: RequestOperation,
+        source: Option<Arc<[u8]>>,
+        retry_unreachable: bool,
+        on_progress: Option<crate::network::protocol::wire::WireProgressCallback>,
+    ) -> Result<Response, NetworkError> {
         let cancel = self.workers.cancellation_token();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(NetworkError::ChannelClosed),
             result = tokio::time::timeout(
                 Duration::from_secs(120),
-                self.exchange_inner(body, source, retry_unreachable),
+                self.exchange_inner(body, source, retry_unreachable, on_progress),
             ) =>
                 result.map_err(|_| NetworkError::PeerUnreachable("Placement operation deadline exceeded".into()))?,
         }
@@ -207,6 +218,7 @@ impl PlacementClient {
         body: RequestOperation,
         source: Option<Arc<[u8]>>,
         retry_unreachable: bool,
+        on_progress: Option<crate::network::protocol::wire::WireProgressCallback>,
     ) -> Result<Response, NetworkError> {
         let mut state = self.session.lock().await;
         let cancel = self.workers.cancellation_token();
@@ -220,6 +232,7 @@ impl PlacementClient {
                 let endpoint = self.endpoint;
                 let source = source.clone();
                 let body = body.clone();
+                let progress = on_progress.clone();
                 let request = self
                     .cpu
                     .run(move || {
@@ -240,6 +253,7 @@ impl PlacementClient {
                             payload,
                             now()?,
                         )
+                        .map(|req| req.with_wire_progress(progress))
                         .map_err(|err| {
                             tracing::warn!(peer = %endpoint.peer, error = %err, "Failed to sign placement request");
                             NetworkError::PlacementAuthenticationFailed

@@ -22,11 +22,14 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 mod distribute;
+mod progress;
 
 pub(super) struct UploadDriver {
     pub(super) active: Arc<std::sync::Mutex<HashSet<Uuid>>>,
     pub(super) cancellations:
         Arc<std::sync::Mutex<std::collections::HashMap<Uuid, tokio_util::sync::CancellationToken>>>,
+    pub(super) live_progress:
+        Arc<std::sync::Mutex<std::collections::HashMap<Uuid, Arc<std::sync::atomic::AtomicU64>>>>,
     pub(super) id: Uuid,
 }
 impl Drop for UploadDriver {
@@ -36,6 +39,10 @@ impl Drop for UploadDriver {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
         self.cancellations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+        self.live_progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
@@ -340,9 +347,14 @@ impl Controller {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tokio_util::sync::CancellationToken::new());
+        self.live_upload_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::new(std::sync::atomic::AtomicU64::new(0)));
         Ok(UploadDriver {
             active: self.active_uploads.clone(),
             cancellations: self.upload_cancellations.clone(),
+            live_progress: self.live_upload_progress.clone(),
             id,
         })
     }
@@ -484,10 +496,24 @@ impl Controller {
         let mut chunk = 0u32;
         let mut verified_pool: Vec<crate::network::protocol::HostEndpoint> = Vec::new();
 
+        let live_counter = self
+            .live_upload_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&transfer.id)
+            .cloned();
+        if let Some(ref counter) = live_counter {
+            counter.fetch_max(
+                transfer.bytes_transferred.min(backup.source_size),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+
         while chunk < transfer.total_chunks {
             self.check_upload_running(transfer.id)?;
             // Admission includes read/CPU/RPC buffers and survives waiter cancellation.
             // Release it between stripes so a long upload cannot monopolize the budget.
+            let committed_before_stripe = total;
             let source_length = backup
                 .source_size
                 .saturating_sub(total)
@@ -533,6 +559,16 @@ impl Controller {
             self.check_upload_running(transfer.id)?;
             self.metadata_work(move |db| db.prepare_backup_chunk(id, chunk, &hashes, data_len))
                 .await?;
+            let shard_sizes: Vec<u64> = shards.iter().map(|s| s.data.len() as u64).collect();
+            let stripe_progress = live_counter.as_ref().map(|counter| {
+                progress::StripeProgressTracker::new(
+                    committed_before_stripe,
+                    length as u64,
+                    backup.source_size,
+                    shard_sizes,
+                    Arc::clone(counter),
+                )
+            });
             let successful = self
                 .distribute_shards(
                     shards,
@@ -540,6 +576,7 @@ impl Controller {
                     backup,
                     permit.clone(),
                     &mut verified_pool,
+                    stripe_progress.as_ref(),
                 )
                 .await?;
             self.check_upload_running(transfer.id)?;
@@ -550,6 +587,9 @@ impl Controller {
                 });
             }
 
+            if let Some(ref tracker) = stripe_progress {
+                tracker.on_stripe_committed();
+            }
             transfer.chunks_completed = chunk + 1;
             transfer.bytes_transferred = total;
             transfer.updated_at = crate::common::time::unix_timestamp()?.max(transfer.updated_at);

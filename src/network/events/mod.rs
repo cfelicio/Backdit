@@ -549,6 +549,9 @@ pub struct BuildHashState {
     pool_closed_peers: HashSet<PeerId>,
     peer_capacity_tiers: HashMap<PeerId, crate::network::pow::CapacityTier>,
     latest_bootnode_version: Option<(u64, u64, u64)>,
+    /// Last-seen valid global direct + `/p2p-circuit` listen addresses per peer from Identify,
+    /// used to prune dropped addresses from Kademlia on subsequent Identify updates.
+    peer_identify_addrs: HashMap<PeerId, HashSet<Multiaddr>>,
 }
 
 fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
@@ -681,11 +684,37 @@ impl BuildHashState {
         *self.hash_counts.entry(hash).or_insert(0) += 1;
     }
 
+    /// Replaces the tracked Identify global/circuit address set for `peer_id` and returns any
+    /// addresses that were present previously but dropped in the new Identify update.
+    pub fn replace_peer_identify_addrs(
+        &mut self,
+        peer_id: PeerId,
+        next: HashSet<Multiaddr>,
+    ) -> Vec<Multiaddr> {
+        let dropped = self
+            .peer_identify_addrs
+            .get(&peer_id)
+            .map(|prev| prev.difference(&next).cloned().collect())
+            .unwrap_or_default();
+        if next.is_empty() {
+            self.peer_identify_addrs.remove(&peer_id);
+        } else {
+            if self.peer_identify_addrs.len() >= 2_048
+                && !self.peer_identify_addrs.contains_key(&peer_id)
+            {
+                self.peer_identify_addrs.clear();
+            }
+            self.peer_identify_addrs.insert(peer_id, next);
+        }
+        dropped
+    }
+
     pub fn remove_peer(&mut self, peer_id: &PeerId) {
         self.logged_provenance.remove(peer_id);
         self.zero_storage_peers.remove(peer_id);
         self.pool_closed_peers.remove(peer_id);
         self.peer_capacity_tiers.remove(peer_id);
+        self.peer_identify_addrs.remove(peer_id);
         if let Some(prev) = self.trusted_peer_hashes.remove(peer_id)
             && let Some(count) = self.hash_counts.get_mut(&prev)
         {
@@ -1406,6 +1435,316 @@ mod tests {
         assert!(
             !saved,
             "ephemeral NAT UDP ports must never persist in reliable_peers"
+        );
+    }
+
+    #[test]
+    fn dial_failure_metric_excludes_pure_guard_skips_and_condition_races() {
+        use libp2p::{TransportError, swarm::DialError};
+
+        let addr: Multiaddr = "/ip4/50.64.38.216/udp/9010/quic-v1".parse().unwrap();
+        let pure_guard_skip = DialError::Transport(vec![(
+            addr.clone(),
+            TransportError::MultiaddrNotSupported(addr.clone()),
+        )]);
+        assert!(!commands::should_count_dial_failure(&pure_guard_skip));
+
+        let condition_race = DialError::DialPeerConditionFalse(
+            libp2p::swarm::dial_opts::PeerCondition::Disconnected,
+        );
+        assert!(!commands::should_count_dial_failure(&condition_race));
+
+        let genuine_timeout = DialError::Transport(vec![(
+            addr,
+            TransportError::Other(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        )]);
+        assert!(commands::should_count_dial_failure(&genuine_timeout));
+    }
+
+    #[tokio::test]
+    async fn self_relay_and_dropped_identify_addrs_are_filtered_and_pruned() {
+        let cfg = NetworkConfig {
+            pow_difficulty: 8,
+            enable_ipv6: false,
+            allow_local_peers: Some(true),
+            ..NetworkConfig::default()
+        };
+        let mut swarm =
+            build_swarm_with_upnp(libp2p::identity::Keypair::generate_ed25519(), &cfg, false)
+                .unwrap();
+        let local_peer = *swarm.local_peer_id();
+        let remote_kp = libp2p::identity::Keypair::generate_ed25519();
+        let remote_peer = remote_kp.public().to_peer_id();
+        let other_relay = PeerId::random();
+
+        let trusted_peers = HashSet::new();
+        let bootnode_peers = HashSet::new();
+        let banned_peers = HashSet::new();
+        let trusted_build_hashes = HashSet::new();
+        let loopback_peers = HashSet::new();
+        let workers = crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new());
+        let mut pending = PendingRequests::default();
+        let mut build_hash_state = BuildHashState::default();
+        let mut kad_subnet_guard = KademliaSubnetGuard::default();
+        let mut pow_verified_peers = HashSet::new();
+        let mut upnp_unavailable_logged = false;
+        let mut nat_hysteresis = NatHysteresis::new(NetworkProfile::Desktop, false);
+        let mut ctx = EventHandlerContext {
+            pow_difficulty: 8,
+            pending: &mut pending,
+            workers: &workers,
+            metadata_db: None,
+            trusted_peers: &trusted_peers,
+            bootnode_peers: &bootnode_peers,
+            banned_peers: &banned_peers,
+            network_mode: NetworkMode::Open,
+            build_hash_policy: BuildHashPolicy::Off,
+            trusted_build_hashes: &trusted_build_hashes,
+            build_hash_state: &mut build_hash_state,
+            kad_subnet_guard: &mut kad_subnet_guard,
+            allow_local_addrs: true,
+            allow_auto_loopback: false,
+            loopback_peers: &loopback_peers,
+            pow_verified_peers: &mut pow_verified_peers,
+            upnp_unavailable_logged: &mut upnp_unavailable_logged,
+            nat_hysteresis: &mut nat_hysteresis,
+        };
+
+        // 1. Self-relay circuit address is rejected before Kademlia admission.
+        let self_relay_addr: Multiaddr = format!(
+            "/ip4/136.87.183.246/udp/9010/quic-v1/p2p/{local_peer}/p2p-circuit/p2p/{remote_peer}"
+        )
+        .parse()
+        .unwrap();
+        handlers::try_add_kad_address(&mut swarm, &mut ctx, remote_peer, self_relay_addr, false);
+        let kad_count: usize = swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .map(|b| b.num_entries())
+            .sum();
+        assert_eq!(kad_count, 0, "self-relay circuit must never enter Kademlia");
+
+        // 2. Identify update dropping old public IP and old relay circuit prunes them from Kademlia.
+        let pow_nonce = crate::network::pow::solve_puzzle(&remote_peer, 8);
+        let agent = crate::network::pow::format_agent_version(pow_nonce, None, None, None);
+        let old_public: Multiaddr = "/ip4/50.68.114.30/udp/9010/quic-v1".parse().unwrap();
+        let new_circuit: Multiaddr = format!(
+            "/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{other_relay}/p2p-circuit/p2p/{remote_peer}"
+        )
+        .parse()
+        .unwrap();
+
+        let info_public = identify::Info {
+            public_key: remote_kp.public(),
+            protocol_version: "/backdit/1.2.0".into(),
+            agent_version: agent.clone(),
+            listen_addrs: vec![old_public.clone()],
+            protocols: vec![],
+            observed_addr: "/ip4/127.0.0.1/tcp/9010".parse().unwrap(),
+            signed_peer_record: None,
+        };
+        handlers::handle_identify_event(
+            &mut swarm,
+            identify::Event::Received {
+                connection_id: libp2p::swarm::ConnectionId::new_unchecked(1),
+                peer_id: remote_peer,
+                info: info_public,
+            },
+            &mut ctx,
+        );
+
+        let info_private = identify::Info {
+            public_key: remote_kp.public(),
+            protocol_version: "/backdit/1.2.0".into(),
+            agent_version: agent,
+            listen_addrs: vec![new_circuit.clone()],
+            protocols: vec![],
+            observed_addr: "/ip4/127.0.0.1/tcp/9010".parse().unwrap(),
+            signed_peer_record: None,
+        };
+        handlers::handle_identify_event(
+            &mut swarm,
+            identify::Event::Received {
+                connection_id: libp2p::swarm::ConnectionId::new_unchecked(1),
+                peer_id: remote_peer,
+                info: info_private,
+            },
+            &mut ctx,
+        );
+
+        let stored_addrs: Vec<Multiaddr> = swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .flat_map(|b| {
+                b.iter()
+                    .filter(|e| *e.node.key.preimage() == remote_peer)
+                    .flat_map(|e| e.node.value.iter().cloned().collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(
+            !stored_addrs.contains(&old_public),
+            "dropped public IP must be pruned from Kademlia on Identify update"
+        );
+        assert!(
+            stored_addrs.contains(&new_circuit),
+            "new circuit address must remain in Kademlia"
+        );
+    }
+
+    #[tokio::test]
+    async fn unadvertised_nat_pinhole_not_cached_and_relayed_identify_does_not_reset_circuit_backoff()
+     {
+        use crate::network::placement_routes::PlacementRoutes;
+        use libp2p::core::ConnectedPoint;
+        use libp2p::swarm::ConnectionId;
+
+        let cfg = NetworkConfig {
+            pow_difficulty: 8,
+            enable_ipv6: false,
+            allow_local_peers: Some(true),
+            ..NetworkConfig::default()
+        };
+        let mut swarm =
+            build_swarm_with_upnp(libp2p::identity::Keypair::generate_ed25519(), &cfg, false)
+                .unwrap();
+        let policy = swarm.behaviour().keep_alive.dial_policy().clone();
+        let mut routes = PlacementRoutes::with_dial_policy(policy.clone());
+
+        let private_kp = libp2p::identity::Keypair::generate_ed25519();
+        let private_peer = private_kp.public().to_peer_id();
+        let public_kp = libp2p::identity::Keypair::generate_ed25519();
+        let public_peer = public_kp.public().to_peer_id();
+        let relay_peer = PeerId::random();
+
+        // 1. PRIVATE peer connects via DCUtR over unadvertised NAT pinholes (`:1056`, `50.64.38.216:9010`).
+        let nat_pinhole_1056: Multiaddr = "/ip4/35.207.4.4/udp/1056/quic-v1".parse().unwrap();
+        let nat_pinhole_9010: Multiaddr = "/ip4/50.64.38.216/udp/9010/quic-v1".parse().unwrap();
+        let lan_addr: Multiaddr = "/ip4/192.168.1.50/udp/9010/quic-v1".parse().unwrap();
+        let circuit_addr: Multiaddr = format!(
+            "/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay_peer}/p2p-circuit/p2p/{private_peer}"
+        )
+        .parse()
+        .unwrap();
+
+        routes.event(
+            &mut swarm,
+            &SwarmEvent::ConnectionEstablished {
+                peer_id: private_peer,
+                connection_id: ConnectionId::new_unchecked(10),
+                endpoint: ConnectedPoint::Dialer {
+                    address: nat_pinhole_1056,
+                    role_override: libp2p::core::Endpoint::Dialer,
+                    port_use: libp2p::core::transport::PortUse::Reuse,
+                },
+                num_established: std::num::NonZeroU32::new(1).unwrap(),
+                concurrent_dial_errors: None,
+                established_in: std::time::Duration::from_millis(10),
+            },
+            |_| true,
+        );
+        routes.event(
+            &mut swarm,
+            &SwarmEvent::ConnectionEstablished {
+                peer_id: private_peer,
+                connection_id: ConnectionId::new_unchecked(11),
+                endpoint: ConnectedPoint::Dialer {
+                    address: nat_pinhole_9010,
+                    role_override: libp2p::core::Endpoint::Dialer,
+                    port_use: libp2p::core::transport::PortUse::Reuse,
+                },
+                num_established: std::num::NonZeroU32::new(2).unwrap(),
+                concurrent_dial_errors: None,
+                established_in: std::time::Duration::from_millis(10),
+            },
+            |_| true,
+        );
+        assert!(
+            routes.addresses(private_peer).is_empty(),
+            "unadvertised NAT pinholes (:1056 / 50.64.38.216:9010) must NOT be cached in PlacementRoutes"
+        );
+
+        // 2. PUBLIC peer explicitly advertises its direct global address in Identify -> cached.
+        let public_addr: Multiaddr = "/ip4/203.0.113.42/udp/9010/quic-v1".parse().unwrap();
+        routes.event(
+            &mut swarm,
+            &SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(identify::Event::Received {
+                connection_id: ConnectionId::new_unchecked(12),
+                peer_id: public_peer,
+                info: identify::Info {
+                    public_key: public_kp.public(),
+                    protocol_version: "/backdit/1.2.0".into(),
+                    agent_version: "test".into(),
+                    listen_addrs: vec![public_addr],
+                    protocols: vec![],
+                    observed_addr: "/ip4/127.0.0.1/tcp/9010".parse().unwrap(),
+                    signed_peer_record: None,
+                },
+            })),
+            |_| true,
+        );
+        assert!(
+            routes
+                .addresses(public_peer)
+                .iter()
+                .any(|a| a.starts_with("/ip4/203.0.113.42/udp/9010/quic-v1")),
+            "PUBLIC peer advertised direct address must be cached"
+        );
+
+        // 3. Relayed connection + Identify with LAN/circuit addrs must NOT reset CircuitDialBackoff.
+        let t0 = std::time::Instant::now();
+        let d1 = routes.record_dcutr_failure(private_peer, t0);
+        assert!(d1 >= std::time::Duration::from_secs(5 * 60));
+
+        routes.event(
+            &mut swarm,
+            &SwarmEvent::ConnectionEstablished {
+                peer_id: private_peer,
+                connection_id: ConnectionId::new_unchecked(13),
+                endpoint: ConnectedPoint::Listener {
+                    local_addr: "/ip4/127.0.0.1/tcp/9010".parse().unwrap(),
+                    send_back_addr: circuit_addr.clone(),
+                },
+                num_established: std::num::NonZeroU32::new(1).unwrap(),
+                concurrent_dial_errors: None,
+                established_in: std::time::Duration::from_millis(10),
+            },
+            |_| true,
+        );
+        routes.event(
+            &mut swarm,
+            &SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(identify::Event::Received {
+                connection_id: ConnectionId::new_unchecked(13),
+                peer_id: private_peer,
+                info: identify::Info {
+                    public_key: private_kp.public(),
+                    protocol_version: "/backdit/1.2.0".into(),
+                    agent_version: "test".into(),
+                    listen_addrs: vec![circuit_addr, lan_addr],
+                    protocols: vec![],
+                    observed_addr: "/ip4/127.0.0.1/tcp/9010".parse().unwrap(),
+                    signed_peer_record: None,
+                },
+            })),
+            |_| true,
+        );
+        assert!(
+            policy.is_circuit_blocked(&private_peer, t0 + std::time::Duration::from_secs(10)),
+            "relayed connection and LAN-only Identify must NOT clear CircuitDialBackoff"
+        );
+        let d2 = routes.record_dcutr_failure(private_peer, t0 + d1);
+        assert!(
+            d2 >= std::time::Duration::from_secs(15 * 60),
+            "2nd circuit failure must escalate to 15m tier (got {:?})",
+            d2
+        );
+        let d3 = routes.record_dcutr_failure(private_peer, t0 + d1 + d2);
+        assert!(
+            d3 >= std::time::Duration::from_secs(60 * 60),
+            "3rd circuit failure must escalate to 60m tier (got {:?})",
+            d3
         );
     }
 }

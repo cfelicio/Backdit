@@ -438,7 +438,7 @@ async fn distribute_shards_fails_over_on_insufficient_credit_and_aborts_stale_jo
     );
     let mut verified_pool = Vec::new();
     let committed = controller
-        .distribute_shards(shards, &manifest, &intent, permit, &mut verified_pool)
+        .distribute_shards(shards, &manifest, &intent, permit, &mut verified_pool, None)
         .await
         .unwrap();
     assert_eq!(committed, TOTAL_SHARDS);

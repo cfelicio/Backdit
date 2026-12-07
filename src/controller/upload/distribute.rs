@@ -22,6 +22,7 @@ impl Controller {
         backup: &BackupIntent,
         stripe_lease: Arc<tokio::sync::OwnedSemaphorePermit>,
         verified_pool: &mut Vec<crate::network::protocol::HostEndpoint>,
+        stripe_progress: Option<&Arc<super::progress::StripeProgressTracker>>,
     ) -> Result<usize, ControllerError> {
         let file = backup.file_id;
         let version = backup.file_version_id;
@@ -334,21 +335,36 @@ impl Controller {
             }
             let results = futures::future::join_all(active_wave.iter().map(
                 |(shard_index, _, source, jid)| {
+                    let progress_cb: Option<crate::network::protocol::wire::WireProgressCallback> =
+                        stripe_progress.map(|tracker| {
+                            let tracker = Arc::clone(tracker);
+                            let idx = *shard_index as usize;
+                            Arc::new(move |sent: u64| tracker.report_shard_wire_bytes(idx, sent))
+                                as crate::network::protocol::wire::WireProgressCallback
+                        });
                     self.owner_transfers.store_and_verify_with_mode(
                         *jid,
                         Arc::clone(source),
                         *shard_index == spot_check_slot,
+                        progress_cb,
                     )
                 },
             ))
             .await;
             let mut wave_verified = Vec::new();
+            let mut wave_completed_shards = Vec::new();
             let mut failure = None;
             let mut peer_rejections = Vec::new();
             for (item, result) in active_wave.into_iter().zip(results) {
                 match result {
-                    Ok(verified) => wave_verified.push(verified),
+                    Ok(verified) => {
+                        wave_completed_shards.push(item.0 as usize);
+                        wave_verified.push(verified);
+                    }
                     Err(error) if is_peer_failover_error(&error) => {
+                        if let Some(tracker) = stripe_progress {
+                            tracker.on_shard_retry(item.0 as usize);
+                        }
                         peer_rejections.push((item, error));
                     }
                     Err(error) if failure.is_none() => failure = Some(error),
@@ -362,6 +378,11 @@ impl Controller {
                     .commit_stores_batch(wave_verified)
                     .await?;
                 successful += committed.len();
+                if let Some(tracker) = stripe_progress {
+                    for shard_idx in wave_completed_shards {
+                        tracker.on_shard_complete(shard_idx);
+                    }
+                }
             }
             if let Some(error) = failure {
                 return Err(error);

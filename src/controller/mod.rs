@@ -119,6 +119,11 @@ pub struct Controller {
             std::collections::HashMap<uuid::Uuid, tokio_util::sync::CancellationToken>,
         >,
     >,
+    /// Live in-memory sub-stripe upload progress (`transfer_id -> monotonic plaintext bytes`),
+    /// merged into `/api/v1/transfers` without adding mid-stripe `metadata.redb` writes.
+    pub(crate) live_upload_progress: Arc<
+        std::sync::Mutex<std::collections::HashMap<uuid::Uuid, Arc<std::sync::atomic::AtomicU64>>>,
+    >,
     pub(crate) bandwidth: Option<Arc<crate::bandwidth::BandwidthManager>>,
     pub(crate) buffer_pool: Arc<crate::storage::StripeBufferPool>,
     recovery_debounce: Arc<RecoveryDebounce>,
@@ -172,6 +177,7 @@ impl Controller {
             upload_sources,
             active_uploads: Arc::default(),
             upload_cancellations: Arc::default(),
+            live_upload_progress: Arc::default(),
             bandwidth: None,
             buffer_pool,
             recovery_debounce: Arc::default(),
@@ -180,6 +186,16 @@ impl Controller {
             p2p_repairs: Arc::default(),
             repair_p2p_bytes_fetched: Arc::default(),
         }
+    }
+
+    /// Returns the live in-memory monotonic plaintext bytes transferred for an active upload,
+    /// if currently running.
+    pub fn live_upload_bytes(&self, transfer_id: &uuid::Uuid) -> Option<u64> {
+        self.live_upload_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(transfer_id)
+            .map(|counter| counter.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub fn buffer_pool(&self) -> &Arc<crate::storage::StripeBufferPool> {

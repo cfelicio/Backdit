@@ -1,6 +1,9 @@
 use super::*;
 
 const INBOUND_READ_CHUNK_BYTES: usize = 64 * 1024;
+const OUTBOUND_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+const OUTBOUND_PROGRESS_BYTE_INTERVAL: usize = 256 * 1024;
+const OUTBOUND_PROGRESS_TIME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const INBOUND_CHUNK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone, Default)]
@@ -126,6 +129,7 @@ impl PlacementCodec {
             control,
             payload,
             permit,
+            on_wire_progress: None,
         };
         let request = self.validated_request(request).await?;
         if let (Some(peer), Some(permit)) = (peer, &request.permit) {
@@ -161,11 +165,12 @@ impl PlacementCodec {
     ) -> io::Result<()> {
         let request = self.validated_request(request).await?;
         let control = serde_json::to_vec(&request.control).map_err(|_| invalid())?;
+        let on_progress = request.on_wire_progress.clone();
         let payload = request
             .payload
             .as_ref()
             .map_or(&[][..], UnsealedPayload::as_slice);
-        write_frame(io, 1, &control, payload).await
+        write_frame(io, 1, &control, payload, on_progress.as_ref()).await
     }
     pub(crate) async fn write_stream_response<T: AsyncWrite + Unpin + Send>(
         &mut self,
@@ -174,7 +179,7 @@ impl PlacementCodec {
     ) -> io::Result<()> {
         let response = self.validated_response(response).await?;
         let control = serde_json::to_vec(&response.control).map_err(|_| invalid())?;
-        write_frame(io, 2, &control, &response.payload).await
+        write_frame(io, 2, &control, &response.payload, None).await
     }
     pub async fn read_request<T: AsyncRead + Unpin + Send>(
         &mut self,
@@ -267,6 +272,7 @@ async fn write_frame<T: AsyncWrite + Unpin>(
     direction: u8,
     control: &[u8],
     payload: &[u8],
+    on_progress: Option<&super::messages::WireProgressCallback>,
 ) -> io::Result<()> {
     if control.is_empty() || control.len() > MAX_CONTROL_BYTES || payload.len() > MAX_SEALED_BYTES {
         return Err(invalid());
@@ -277,7 +283,28 @@ async fn write_frame<T: AsyncWrite + Unpin>(
     io.write_all(&(control.len() as u32).to_be_bytes()).await?;
     io.write_all(&(payload.len() as u64).to_be_bytes()).await?;
     io.write_all(control).await?;
-    io.write_all(payload).await?;
+    if let Some(cb) = on_progress
+        && !payload.is_empty()
+    {
+        let mut offset = 0usize;
+        let mut last_reported_bytes = 0usize;
+        let mut last_reported_at = std::time::Instant::now();
+        while offset < payload.len() {
+            let end = (offset + OUTBOUND_WRITE_CHUNK_BYTES).min(payload.len());
+            io.write_all(&payload[offset..end]).await?;
+            offset = end;
+            if offset == payload.len()
+                || offset.saturating_sub(last_reported_bytes) >= OUTBOUND_PROGRESS_BYTE_INTERVAL
+                || last_reported_at.elapsed() >= OUTBOUND_PROGRESS_TIME_INTERVAL
+            {
+                cb(offset as u64);
+                last_reported_bytes = offset;
+                last_reported_at = std::time::Instant::now();
+            }
+        }
+    } else {
+        io.write_all(payload).await?;
+    }
     io.flush().await
 }
 async fn require_eof<T: AsyncRead + Unpin>(io: &mut T) -> io::Result<()> {

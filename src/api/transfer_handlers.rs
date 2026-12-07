@@ -61,6 +61,8 @@ pub async fn list_transfers(
         ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "transfer_handlers")
     })?;
 
+    let controller = state.controller.read().await.clone();
+
     // Filter transfers for the UI:
     // - InProgress/Paused: always
     // - Failed: always (until explicitly dismissed by the user)
@@ -74,7 +76,14 @@ pub async fn list_transfers(
                 || t.status == TStatus::Failed
                 || (t.status == TStatus::Completed && t.updated_at >= recent_cutoff)
         })
-        .map(|t| {
+        .map(|mut t| {
+            if t.status == TStatus::InProgress
+                && t.direction == TDir::Upload
+                && let Some(live_bytes) =
+                    controller.as_ref().and_then(|c| c.live_upload_bytes(&t.id))
+            {
+                t.bytes_transferred = t.bytes_transferred.max(live_bytes).min(t.file_size);
+            }
             let file_name = t.file_name.clone();
             let error = t.error.clone();
             TransferInfo {

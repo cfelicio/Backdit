@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.13`)
+# Backdit Quickstart & Backup Workflows (`v0.1.14`)
 
 Backdit is a single self-contained binary with an embedded Web UI.
 
@@ -185,7 +185,8 @@ If your machine or drive fails completely, you can recover your backed-up files 
 
 1. Launch Backdit on the replacement machine (`backdit daemon --open` or `backdit init`), choose **Recover Existing Account**, and enter your 24-word phrase (plus your bootnodes if not using defaults).
 2. Backdit queries the DHT once for your signed `RecoveryRootCapsule`, verifies its Ed25519 signature across confirming hosts, hydrates a temporary staging database, and atomically moves it into `metadata.redb` only after decode and hydration succeed (failed restores never leave a partial `metadata.redb`).
-   - **Small-swarm vs. full-swarm recovery:** In production (`>= 14` hosts / strict mode), both publisher and decoder enforce 14 distinct `AccountId`s per recovery segment. When restoring a capsule published on a small `< 14`-peer swarm (`BACKDIT_ALLOW_DEGRADED_OPEN_MESH=true` or `BACKDIT_ALLOW_DEGRADED_BACKUPS=true`), `backdit recovery restore` automatically honors the same switch (and accepts `--allow-degraded-hosts true|false` to override explicitly).
+   - **Small-swarm vs. full-swarm recovery:** In production (`>= 14` hosts / strict mode), both publisher and decoder enforce 14 distinct `AccountId`s per recovery segment. While the early-alpha public mesh bootstraps with fewer than 14 independent nodes, `allow_degraded_open_mesh = true` (or `BACKDIT_ALLOW_DEGRADED_OPEN_MESH=true` / `BACKDIT_ALLOW_DEGRADED_BACKUPS=true`) allows round-robin `DegradedAlpha` placement across available hosts (with automatic background rebalancing once 14+ hosts join), and `backdit recovery restore` automatically honors the same switch (or `--allow-degraded-hosts true|false` to override explicitly).
+   - **Live upload progress:** Both the Web UI Transfers panel and CLI `backdit put` stream live sub-stripe byte progress, speed, and ETA from the first second of an upload while preserving atomic 64 MB stripe checkpoints in `metadata.redb`.
 3. Restore your files via the Web UI (**Files -> Restore**) or CLI (`backdit get <file_id> <output>`).
 
 **Linux QUIC WAN tuning:** On Linux hosts, raising UDP socket buffers to 7.5 MB (`sudo sysctl -w net.core.rmem_max=7500000 net.core.wmem_max=7500000`) significantly improves multi-region WAN upload/download throughput; the daemon logs a startup advisory if either sysctl is below `2.5 MB`.
@@ -202,7 +203,7 @@ If your machine or drive fails completely, you can recover your backed-up files 
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.13"}
+  # {"profile":"desktop","status":"ok","version":"0.1.14"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash

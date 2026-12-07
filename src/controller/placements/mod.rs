@@ -276,7 +276,7 @@ impl OwnerTransfers {
         journal_id: Uuid,
         source: Arc<[u8]>,
     ) -> Result<(JournalEntry, PlacementRecord), ControllerError> {
-        self.store_and_verify_with_mode(journal_id, source, false)
+        self.store_and_verify_with_mode(journal_id, source, false, None)
             .await
     }
 
@@ -291,6 +291,7 @@ impl OwnerTransfers {
         journal_id: Uuid,
         source: Arc<[u8]>,
         force_full_verify: bool,
+        on_progress: Option<crate::network::protocol::wire::WireProgressCallback>,
     ) -> Result<(JournalEntry, PlacementRecord), ControllerError> {
         self.check_running()?;
         let _slot = self.admit()?;
@@ -347,7 +348,12 @@ impl OwnerTransfers {
                 }
             }
             let receipt = match client
-                .store_owned(placement.id, source.clone(), placement.source_hash)
+                .store_owned_with_progress(
+                    placement.id,
+                    source.clone(),
+                    placement.source_hash,
+                    on_progress,
+                )
                 .await
             {
                 Ok(receipt) => receipt,

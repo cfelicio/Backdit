@@ -5,8 +5,8 @@
 //! `Error::MissingRelayAddr`: the address must start with the relay's own dialable transport
 //! address, i.e. `/ip4/<ip>/udp/9010/quic-v1/p2p/<relay>/p2p-circuit`.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use libp2p::{Multiaddr, PeerId, identify, multiaddr::Protocol, relay};
 
@@ -419,12 +419,228 @@ pub fn target_peer_of_circuit_dial(addr: &Multiaddr) -> Option<PeerId> {
     None
 }
 
+/// Returns `true` if `addr` is a `/p2p-circuit` address whose relay hop is `local_peer` itself.
+///
+/// A node can never dial a remote peer through itself as a relay; filtering self-relay circuits
+/// prevents wasted dial attempts and Kademlia/route pollution.
+pub fn is_self_relay_circuit(addr: &Multiaddr, local_peer: &PeerId) -> bool {
+    relay_peer_id(addr).is_some_and(|relay| relay == *local_peer)
+}
+
+/// Extract the trailing `/p2p/<peer_id>` from a direct (non-circuit) multiaddr, if present.
+fn direct_target_peer_id(addr: &Multiaddr) -> Option<PeerId> {
+    if is_relayed(addr) {
+        return None;
+    }
+    match addr.iter().last() {
+        Some(Protocol::P2p(peer)) => Some(peer),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirectBackoffEntry {
+    consecutive_failures: u32,
+    next_allowed_at: Option<Instant>,
+}
+
+/// Dual-keyed (`PeerId` + normalized direct `Multiaddr`) exponential backoff for repeated direct
+/// dial failures against departed/offline peers (`30s -> 2m -> 10m -> 30m` after 2 consecutive
+/// failures, plus bounded jitter).
+///
+/// Because `libp2p::Swarm` strips `/p2p/<peer_id>` before calling `Transport::dial`, keying by
+/// both `PeerId` and normalized direct `Multiaddr` lets both `PlacementRoutes` and
+/// `DialPolicyGuardTransport` suppress offline peer dial churn in 0ms. Clearing a peer clears
+/// both keys, and configured bootnode peers and direct addresses are permanently exempt.
+#[derive(Debug, Default)]
+pub struct DirectDialBackoff {
+    by_peer: HashMap<PeerId, DirectBackoffEntry>,
+    by_addr: HashMap<Multiaddr, DirectBackoffEntry>,
+    peer_to_addrs: HashMap<PeerId, HashSet<Multiaddr>>,
+    addr_to_peer: HashMap<Multiaddr, PeerId>,
+    exempt_peers: HashSet<PeerId>,
+    exempt_addrs: HashSet<Multiaddr>,
+}
+
+impl DirectDialBackoff {
+    /// Engage backoff starting on the 2nd consecutive direct dial failure.
+    const THRESHOLD: u32 = 2;
+    /// Escalating backoff tiers (`30s -> 2m -> 10m -> 30m`).
+    const SCHEDULE_SECS: [u64; 4] = [30, 2 * 60, 10 * 60, 30 * 60];
+    const MAX_JITTER_SECS: u64 = 15;
+    const MAX_ENTRIES: usize = 1024;
+
+    pub fn exempt_peer(&mut self, peer: PeerId) {
+        self.exempt_peers.insert(peer);
+        self.clear_peer(&peer);
+    }
+
+    pub fn exempt_addr(&mut self, addr: &Multiaddr) {
+        if is_relayed(addr) {
+            return;
+        }
+        let normalized = strip_p2p_suffix(addr.clone());
+        self.exempt_addrs.insert(normalized.clone());
+        self.clear_addr(&normalized);
+    }
+
+    pub fn record_failure(
+        &mut self,
+        peer: Option<PeerId>,
+        addr: &Multiaddr,
+        now: Instant,
+    ) -> Option<Duration> {
+        if is_relayed(addr) {
+            return None;
+        }
+        let normalized = strip_p2p_suffix(addr.clone());
+        if !super::address_hygiene::is_direct_routable_external_addr(&normalized) {
+            return None;
+        }
+        if peer.is_some_and(|p| self.exempt_peers.contains(&p))
+            || self.exempt_addrs.contains(&normalized)
+        {
+            return None;
+        }
+
+        // Compute new consecutive failure count across both keys so a peer failing over
+        // multiple addresses or bare Kademlia dials escalates cleanly.
+        let prev_failures = peer
+            .and_then(|p| self.by_peer.get(&p).map(|e| e.consecutive_failures))
+            .into_iter()
+            .chain(
+                self.by_addr
+                    .get(&normalized)
+                    .map(|e| e.consecutive_failures),
+            )
+            .max()
+            .unwrap_or(0);
+        let consecutive_failures = prev_failures.saturating_add(1);
+
+        let delay = if consecutive_failures >= Self::THRESHOLD {
+            let tier = (consecutive_failures - Self::THRESHOLD) as usize;
+            let base_secs = Self::SCHEDULE_SECS[tier.min(Self::SCHEDULE_SECS.len() - 1)];
+            let jitter_seed: u64 = normalized
+                .as_ref()
+                .iter()
+                .fold(0u64, |acc, &b| acc.wrapping_add(u64::from(b)));
+            let jitter_secs = jitter_seed % Self::MAX_JITTER_SECS;
+            Some(Duration::from_secs(base_secs + jitter_secs))
+        } else {
+            None
+        };
+        let entry = DirectBackoffEntry {
+            consecutive_failures,
+            next_allowed_at: delay.map(|d| now + d),
+        };
+
+        if self.by_addr.len() >= Self::MAX_ENTRIES && !self.by_addr.contains_key(&normalized) {
+            self.by_addr
+                .retain(|_, e| e.next_allowed_at.is_some_and(|t| t > now));
+        }
+        if self.by_addr.len() < Self::MAX_ENTRIES || self.by_addr.contains_key(&normalized) {
+            self.by_addr.insert(normalized.clone(), entry);
+        }
+
+        if let Some(peer_id) = peer {
+            if self.by_peer.len() >= Self::MAX_ENTRIES && !self.by_peer.contains_key(&peer_id) {
+                self.by_peer
+                    .retain(|_, e| e.next_allowed_at.is_some_and(|t| t > now));
+            }
+            if self.by_peer.len() < Self::MAX_ENTRIES || self.by_peer.contains_key(&peer_id) {
+                self.by_peer.insert(peer_id, entry);
+                let addrs = self.peer_to_addrs.entry(peer_id).or_default();
+                if addrs.len() < 16 {
+                    addrs.insert(normalized.clone());
+                }
+                if self.addr_to_peer.len() < Self::MAX_ENTRIES
+                    || self.addr_to_peer.contains_key(&normalized)
+                {
+                    self.addr_to_peer.insert(normalized, peer_id);
+                }
+            }
+        }
+        delay
+    }
+
+    pub fn is_blocked(
+        &self,
+        peer: Option<&PeerId>,
+        addr: Option<&Multiaddr>,
+        now: Instant,
+    ) -> bool {
+        if let Some(p) = peer {
+            if self.exempt_peers.contains(p) {
+                return false;
+            }
+            if self
+                .by_peer
+                .get(p)
+                .and_then(|e| e.next_allowed_at)
+                .is_some_and(|until| until > now)
+            {
+                return true;
+            }
+        }
+        if let Some(a) = addr {
+            if is_relayed(a) {
+                return false;
+            }
+            let normalized = strip_p2p_suffix(a.clone());
+            if self.exempt_addrs.contains(&normalized) {
+                return false;
+            }
+            if self
+                .by_addr
+                .get(&normalized)
+                .and_then(|e| e.next_allowed_at)
+                .is_some_and(|until| until > now)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clears direct-dial backoff for `peer` AND every normalized direct `Multiaddr` associated
+    /// with `peer`.
+    pub fn clear_peer(&mut self, peer: &PeerId) {
+        self.by_peer.remove(peer);
+        if let Some(addrs) = self.peer_to_addrs.remove(peer) {
+            for addr in addrs {
+                self.by_addr.remove(&addr);
+                self.addr_to_peer.remove(&addr);
+            }
+        }
+    }
+
+    /// Clears direct-dial backoff for `addr` and, if linked to a `PeerId`, clears that peer's
+    /// dual-key backoff state as well.
+    pub fn clear_addr(&mut self, addr: &Multiaddr) {
+        let normalized = strip_p2p_suffix(addr.clone());
+        self.by_addr.remove(&normalized);
+        if let Some(peer) = self.addr_to_peer.remove(&normalized) {
+            self.clear_peer(&peer);
+        }
+    }
+
+    /// Clears all backoff entries while preserving configured bootnode exemptions.
+    pub fn clear_all(&mut self) {
+        self.by_peer.clear();
+        self.by_addr.clear();
+        self.peer_to_addrs.clear();
+        self.addr_to_peer.clear();
+    }
+}
+
 /// Shared dial policy enforced at both the outer transport boundary (`DialPolicyGuardTransport`),
 /// `PlacementRoutes`, and Kademlia address admission (`try_add_kad_address`).
 #[derive(Debug)]
 pub struct DialPolicy {
     gate: &'static IpFamilyGate,
+    local_peer: Option<PeerId>,
     backoff: std::sync::Mutex<CircuitDialBackoff>,
+    direct_backoff: std::sync::Mutex<DirectDialBackoff>,
     /// Observed direct global IP families `[has_v4, has_v6]` per peer, evaluated live against
     /// `self.gate.is_effectively_routable(...)` so dynamic IP-family suppression immediately
     /// blocks cross-family `/p2p-circuit` dials without waiting for a new Identify exchange.
@@ -437,7 +653,9 @@ impl Default for DialPolicy {
     fn default() -> Self {
         Self {
             gate: crate::network::ip_family::global(),
+            local_peer: None,
             backoff: std::sync::Mutex::new(CircuitDialBackoff::default()),
+            direct_backoff: std::sync::Mutex::new(DirectDialBackoff::default()),
             peer_direct_families: std::sync::Mutex::new(HashMap::new()),
             relay_cooldowns: std::sync::Mutex::new(HashMap::new()),
         }
@@ -449,14 +667,87 @@ impl DialPolicy {
         std::sync::Arc::new(Self::default())
     }
 
+    pub fn with_local_peer(local_peer: PeerId) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            local_peer: Some(local_peer),
+            ..Self::default()
+        })
+    }
+
     #[cfg(test)]
     pub fn with_gate(gate: &'static IpFamilyGate) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             gate,
+            local_peer: None,
             backoff: std::sync::Mutex::new(CircuitDialBackoff::default()),
+            direct_backoff: std::sync::Mutex::new(DirectDialBackoff::default()),
             peer_direct_families: std::sync::Mutex::new(HashMap::new()),
             relay_cooldowns: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn local_peer(&self) -> Option<PeerId> {
+        self.local_peer
+    }
+
+    /// Exempt a configured bootnode `PeerId` from direct-dial backoff.
+    pub fn register_bootnode_peer(&self, peer: PeerId) {
+        self.direct_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exempt_peer(peer);
+    }
+
+    /// Exempt a configured or resolved bootnode direct `Multiaddr` from direct-dial backoff.
+    pub fn register_bootnode_addr(&self, addr: &Multiaddr) {
+        self.direct_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exempt_addr(addr);
+    }
+
+    /// Records a direct-dial failure (`HandshakeTimedOut`, `TimedOut`, `ConnectionRefused`)
+    /// against `peer` / `addr`, engaging exponential backoff (`30s -> 2m -> 10m -> 30m`) after
+    /// 2 consecutive failures. Configured bootnodes are exempt.
+    pub fn record_direct_dial_failure(
+        &self,
+        peer: Option<PeerId>,
+        addr: &Multiaddr,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.direct_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(peer, addr, now)
+    }
+
+    /// Returns `true` if direct dials to `peer` or `addr` are currently backed off.
+    pub fn is_direct_dial_blocked(
+        &self,
+        peer: Option<&PeerId>,
+        addr: Option<&Multiaddr>,
+        now: Instant,
+    ) -> bool {
+        self.direct_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_blocked(peer, addr, now)
+    }
+
+    /// Clears direct-dial backoff for `peer` AND every normalized direct `Multiaddr` linked to it.
+    pub fn clear_direct_backoff_peer(&self, peer: &PeerId) {
+        self.direct_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_peer(peer);
+    }
+
+    /// Clears direct-dial backoff for `addr` (and its linked `PeerId`, if any).
+    pub fn clear_direct_backoff_addr(&self, addr: &Multiaddr) {
+        self.direct_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_addr(addr);
     }
 
     /// Records a DCUtR / circuit-upgrade failure for `peer` and returns the applied backoff.
@@ -552,17 +843,29 @@ impl DialPolicy {
             .is_backed_off(peer, now)
     }
 
-    /// Clears per-peer circuit backoff (on direct connection or new direct addrs).
-    pub fn clear_peer(&self, peer: &PeerId) {
+    /// Clears per-peer circuit backoff (ONLY on direct connection or newly advertised global
+    /// direct addresses — never on relayed connections).
+    pub fn clear_circuit_backoff(&self, peer: &PeerId) {
         self.backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_peer(peer);
     }
 
-    /// Clears all circuit backoff and relay cooldown state (on local NAT or IP-family change).
+    /// Clears both circuit and direct-dial backoff for `peer` (e.g. on direct connection or
+    /// newly advertised global direct addresses).
+    pub fn clear_peer(&self, peer: &PeerId) {
+        self.clear_circuit_backoff(peer);
+        self.clear_direct_backoff_peer(peer);
+    }
+
+    /// Clears all circuit, direct-dial, and relay cooldown state (on local NAT or IP-family change).
     pub fn clear_all(&self) {
         self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_all();
+        self.direct_backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_all();
@@ -574,6 +877,11 @@ impl DialPolicy {
 
     /// Evaluates whether an outbound transport dial to `addr` must be rejected locally in 0ms.
     pub fn should_block_dial(&self, addr: &Multiaddr, now: Instant) -> bool {
+        if let Some(local) = self.local_peer
+            && is_self_relay_circuit(addr, &local)
+        {
+            return true;
+        }
         if !self.gate.allows_addr(addr, now) {
             return true;
         }
@@ -584,6 +892,11 @@ impl DialPolicy {
             if let Some(relay) = relay_peer_id(addr)
                 && self.is_relay_in_cooldown(&relay, now)
             {
+                return true;
+            }
+        } else if !is_relayed(addr) {
+            let target = direct_target_peer_id(addr);
+            if self.is_direct_dial_blocked(target.as_ref(), Some(addr), now) {
                 return true;
             }
         }
@@ -903,5 +1216,94 @@ mod tests {
             transport.dial(dial_c_r2.clone(), opts),
             Err(TransportError::MultiaddrNotSupported(a)) if a == dial_c_r2
         ));
+    }
+
+    #[test]
+    fn direct_dial_backoff_engages_blocks_both_keys_exempts_bootnodes_and_clears_cleanly() {
+        use std::sync::OnceLock;
+
+        static DIRECT_GATE: OnceLock<IpFamilyGate> = OnceLock::new();
+        let gate = DIRECT_GATE.get_or_init(|| IpFamilyGate::with_capabilities(true, true));
+        let policy = DialPolicy::with_gate(gate);
+        let t0 = Instant::now();
+
+        let offline_peer = Keypair::generate_ed25519().public().to_peer_id();
+        let offline_addr: Multiaddr = "/ip4/50.64.38.216/udp/9010/quic-v1".parse().unwrap();
+        let offline_addr_with_p2p: Multiaddr =
+            format!("/ip4/50.64.38.216/udp/9010/quic-v1/p2p/{offline_peer}")
+                .parse()
+                .unwrap();
+
+        // 1st failure does not engage backoff yet (threshold = 2).
+        assert!(
+            policy
+                .record_direct_dial_failure(Some(offline_peer), &offline_addr, t0)
+                .is_none()
+        );
+        assert!(!policy.should_block_dial(&offline_addr, t0));
+
+        // 2nd consecutive failure engages tier 1 (~30s) and blocks BOTH PeerId and bare Multiaddr.
+        let d1 = policy
+            .record_direct_dial_failure(Some(offline_peer), &offline_addr, t0)
+            .expect("2nd failure must engage direct-dial backoff");
+        assert!(d1 >= Duration::from_secs(30) && d1 < Duration::from_secs(45));
+        assert!(policy.is_direct_dial_blocked(Some(&offline_peer), None, t0));
+        assert!(policy.should_block_dial(&offline_addr, t0));
+        assert!(policy.should_block_dial(&offline_addr_with_p2p, t0));
+
+        // 3rd failure escalates to tier 2 (~2m).
+        let t1 = t0 + d1;
+        let d2 = policy
+            .record_direct_dial_failure(Some(offline_peer), &offline_addr, t1)
+            .expect("3rd failure must escalate");
+        assert!(d2 >= Duration::from_secs(120) && d2 < Duration::from_secs(135));
+
+        // Clearing by PeerId clears BOTH PeerId and normalized Multiaddr keys.
+        policy.clear_direct_backoff_peer(&offline_peer);
+        assert!(!policy.is_direct_dial_blocked(Some(&offline_peer), Some(&offline_addr), t1));
+        assert!(!policy.should_block_dial(&offline_addr, t1));
+
+        // Bootnode PeerId and direct Multiaddr are permanently exempt.
+        let boot_peer = Keypair::generate_ed25519().public().to_peer_id();
+        let boot_addr: Multiaddr = "/ip4/129.153.129.53/udp/9010/quic-v1".parse().unwrap();
+        policy.register_bootnode_peer(boot_peer);
+        policy.register_bootnode_addr(&boot_addr);
+        for _ in 0..5 {
+            assert!(
+                policy
+                    .record_direct_dial_failure(Some(boot_peer), &boot_addr, t1)
+                    .is_none()
+            );
+            assert!(
+                policy
+                    .record_direct_dial_failure(None, &boot_addr, t1)
+                    .is_none()
+            );
+        }
+        assert!(!policy.should_block_dial(&boot_addr, t1));
+    }
+
+    #[test]
+    fn self_relay_circuit_is_blocked_by_dial_policy() {
+        let local_peer = Keypair::generate_ed25519().public().to_peer_id();
+        let other_relay = Keypair::generate_ed25519().public().to_peer_id();
+        let target = Keypair::generate_ed25519().public().to_peer_id();
+
+        let self_circuit: Multiaddr = format!(
+            "/ip4/136.87.183.246/udp/9010/quic-v1/p2p/{local_peer}/p2p-circuit/p2p/{target}"
+        )
+        .parse()
+        .unwrap();
+        let remote_circuit: Multiaddr = format!(
+            "/ip4/136.87.183.246/udp/9010/quic-v1/p2p/{other_relay}/p2p-circuit/p2p/{target}"
+        )
+        .parse()
+        .unwrap();
+
+        assert!(is_self_relay_circuit(&self_circuit, &local_peer));
+        assert!(!is_self_relay_circuit(&remote_circuit, &local_peer));
+
+        let policy = DialPolicy::with_local_peer(local_peer);
+        assert!(policy.should_block_dial(&self_circuit, Instant::now()));
     }
 }

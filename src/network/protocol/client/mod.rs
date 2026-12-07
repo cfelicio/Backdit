@@ -175,6 +175,17 @@ impl PlacementClient {
         source: Arc<[u8]>,
         expected_hash: [u8; 32],
     ) -> Result<StorageReceipt, NetworkError> {
+        self.store_owned_with_progress(placement, source, expected_hash, None)
+            .await
+    }
+
+    pub async fn store_owned_with_progress(
+        &self,
+        placement: PlacementId,
+        source: Arc<[u8]>,
+        expected_hash: [u8; 32],
+        on_progress: Option<crate::network::protocol::wire::WireProgressCallback>,
+    ) -> Result<StorageReceipt, NetworkError> {
         if source.is_empty() || source.len() > sealing::MAX_REMOTE_BYTES {
             return Err(NetworkError::CorruptedPlacement);
         }
@@ -188,13 +199,15 @@ impl PlacementClient {
             return Err(NetworkError::CorruptedPlacement);
         }
         let reply = self
-            .exchange(
+            .exchange_with_progress(
                 RequestOperation::Store {
                     placement,
                     length: source.len() as u64,
                     digest: expected_hash,
                 },
                 Some(source),
+                true,
+                on_progress,
             )
             .await?;
         let ResponseOperation::Stored { receipt } = reply.control.body else {

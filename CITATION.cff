@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/cfelicio/backdit"
 url: "https://backdit.org"
 license: "AGPL-3.0-only"
-version: "0.1.13"
+version: "0.1.14"
 date-released: "2026-12-06"
 doi: "10.5281/zenodo.24768014"
 abstract: >-

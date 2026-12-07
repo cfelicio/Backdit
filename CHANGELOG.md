@@ -4,6 +4,21 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.14] - 2026-12-06
+
+### Added
+- **Live sub-stripe streaming upload progress (`src/controller/upload/progress.rs`, `src/network/protocol/wire/codec.rs`, `src/api/transfer_handlers.rs`):** Keeps `metadata.redb` checkpoints strictly per 64 MB stripe while tracking concurrent RS(8+6) shard wire writes (`64 KiB` chunks, throttled at `256 KiB` / `250ms`) in an in-memory `StripeProgressTracker` overlay merged into `/api/v1/transfers`. Scales `1.75x` RS wire bytes back to monotonic plaintext source-file bytes in `[committed_bytes, min(committed_bytes + stripe_plaintext_bytes, file_size)]` so Web UI and CLI `backdit put` progress, speed, and ETA update smoothly from the first second without regressing or inflating across shard failover retries.
+- **Per-peer dual-key direct-dial exponential backoff (`DirectDialBackoff` in `src/network/relay_addr.rs`, `src/network/builder/event_loop.rs`, `src/network/builder/setup.rs`):** After 2 consecutive direct dial failures against departed/offline peers, backs off `30s -> 2m -> 10m -> 30m` (+ jitter) across both `PeerId` and normalized direct `Multiaddr` keys (enforced in `PlacementRoutes` and `DialPolicyGuardTransport`). Clearing a peer on connection or new global Identify addresses clears both keys, and configured bootnode peers and literal/resolved direct addresses are permanently exempt.
+
+### Fixed
+- **Accurate `dial_fail` telemetry, quieter guard skips, & self-relay filtering (`src/network/events/commands.rs`, `src/network/relay_addr.rs`, `src/network/events/handlers.rs`, `src/network/placement_routes/mod.rs`):** Pure local `TransportError::MultiaddrNotSupported` policy skips and benign `DialError::DialPeerConditionFalse` races no longer increment `dial_fail` and log at `trace!`. Filtered `/p2p/<local_peer_id>/p2p-circuit/...` self-relay circuits out of Kademlia, `PlacementRoutes`, and `DialPolicy::should_block_dial`, and pre-filtered blocked candidate addresses before `swarm.dial` to stop sub-second dial bursts.
+- **Stop caching non-advertised / hole-punched NAT UDP endpoints (`src/network/placement_routes/mod.rs`):** `ConnectionEstablished` no longer caches global direct endpoints (`:1056`, `50.64.38.216:9010`, etc.) into `PlacementRoutes` unless the peer explicitly advertised that global direct address in its Identify `listen_addrs`; DCUtR pinholes on `PRIVATE` peers stay ephemeral for the live connection only.
+- **Prune dropped direct & relay circuit addresses on Identify updates (`src/network/events/mod.rs`, `src/network/events/handlers.rs`, `src/network/placement_routes/mod.rs`):** Tracks per-peer global direct and `/p2p-circuit` addresses across Identify updates and calls `kademlia.remove_address` plus `PlacementRoutes` pruning whenever a peer drops an old public IP (`PUBLIC -> PRIVATE`) or old relay circuit.
+- **`CircuitDialBackoff` escalation & inbound-circuit reset (`src/network/placement_routes/mod.rs`, `src/network/builder/event_loop.rs`):** Relayed connections and non-global LAN/unchanged Identify exchanges no longer reset `CircuitDialBackoff` (`had_new_direct` strictly compares incoming global direct addresses against the peer's previously seen global direct set), and relayed connections that close on the 60s relay limit without a direct upgrade now record a backoff strike so escalation progresses cleanly (`5m -> 15m -> 60m`).
+
+### Changed
+- **Pre-alpha documentation sync:** Updated version headers across `Cargo.toml`, `web/package.json`, `CITATION.cff`, `README.md`, `docs/`, and `backdit-site` to `v0.1.14`, documenting live sub-stripe upload progress and early-alpha `allow_degraded_open_mesh` behavior.
+
 ## [0.1.13] - 2026-12-06
 
 ### Fixed

@@ -32,7 +32,7 @@ mod codec;
 mod messages;
 
 pub use codec::PlacementCodec;
-pub use messages::{Request, RequestControl, Response, ResponseControl};
+pub use messages::{Request, RequestControl, Response, ResponseControl, WireProgressCallback};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
