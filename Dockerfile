@@ -30,6 +30,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY build.rs ./
 COPY src ./src
+COPY data/ip2asn.bin.zst ./data/ip2asn.bin.zst
 COPY vendor ./vendor
 COPY --from=web-builder /build/web/dist ./web/dist
 RUN cargo fetch --locked

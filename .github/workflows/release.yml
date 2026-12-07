@@ -71,7 +71,9 @@ jobs:
 
       - name: Generate THIRD_PARTY_NOTICES.txt
         shell: bash
-        run: cargo deny list --layout crate > THIRD_PARTY_NOTICES.txt
+        run: |
+          printf '\n# Rust Crate Third-Party Licenses\n\n' >> THIRD_PARTY_NOTICES.txt
+          cargo deny list --layout crate >> THIRD_PARTY_NOTICES.txt
 
       - name: Set build provenance
         shell: bash
@@ -199,7 +201,9 @@ jobs:
 
       - name: Generate THIRD_PARTY_NOTICES.txt
         shell: bash
-        run: cargo deny list --layout crate > THIRD_PARTY_NOTICES.txt
+        run: |
+          printf '\n# Rust Crate Third-Party Licenses\n\n' >> THIRD_PARTY_NOTICES.txt
+          cargo deny list --layout crate >> THIRD_PARTY_NOTICES.txt
 
       - name: Set build provenance
         shell: bash
@@ -288,7 +292,9 @@ jobs:
           tool: cargo-deny
 
       - name: Generate THIRD_PARTY_NOTICES.txt
-        run: cargo deny list --layout crate > THIRD_PARTY_NOTICES.txt
+        run: |
+          printf '\n# Rust Crate Third-Party Licenses\n\n' >> THIRD_PARTY_NOTICES.txt
+          cargo deny list --layout crate >> THIRD_PARTY_NOTICES.txt
 
       - name: Source build timestamp
         id: provenance

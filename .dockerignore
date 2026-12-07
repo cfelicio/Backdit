@@ -16,8 +16,9 @@
 **/*.tmp
 **/*.partial.*
 
-# Local data
-/data
+# Local runtime data (keep tracked offline IP-to-ASN table for rust-builder)
+/data/*
+!/data/ip2asn.bin.zst
 
 # Misc
 .git
