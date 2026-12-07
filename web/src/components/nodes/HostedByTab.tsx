@@ -81,7 +81,9 @@ export function HostedByTab({ hosts, error, friendPeerIds, nowSeconds, advancedM
                         </thead>
                         <tbody>
                             {hosts.map((h) => {
-                                const banLabel = h.hard_banned_until
+                                const nowSecs = Math.floor(Date.now() / 1000);
+                                const isHardBanned = Boolean(h.hard_banned_until && h.hard_banned_until > nowSecs);
+                                const banLabel = isHardBanned
                                     ? 'Hard'
                                     : h.soft_banned
                                         ? 'Soft'

@@ -40,7 +40,7 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
   const [fatalError, setFatalError] = useState<string | null>(null);
   const mountedRef = useRef(true);
 
-  const maxAttempts = 2;
+  const maxAttempts = 12;
 
   const runStartupSequence = useCallback(async () => {
     setFatalError(null);
@@ -90,7 +90,7 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
           setFatalError(`Unable to connect to Backdit node API: ${norm.message}`);
           return;
         }
-        await new Promise((r) => setTimeout(r, 800));
+        await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
 
@@ -116,7 +116,7 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
           setFatalError(`Node status verification failed: ${norm.message}`);
           return;
         }
-        await new Promise((r) => setTimeout(r, 800));
+        await new Promise((r) => setTimeout(r, 1000));
       }
     }
   }, [maxAttempts, onReady, onNeedsAuth]);

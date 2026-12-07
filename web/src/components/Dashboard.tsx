@@ -423,7 +423,13 @@ export function Dashboard() {
             </span>
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)] mono">
-            {status.ipv6_listening ? 'IPv4 + IPv6' : status.ipv4_listening ? 'IPv4 only' : 'No listeners'}
+            {status.ipv4_listening && status.ipv6_listening
+              ? 'IPv4 + IPv6'
+              : status.ipv6_listening
+                ? 'IPv6'
+                : status.ipv4_listening
+                  ? 'IPv4 only'
+                  : 'No listeners'}
           </div>
         </div>
         <StatCard label="Uptime" value={formatUptime(status.uptime_seconds)} />
@@ -732,7 +738,7 @@ export function Dashboard() {
                   Active Bootstrap Debt
                   <InfoTooltip
                     label="Bootstrap Debt"
-                    text="Temporary unbacked credit granted out of peers' 5% bootstrap pool (capped at 512 MiB per peer) while a new node begins hosting reciprocal shards."
+                    text="Temporary unbacked credit granted out of peers' 5% bootstrap pool (capped at 64 MiB per peer) while a new node begins hosting reciprocal shards."
                   />
                 </dt>
                 <dd className="mono">{formatBytes(status.bootstrap_debt_bytes)}</dd>

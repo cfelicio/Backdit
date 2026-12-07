@@ -228,15 +228,22 @@ pub async fn list_hosted_peers(
         }
     }
 
-    // Optional search filter.
+    // Optional search filter (matches PeerId or AccountId).
     if let Some(ref q) = search {
-        result.retain(|p| p.peer_id.to_lowercase().contains(q));
+        result.retain(|p| {
+            p.peer_id.to_lowercase().contains(q)
+                || p.account_id
+                    .as_deref()
+                    .is_some_and(|a| a.to_lowercase().contains(q))
+        });
     }
 
     // Optional filter.
+    let now_secs = crate::common::time::unix_timestamp().unwrap_or(0);
     match filter.as_str() {
         "all" => {}
-        "banned" => result.retain(|p| p.soft_banned || p.hard_banned_until.is_some()),
+        "banned" => result
+            .retain(|p| p.soft_banned || p.hard_banned_until.is_some_and(|until| until > now_secs)),
         "client" => result.retain(|p| p.risk_level == "Client"),
         "suspect" => result.retain(|p| p.risk_level == "Suspect"),
         "intern" => result.retain(|p| p.risk_level == "Intern"),
@@ -427,9 +434,11 @@ pub async fn list_my_data_hosts(
     }
 
     // Optional filter.
+    let now_secs = crate::common::time::unix_timestamp().unwrap_or(0);
     match filter.as_str() {
         "all" => {}
-        "banned" => result.retain(|p| p.soft_banned || p.hard_banned_until.is_some()),
+        "banned" => result
+            .retain(|p| p.soft_banned || p.hard_banned_until.is_some_and(|until| until > now_secs)),
         "client" => result.retain(|p| p.risk_level == "Client"),
         "suspect" => result.retain(|p| p.risk_level == "Suspect"),
         "intern" => result.retain(|p| p.risk_level == "Intern"),

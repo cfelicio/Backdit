@@ -28,7 +28,12 @@ export function TokenLoginScreen({ initialError, onAuthenticated }: TokenLoginSc
       const status = await authenticateBrowserSession(clean, rememberToken);
       onAuthenticated(status.initialized);
     } catch (err) {
-      setError(normalizeApiError(err).message);
+      const norm = normalizeApiError(err);
+      if (norm.code === 'authentication_required') {
+        setError('Invalid or rejected API token. Verify the value from your api_token or init_token file and try again.');
+      } else {
+        setError(norm.message);
+      }
     } finally {
       setSubmitting(false);
     }

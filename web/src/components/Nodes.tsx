@@ -168,12 +168,23 @@ export function Nodes() {
     }, [ledgers, nowSeconds]);
 
     const handleBanHostedPeer = async (peerId: string) => {
+        if (
+            typeof window !== 'undefined' &&
+            !window.confirm(
+                `Ban peer ${peerId}? This adds the peer to config.toml banned_peers and rejects future connections.`
+            )
+        ) {
+            return;
+        }
         setBanActionError(null);
         setBanInFlightPeerId(peerId);
         try {
-            await api.banHostedPeer(peerId, {
+            const res = await api.banHostedPeer(peerId, {
                 delete_shards: true,
             });
+            if (res?.message) {
+                setBanActionError(res.message);
+            }
             setRefreshNonce((n) => n + 1);
         } catch (e) {
             const msg = e instanceof Error ? e.message : 'Ban failed';
@@ -298,7 +309,7 @@ export function Nodes() {
                                 BOOTSTRAP DEBT
                                 <InfoTooltip
                                     label="Bootstrap Debt"
-                                    text="Temporary unbacked shard allowance from peers' 5% bootstrap pool (capped at 512 MiB per peer) until mutual hosting catches up."
+                                    text="Temporary unbacked shard allowance from peers' 5% bootstrap pool (capped at 64 MiB per peer) until mutual hosting catches up."
                                 />
                             </div>
                             <div className="mt-1.5 text-xl mono font-semibold text-[var(--text-primary)]">
@@ -430,7 +441,6 @@ export function Nodes() {
                                     title="Filter"
                                 >
                                     <option value="all">All</option>
-                                    <option value="client">Peer Client</option>
                                     <option value="banned">Banned</option>
                                     <option value="suspect">Degraded</option>
                                     <option value="intern">New Host</option>
@@ -507,7 +517,6 @@ export function Nodes() {
                                     title="Filter"
                                 >
                                     <option value="all">All</option>
-                                    <option value="client">Peer Client</option>
                                     <option value="banned">Banned</option>
                                     <option value="suspect">Degraded</option>
                                     <option value="intern">New Host</option>

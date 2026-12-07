@@ -211,7 +211,7 @@ export function Metrics() {
             <MetricBox
               label="Net Earn / Burn Rate"
               value={netRateLabel}
-              sub={`Hosting ${formatBytes(metrics.hosted_bytes)} for peers vs. ${formatBytes(metrics.stored_bytes)} raw shards (${status?.files_count ?? 0} files)`}
+              sub={`Hosting ${formatBytes(metrics.hosted_bytes)} for peers vs. ${formatBytes(metrics.stored_bytes)} logical backups (${status?.files_count ?? 0} files)`}
               tone={netRate >= 0 ? 'good' : 'warn'}
               tooltip="Live balance delta per hour. To stay positive after 1.75x RS (8+6) overhead, keep Offered Quota around 2.2-2.5x your backed-up data."
             />
@@ -239,7 +239,7 @@ export function Metrics() {
                 Bootstrap Debt Pool
                 <InfoTooltip
                   label="Bootstrap Debt Pool"
-                  text="Share of your usable quota (5% default pool) reserved to front shards for newcomer peers while they earn credit, capped at 512 MiB debt per peer."
+                  text="Share of your usable quota (5% default pool) reserved to front shards for newcomer peers while they earn credit, capped at 64 MiB debt per peer."
                 />
               </span>
               <span className="mono text-[var(--text-primary)]">

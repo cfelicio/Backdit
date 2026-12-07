@@ -14,6 +14,7 @@ interface FolderPickerModalProps {
   initialPath?: string;
   includeFiles?: boolean;
   confirmLabel?: string;
+  footerExtra?: React.ReactNode;
   onSelect: (path: string) => void;
   onClose: () => void;
 }
@@ -24,6 +25,7 @@ export function FolderPickerModal({
   initialPath,
   includeFiles = false,
   confirmLabel,
+  footerExtra,
   onSelect,
   onClose,
 }: FolderPickerModalProps) {
@@ -197,6 +199,8 @@ export function FolderPickerModal({
             })
           )}
         </div>
+
+        {footerExtra && <div className="pt-1">{footerExtra}</div>}
 
         <div className="flex justify-end gap-2 pt-1">
           <button type="button" onClick={onClose} className="btn btn-secondary text-xs">

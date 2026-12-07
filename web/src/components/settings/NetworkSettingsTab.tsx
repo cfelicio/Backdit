@@ -189,7 +189,7 @@ export function NetworkSettingsTab({
                         aria-label="Allow Degraded Public Uploads (Alpha)"
                     />
                 </div>
-                <p className="text-xs text-amber-200/90">
+                <p className="text-xs text-[var(--text-secondary)]">
                     Alpha convenience while the public mesh grows past 14 nodes: maximizes distinct hosts and subnets first, then wraps round-robin across available eligible peers and rebalances in the background as new peers join. Disable for strict 14-host fault isolation.
                 </p>
             </div>

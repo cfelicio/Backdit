@@ -172,7 +172,7 @@ export function GeneralSettingsTab({
                                 <span>Bootstrap Pool (% of Usable Quota, 0% - 50%)</span>
                                 <InfoTooltip
                                     label="Bootstrap Debt Pool"
-                                    text="Fraction of your usable quota (5% default) lent temporarily to new peers before they host shards back, subject to the 512 MiB per-peer debt cap."
+                                    text="Fraction of your usable quota (5% default) lent temporarily to new peers before they host shards back, subject to the 64 MiB per-peer debt cap."
                                 />
                                 {poolLocked && <span className="badge badge-warning">Managed by Docker / env</span>}
                             </label>
@@ -199,7 +199,7 @@ export function GeneralSettingsTab({
                                 </span>
                             </div>
                             <p className="text-xs text-muted mt-2">
-                                Per-peer cap: {formatBytes(config?.storage.max_bootstrap_debt_bytes ?? 512 * 1024 * 1024)}. Requires restart.
+                                Per-peer cap: {formatBytes(config?.storage.max_bootstrap_debt_bytes ?? 64 * 1024 * 1024)}. Requires restart.
                             </p>
                         </div>
                     )}
@@ -252,11 +252,20 @@ export function GeneralSettingsTab({
                             </div>
                         )}
                     </div>
-                ) : (
+                ) : config?.is_container ? (
                     <div className="card">
                         <div className="card-title mb-2">RUNTIME MODE</div>
                         <p className="text-xs text-[var(--text-secondary)]">
-                            Running in <strong>Container / Headless Web UI</strong> mode. Container lifecycle and autostart (`restart: unless-stopped`) are managed on your host.
+                            Running in <strong>Container / Headless Web UI</strong> mode. Container lifecycle and autostart (<code className="mono">restart: unless-stopped</code>) are managed on your host.
+                        </p>
+                    </div>
+                ) : (
+                    <div className="card">
+                        <div className="card-title mb-2">START ON BOOT</div>
+                        <p className="text-xs text-[var(--text-secondary)]">
+                            {autostartLoading
+                                ? 'Checking system autostart availability…'
+                                : 'Automatic login startup is unavailable in this environment.'}
                         </p>
                     </div>
                 )}
@@ -272,7 +281,7 @@ export function GeneralSettingsTab({
                                 value={logLevel}
                                 disabled={logLocked}
                                 onChange={(e) => setLogLevel(e.target.value)}
-                                className="input input-mono disabled:opacity-60"
+                                className="input input-mono disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
                                 aria-label="Daemon log level"
                             >
                                 <option value="">default (info)</option>
@@ -324,9 +333,23 @@ export function GeneralSettingsTab({
                 </div>
             </div>
 
-            {/* Advanced Mode Controls: Recovery Index Sync + Session Security */}
-            {advancedMode && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Session Security (always visible) & Advanced Recovery Index Sync */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="card space-y-3">
+                    <div className="card-title">SESSION SECURITY</div>
+                    <p className="text-xs text-[var(--text-secondary)]">
+                        Clear the active browser session token from this tab or local browser storage and return to the login prompt.
+                    </p>
+                    <button
+                        type="button"
+                        onClick={handleSignOut}
+                        className="btn btn-secondary text-xs"
+                    >
+                        Lock / Sign Out
+                    </button>
+                </div>
+
+                {advancedMode && (
                     <div className="card space-y-3">
                         <div className="card-title">RECOVERY INDEX SYNC</div>
                         <p className="text-xs text-[var(--text-secondary)]">
@@ -346,22 +369,8 @@ export function GeneralSettingsTab({
                             </p>
                         )}
                     </div>
-
-                    <div className="card space-y-3">
-                        <div className="card-title">SESSION SECURITY</div>
-                        <p className="text-xs text-[var(--text-secondary)]">
-                            Clear the active browser session token from this tab or local browser storage and return to the login prompt.
-                        </p>
-                        <button
-                            type="button"
-                            onClick={handleSignOut}
-                            className="btn btn-secondary text-xs"
-                        >
-                            Lock / Sign Out
-                        </button>
-                    </div>
-                </div>
-            )}
+                )}
+            </div>
         </div>
     );
 }

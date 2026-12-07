@@ -430,7 +430,7 @@ export function InitWizard({ onComplete, onChangeToken }: InitWizardProps) {
     }
 
     if (step === 4) {
-      if (enableAutoStart && capabilities.canManageAutostart && autostartSupported) {
+      if (enableAutoStart && capabilities.canManageAutostart && autostartSupported && autoStartStatus !== 'error') {
         try {
           await api.setAutostart(true);
           setAutoStartStatus('success');
@@ -439,6 +439,7 @@ export function InitWizard({ onComplete, onChangeToken }: InitWizardProps) {
           const errorMsg = err instanceof Error ? err.message : String(err);
           setAutoStartStatus('error');
           setAutoStartError(errorMsg);
+          return;
         }
       }
       onComplete();
@@ -698,7 +699,7 @@ export function InitWizard({ onComplete, onChangeToken }: InitWizardProps) {
                     <div className="min-w-0 flex-1">
                       <span className="text-sm font-medium block">Start Backdit automatically on login</span>
                       <span className="text-xs text-[var(--text-secondary)] block mt-0.5">
-                        Starts silently when you sign in (visible in Task Manager -&gt; Startup Apps). For unattended server boot without signing in, run <code className="mono">backdit service install</code> as Administrator.
+                        Starts silently when you sign in (visible in Task Manager -&gt; Startup Apps, or via <code className="mono">backdit autostart enable</code>). On Linux/macOS servers, you can also run <code className="mono">backdit service install</code>.
                       </span>
                       {autostartExecutablePath && (
                         <span className="text-[11px] text-[var(--text-muted)] mono break-all block mt-1">

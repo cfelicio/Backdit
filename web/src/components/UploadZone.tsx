@@ -121,7 +121,7 @@ export function UploadZone({ onUploadComplete }: UploadZoneProps) {
             <span className="inline-flex align-middle ml-1">
               <InfoTooltip
                 label="Immediate upload capacity"
-                text="Polled every 10s from live connected peers, 512 MiB open trial pools, and earned bilateral GiB-hour credit across the 14-host RS (8+6) requirement."
+                text="Polled every 10s from live connected peers, 64 MiB open trial pools, and earned bilateral GiB-hour credit across the 14-host RS (8+6) requirement."
               />
             </span>
           </p>

@@ -1,7 +1,7 @@
-# Backdit Threat Model (`v0.1.15`)
+# Backdit Threat Model (`v0.1.19`)
 
 > [!WARNING]
-> Backdit `v0.1.15` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
+> Backdit `v0.1.19` is **early alpha, unaudited software**. This threat model documents the implemented cryptographic and runtime boundaries in `src/` along with their known limits.
 
 ---
 
@@ -61,11 +61,11 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 
 ---
 
-## 4. Known Limits & Residual Risks (`v0.1.18`)
+## 4. Known Limits & Residual Risks (`v0.1.19`)
 
 1. **Unaudited Cryptography & Codebase:** No external security audit has been performed yet.
 2. **Cold-Recovery Rollback & Eclipse Limits:**
-   - `discover_recovery_capsule` polls up to `32` DHT providers and selects the highest `(sequence, created_at)` Ed25519-signed capsule header, surfacing `confirming_hosts` for operator inspection.
+   - `discover_recovery_capsule` polls up to `64` DHT providers and selects the highest `(sequence, created_at)` Ed25519-signed capsule header, surfacing `confirming_hosts` for operator inspection.
    - Without an out-of-band floor, if an attacker eclipses **all** reachable DHT providers for a clean machine and withholds the newest capsule while serving an older signed capsule (`seq_old < seq_new`), the clean machine cannot distinguish withholding from propagation lag.
    - **Mitigation (`v0.1.18`):** Every published `RecoveryRootCapsule` header (`261` bytes) is cryptographically chained via `prev_sequence` and `prev_capsule_hash` (canonical SHA-256 of the predecessor signed header). Periodically record an offline checkpoint with `backdit recovery checkpoint` (`bkdt-ckpt-v1:<account_prefix>:<sequence>:<capsule_hash>`) and pass `--checkpoint <STRING>` (and/or `--min-sequence <u64>`) to `backdit recovery restore` to fail closed on rollbacks, genesis resets, or single-step forks, or keep an offline `backdit recovery export` copy.
 3. **Bilateral Accounting Clock & Local DB Trust:**
@@ -84,7 +84,7 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 | Threat | Protection in `v0.1.18` | Residual Limit |
 | --- | --- | --- |
 | **Curious or malicious storage host reading user files** | Client-side `Zstd` + `XChaCha20-Poly1305` (`file_root`) with unique per-stripe nonces; encrypted `PackIndex`. | Host still sees approximate shard byte size and timing; use Restic/Borg/Kopia for uniform/extra wrapping. |
-| **Malicious uploader pushing unencrypted/abusive bytes to host disk** | Host-side Proof-of-Possession + RFC 9180 HPKE sealing in `LockedBuffer` RAM before disk write (`BKDTSEAL`); reachability-gated per-subnet `64 MiB` starter cap (`v0.1.6` `/backdit/1.2.0` & `/backdit/placement-stream/1.2.0`), Intern `-25` instant SoftBan + prepaid credit slash + unconditional ban eviction, `4`-account / `1%` (`32-512 MiB`) unbacked capsule cap, `256`-object / `64 KiB` dust cap, and `PeerRpcRateLimiter`. | Multi-subnet rented botnets and ASN diversity remain open for `v0.2.0`; use `friends_only` to restrict uploaders completely. |
+| **Malicious uploader pushing unencrypted/abusive bytes to host disk** | Host-side Proof-of-Possession + RFC 9180 HPKE sealing in `LockedBuffer` RAM before disk write (`BKDTSEAL`); reachability-gated per-subnet `64 MiB` starter cap (`v0.1.6` `/backdit/1.2.0` & `/backdit/placement-stream/1.2.0`), offline IP-to-ASN `<= 2` diversity, Intern `-25` instant SoftBan + prepaid credit slash + unconditional ban eviction, `4`-account / `1%` (`32-512 MiB`) unbacked capsule cap, `256`-object / `64 KiB` dust cap, and `PeerRpcRateLimiter`. | Multi-ASN rented botnets across many independent cloud providers remain open for `v0.2.0`; use `friends_only` to restrict uploaders completely. |
 | **Host silently discarding shards (lazy storage)** | Periodic `PlacementStreams` Merkle Proof-of-Storage (`64 KiB` block bytes + sibling proofs) + bounded full fetches (`-10` penalty + repair). | Transiently offline hosts are given `24h` (`Healthy`) grace before repair. |
 | **Local path leakage to P2P swarm** | `TABLE_LOCAL_SOURCES` is strictly local to `redb` and excluded from Recovery Capsules. | Local machine compromise exposes `metadata.redb` unless disk is encrypted (BitLocker/LUKS). |
 | **`download-local` overwriting Backdit config/keys** | Canonical prefix check blocks `data_dir`, `chunks_dir`, and config dir (`403 Forbidden`), plus `..` and overwrite guards. | Can still overwrite non-Backdit files if `overwrite = true` is explicitly passed. |

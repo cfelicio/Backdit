@@ -98,6 +98,10 @@ export function TransferProvider({ children }: { children: ReactNode }) {
   const [history, setHistory] = useState<TransferItem[]>(() => loadHistory());
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
 
+  useEffect(() => {
+    saveHistory(history);
+  }, [history]);
+
   // Rolling 3-5s EMA rate tracker per transfer ID
   const speedMapRef = useRef<Map<string, EmaSpeedState>>(new Map());
 
@@ -194,18 +198,34 @@ export function TransferProvider({ children }: { children: ReactNode }) {
           destination: existing?.destination,
         };
         next.set(fileId, item);
-        if (status === 'completed' || status === 'failed') {
-          setHistory((prevHist) => {
-            const updated = [item, ...prevHist.filter((h) => h.id !== item.id)].slice(
-              0,
-              MAX_HISTORY
-            );
-            saveHistory(updated);
-            return updated;
-          });
-        }
         return next;
       });
+      if (status === 'completed' || status === 'failed') {
+        const size = totalBytes > 0 ? totalBytes : bytesReceived;
+        const pct = status === 'completed' ? 100 : calculatePercent(bytesReceived, size);
+        const completedItem: TransferItem = {
+          id: `dl-${fileId}`,
+          file_id: fileId,
+          direction: 'download',
+          status,
+          file_name: 'Download',
+          file_size: size,
+          bytes_transferred: status === 'completed' ? size : bytesReceived,
+          percent_complete: pct,
+          eta_seconds: null,
+          speed_bps: 0,
+          started_at: Date.now(),
+          completed_at: Date.now(),
+          error: status === 'failed' ? (error ?? 'Download failed') : null,
+          has_retained_source: false,
+        };
+        setHistory((prevHist) =>
+          [completedItem, ...prevHist.filter((h) => h.id !== completedItem.id)].slice(
+            0,
+            MAX_HISTORY
+          )
+        );
+      }
     },
     [applyEmaRate]
   );
@@ -277,16 +297,28 @@ export function TransferProvider({ children }: { children: ReactNode }) {
             stageLabel !== undefined ? stageLabel : (existing?.stage_label ?? null),
         };
         next.set(id, item);
-
-        if (status === 'completed' || status === 'failed') {
-          setHistory((prevHist) => {
-            const updated = [item, ...prevHist.filter((h) => h.id !== id)].slice(0, MAX_HISTORY);
-            saveHistory(updated);
-            return updated;
-          });
-        }
         return next;
       });
+      if (status === 'completed' || status === 'failed') {
+        const completedItem: TransferItem = {
+          id,
+          file_id: fileId ?? null,
+          direction: 'upload',
+          status,
+          file_name: 'Upload',
+          file_size: bytesTransferred,
+          bytes_transferred: bytesTransferred,
+          percent_complete: status === 'completed' ? 100 : percent,
+          eta_seconds: null,
+          speed_bps: 0,
+          started_at: Date.now(),
+          completed_at: Date.now(),
+          error: status === 'failed' ? (error ?? 'Upload failed') : null,
+          has_retained_source: false,
+          stage_label: stageLabel ?? null,
+        };
+        setHistory((prevHist) => [completedItem, ...prevHist.filter((h) => h.id !== id)].slice(0, MAX_HISTORY));
+      }
     },
     [applyEmaRate]
   );

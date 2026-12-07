@@ -565,6 +565,17 @@ export function FileManager() {
                 title={restoreTarget ? `Restore "${restoreTarget.name}" to Local Folder` : 'Select Destination Folder'}
                 includeFiles={false}
                 confirmLabel={restoreOverwrite ? 'Restore (Overwrite Allowed)' : 'Restore Here'}
+                footerExtra={
+                    <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none">
+                        <input
+                            type="checkbox"
+                            className="checkbox"
+                            checked={restoreOverwrite}
+                            onChange={(e) => setRestoreOverwrite(e.target.checked)}
+                        />
+                        <span>Allow overwriting an existing file with the same name in this folder</span>
+                    </label>
+                }
                 onSelect={(dir) => void handleRestoreToLocalDir(dir)}
                 onClose={() => setRestorePickerOpen(false)}
             />

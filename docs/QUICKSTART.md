@@ -1,4 +1,4 @@
-# Backdit Quickstart & Backup Workflows (`v0.1.15`)
+# Backdit Quickstart & Backup Workflows (`v0.1.19`)
 
 Backdit is a single self-contained binary with an embedded Web UI.
 
@@ -86,7 +86,7 @@ Verified CLI commands (`src/cli/mod.rs`):
 - `backdit file delete <file_id>`: Delete a file and destroy remote shards.
 - **Listing File IDs from scripts:** Query `GET /api/v1/files` with your `api_token`:
   ```bash
-  TOKEN=$(cat ~/.backdit/api_token)
+  TOKEN=$(cat ~/.config/backdit/api_token)
   curl -sS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9011/api/v1/files | jq '.files[] | {id, name, size_bytes, health_status}'
   ```
 
@@ -213,11 +213,11 @@ If your machine or drive fails completely, you can recover your backed-up files 
 - **Liveness probe (unauthenticated, zero secrets):**
   ```bash
   curl -s http://127.0.0.1:9011/healthz
-  # {"profile":"desktop","status":"ok","version":"0.1.15"}
+  # {"profile":"desktop","status":"ok","version":"0.1.19"}
   ```
 - **Prometheus metrics (Bearer-authenticated by default):**
   ```bash
-  TOKEN=$(cat ~/.backdit/api_token)
+  TOKEN=$(cat ~/.config/backdit/api_token)
   curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9011/metrics/prometheus
   ```
   Set `BACKDIT_PUBLIC_PROMETHEUS=true` only if a trusted local Prometheus scraper needs unauthenticated access to `/metrics/prometheus` on loopback/private network.
