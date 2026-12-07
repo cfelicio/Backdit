@@ -310,7 +310,7 @@ async fn distribute_shards_fails_over_on_insufficient_credit_and_aborts_stale_jo
                 NetworkCommand::ObservedPeerEndpointsBatch { peers, response } => {
                     let mut map = HashMap::new();
                     for (idx, p) in peers.into_iter().enumerate() {
-                        map.insert(p, vec![format!("/ip4/8.{}.10.1/tcp/9010", idx + 1)]);
+                        map.insert(p, vec![format!("/ip4/10.{}.10.1/tcp/9010", idx + 1)]);
                     }
                     let _ = response.send(map);
                 }

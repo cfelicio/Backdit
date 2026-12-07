@@ -28,7 +28,7 @@ fn test_identity(seed: u8, now: u64) -> IdentityBundle {
 
 #[test]
 fn schema_v3_rejects_old_schema_v2_database_with_alpha_reset_message() {
-    assert_eq!(METADATA_SCHEMA_VERSION, 3);
+    assert_eq!(METADATA_SCHEMA_VERSION, 4);
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("metadata.redb");
 
@@ -55,14 +55,14 @@ fn schema_v3_rejects_old_schema_v2_database_with_alpha_reset_message() {
         "expected UnsupportedSchema error, got: {err:?}"
     );
     assert!(
-        msg.contains("v0.1.6") && msg.contains("expected schema 3") && msg.contains("Some(2)"),
-        "expected actionable v0.1.6 alpha-reset message, got: {msg}"
+        msg.contains("v0.1.18") && msg.contains("expected schema 4") && msg.contains("Some(2)"),
+        "expected actionable v0.1.18 alpha-reset message, got: {msg}"
     );
 }
 
 #[test]
 fn capsule_header_binds_221_bytes_locator_and_subtype() {
-    assert_eq!(HEADER_SIZE, 221);
+    assert_eq!(HEADER_SIZE, 261);
     let now = 1_750_000_000;
     let owner = test_identity(11, now);
     let other = test_identity(22, now);
@@ -76,14 +76,14 @@ fn capsule_header_binds_221_bytes_locator_and_subtype() {
         host_directory: vec![],
         segments: vec![],
     };
-    let root_cap = seal_root_capsule(&body, owner.account(), 42).unwrap();
+    let root_cap = seal_root_capsule(&body, owner.account(), 42, 0, [0u8; 32]).unwrap();
     assert_eq!(root_cap.header.subtype, CAPSULE_SUBTYPE_ROOT);
     assert_eq!(
         root_cap.header.locator,
         compute_capsule_locator(owner.account())
     );
     let encoded = root_cap.header.encode();
-    assert_eq!(encoded.len(), 221);
+    assert_eq!(encoded.len(), 261);
     let decoded = RecoveryCapsuleHeader::decode(&encoded).unwrap();
     assert_eq!(decoded, root_cap.header);
 

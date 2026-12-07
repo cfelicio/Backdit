@@ -1,25 +1,22 @@
-//! Offline signed-root Recovery Capsule checkpoints for anti-rollback clean-machine restore.
+//! Offline signed-header Recovery Capsule checkpoints for anti-rollback & fork-detecting
+//! clean-machine restore.
 //!
 //! Format: `bkdt-ckpt-v1:<account_id_16_hex>:<sequence>:<capsule_hash_64_hex>`
 //!
 //! - `account_id_16_hex`: First 8 bytes (64 bits / 16 lowercase hex chars) of `AccountId`.
-//! - `sequence`: Strict monotonic `RecoveryRootBody.sequence` (`> 0`).
-//! - `capsule_hash_64_hex`: Domain-separated SHA-256 of the canonical `postcard`-encoded
-//!   `RecoveryRootBody` (`backdit/recovery-checkpoint/v1\0 || postcard(root_body)`), which is
-//!   identically computable from both the publishing node's `LocalRecoveryState.published_root`
-//!   and the restoring node's unsealed `RecoveryRootBody` with zero `metadata.redb` schema change.
-
-use sha2::{Digest, Sha256};
+//! - `sequence`: Strict monotonic `RecoveryCapsuleHeader.sequence` (`> 0`).
+//! - `capsule_hash_64_hex`: Unified canonical 32-byte digest (`RecoveryCapsuleHeader::canonical_hash`,
+//!   i.e., `SHA-256("backdit/recovery-capsule-hash/v1\0" || header.encode())`) shared identically by
+//!   `prev_capsule_hash` chaining and offline `backdit recovery checkpoint`.
 
 use crate::account::AccountId;
 use crate::recovery::RecoveryError;
-use crate::recovery::segment::RecoveryRootBody;
+use crate::recovery::capsule::RecoveryCapsuleHeader;
 
 pub const CHECKPOINT_VERSION_PREFIX: &str = "bkdt-ckpt-v1";
-const CHECKPOINT_HASH_DOMAIN: &[u8] = b"backdit/recovery-checkpoint/v1\0";
 
 /// Compact, human-copyable offline recovery checkpoint pinning a minimum capsule sequence
-/// and canonical root-body digest for clean-machine anti-rollback verification.
+/// and canonical header digest for clean-machine anti-rollback and single-step fork detection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveryCheckpoint {
     pub account_id_prefix: [u8; 8],
@@ -27,35 +24,37 @@ pub struct RecoveryCheckpoint {
     pub capsule_hash: [u8; 32],
 }
 
-/// Computes the canonical domain-separated SHA-256 digest of a `RecoveryRootBody`.
-pub fn compute_root_body_checkpoint_hash(
-    root: &RecoveryRootBody,
-) -> Result<[u8; 32], RecoveryError> {
-    let encoded = postcard::to_allocvec(root)
-        .map_err(|e| RecoveryError::SerializationError(format!("checkpoint encode: {e}")))?;
-    let mut hasher = Sha256::new();
-    hasher.update(CHECKPOINT_HASH_DOMAIN);
-    hasher.update(&encoded);
-    Ok(hasher.finalize().into())
-}
-
 impl RecoveryCheckpoint {
-    /// Derives an offline checkpoint from an account ID and its published `RecoveryRootBody`.
-    pub fn from_root_body(
+    /// Derives an offline checkpoint directly from a signed `RecoveryCapsuleHeader`.
+    pub fn from_header(header: &RecoveryCapsuleHeader) -> Result<Self, RecoveryError> {
+        Self::from_parts(
+            header.owner_account_id,
+            header.sequence,
+            header.canonical_hash(),
+        )
+    }
+
+    /// Builds an offline checkpoint from persisted `(account_id, sequence, canonical_hash)`.
+    pub fn from_parts(
         account_id: AccountId,
-        root: &RecoveryRootBody,
+        sequence: u64,
+        capsule_hash: [u8; 32],
     ) -> Result<Self, RecoveryError> {
-        if root.sequence == 0 {
+        if sequence == 0 {
             return Err(RecoveryError::InvalidBackup(
                 "No Recovery Capsule has been published yet (sequence is 0)".into(),
             ));
         }
+        if capsule_hash == [0u8; 32] {
+            return Err(RecoveryError::InvalidBackup(
+                "Recovery checkpoint capsule hash cannot be all-zero".into(),
+            ));
+        }
         let mut account_id_prefix = [0u8; 8];
         account_id_prefix.copy_from_slice(&account_id.as_bytes()[..8]);
-        let capsule_hash = compute_root_body_checkpoint_hash(root)?;
         Ok(Self {
             account_id_prefix,
-            sequence: root.sequence,
+            sequence,
             capsule_hash,
         })
     }
@@ -118,6 +117,11 @@ impl RecoveryCheckpoint {
         })?;
         let mut capsule_hash = [0u8; 32];
         capsule_hash.copy_from_slice(&hash_bytes);
+        if capsule_hash == [0u8; 32] {
+            return Err(RecoveryError::InvalidBackup(
+                "Invalid recovery checkpoint capsule hash: cannot be all-zero".into(),
+            ));
+        }
 
         Ok(Self {
             account_id_prefix,
@@ -138,17 +142,23 @@ impl RecoveryCheckpoint {
         Ok(())
     }
 
-    /// Verifies that an unsealed `RecoveryRootBody` satisfies the checkpoint floor and,
-    /// when `root.sequence == self.sequence`, matches the exact committed `capsule_hash`.
-    pub fn verify_restored_root(&self, root: &RecoveryRootBody) -> Result<(), RecoveryError> {
-        if root.sequence < self.sequence {
+    /// Verifies that a discovered signed `RecoveryCapsuleHeader` satisfies the checkpoint floor,
+    /// matches `capsule_hash` at `sequence == self.sequence`, rejects genesis resets when
+    /// `sequence > self.sequence`, and verifies exact single-step chaining when
+    /// `prev_sequence == self.sequence`.
+    pub fn verify_restored_header(
+        &self,
+        header: &RecoveryCapsuleHeader,
+    ) -> Result<(), RecoveryError> {
+        self.verify_account(header.owner_account_id)?;
+        if header.sequence < self.sequence {
             return Err(RecoveryError::StaleSequence(format!(
                 "Discovered capsule sequence {} is older than offline checkpoint sequence {}",
-                root.sequence, self.sequence
+                header.sequence, self.sequence
             )));
         }
-        if root.sequence == self.sequence {
-            let actual_hash = compute_root_body_checkpoint_hash(root)?;
+        if header.sequence == self.sequence {
+            let actual_hash = header.canonical_hash();
             if actual_hash != self.capsule_hash {
                 return Err(RecoveryError::InvalidBackup(format!(
                     "Conflicting capsule equivocation at checkpoint sequence {}: expected hash {}, got {}",
@@ -157,6 +167,24 @@ impl RecoveryCheckpoint {
                     hex::encode(actual_hash),
                 )));
             }
+            return Ok(());
+        }
+
+        // header.sequence > self.sequence
+        if header.prev_sequence == 0 {
+            return Err(RecoveryError::InvalidBackup(format!(
+                "Refusing genesis capsule reset (prev_sequence == 0) at sequence {} after existing checkpoint sequence {}",
+                header.sequence, self.sequence
+            )));
+        }
+        if header.prev_sequence == self.sequence && header.prev_capsule_hash != self.capsule_hash {
+            return Err(RecoveryError::InvalidBackup(format!(
+                "Single-step fork detected at sequence {} (prev_sequence == {}): expected prev_capsule_hash {}, got {}",
+                header.sequence,
+                self.sequence,
+                hex::encode(self.capsule_hash),
+                hex::encode(header.prev_capsule_hash),
+            )));
         }
         Ok(())
     }
@@ -165,65 +193,115 @@ impl RecoveryCheckpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recovery::segment::RecoveryRootBody;
+    use crate::account::AccountKeys;
+    use crate::recovery::capsule::{
+        CAPSULE_MAGIC, CAPSULE_SUBTYPE_ROOT, CAPSULE_VERSION, compute_capsule_locator,
+    };
 
-    fn test_account(seed: u8) -> AccountId {
-        let pk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
-            .verifying_key()
-            .to_bytes();
-        AccountId::from_public_key(pk).unwrap()
+    fn test_keys(seed: u8) -> AccountKeys {
+        let mnemonic = bip39::Mnemonic::from_entropy(&[seed; 32]).unwrap();
+        AccountKeys::from_mnemonic(&mnemonic).unwrap()
     }
 
-    fn sample_root(account_id: AccountId, sequence: u64, timestamp: u64) -> RecoveryRootBody {
-        RecoveryRootBody {
-            format_version: 1,
-            account_id,
+    fn signed_header(
+        account: &AccountKeys,
+        sequence: u64,
+        created_at: u64,
+        prev_sequence: u64,
+        prev_capsule_hash: [u8; 32],
+        ct_hash_byte: u8,
+    ) -> RecoveryCapsuleHeader {
+        let mut h = RecoveryCapsuleHeader {
+            magic: CAPSULE_MAGIC,
+            version: CAPSULE_VERSION,
+            subtype: CAPSULE_SUBTYPE_ROOT,
+            owner_account_id: account.account_id(),
+            locator: compute_capsule_locator(account),
             sequence,
-            timestamp,
-            segments: Vec::new(),
-            host_directory: Vec::new(),
-        }
+            created_at,
+            prev_sequence,
+            prev_capsule_hash,
+            nonce: [7u8; 24],
+            ciphertext_len: 128,
+            ciphertext_hash: [ct_hash_byte; 32],
+            signature: [0u8; 64],
+        };
+        let sig = account.sign(&h.signing_message()).unwrap();
+        h.signature.copy_from_slice(&sig);
+        h
     }
 
     #[test]
-    fn checkpoint_roundtrip_and_verification_rules() {
-        let acct = test_account(0xAB);
-        let other_acct = test_account(0xCD);
+    fn checkpoint_roundtrip_and_chain_verification_rules() {
+        let acct = test_keys(0x11);
+        let other = test_keys(0x22);
 
         // sequence == 0 is rejected cleanly.
-        assert!(RecoveryCheckpoint::from_root_body(acct, &sample_root(acct, 0, 100)).is_err());
+        assert!(RecoveryCheckpoint::from_parts(acct.account_id(), 0, [1u8; 32]).is_err());
 
-        let root_v10 = sample_root(acct, 10, 1_750_000_000);
-        let ckpt = RecoveryCheckpoint::from_root_body(acct, &root_v10).unwrap();
+        let h1 = signed_header(&acct, 1_750_000_000_000, 1_750_000_000, 0, [0u8; 32], 1);
+        let ckpt = RecoveryCheckpoint::from_header(&h1).unwrap();
         let encoded = ckpt.encode();
-        let expected_prefix = format!("bkdt-ckpt-v1:{}:10:", hex::encode(&acct.as_bytes()[..8]));
+        let expected_prefix = format!(
+            "bkdt-ckpt-v1:{}:1750000000000:",
+            hex::encode(&acct.account_id().as_bytes()[..8])
+        );
         assert!(encoded.starts_with(&expected_prefix));
 
         let parsed = RecoveryCheckpoint::parse(&encoded).unwrap();
         assert_eq!(parsed, ckpt);
 
         // Account validation fails fast on mismatch.
-        assert!(parsed.verify_account(acct).is_ok());
-        assert!(parsed.verify_account(other_acct).is_err());
+        assert!(parsed.verify_account(acct.account_id()).is_ok());
+        assert!(parsed.verify_account(other.account_id()).is_err());
 
-        // Equal sequence + matching hash passes.
-        assert!(parsed.verify_restored_root(&root_v10).is_ok());
+        // 1. Exact match at seq == checkpoint.sequence passes.
+        assert!(parsed.verify_restored_header(&h1).is_ok());
 
-        // Strictly newer sequence passes.
-        let root_v11 = sample_root(acct, 11, 1_750_000_100);
-        assert!(parsed.verify_restored_root(&root_v11).is_ok());
-
-        // Rollback (older sequence) is rejected.
-        let root_v9 = sample_root(acct, 9, 1_749_999_900);
+        // 2. Conflicting same-sequence equivocation is rejected.
+        let h1_fork = signed_header(&acct, 1_750_000_000_000, 1_750_000_000, 0, [0u8; 32], 2);
         assert!(matches!(
-            parsed.verify_restored_root(&root_v9),
+            parsed.verify_restored_header(&h1_fork),
+            Err(RecoveryError::InvalidBackup(_))
+        ));
+
+        // 3. Rollback (older sequence) is rejected.
+        let h0 = signed_header(&acct, 1_749_999_999_000, 1_749_999_999, 0, [0u8; 32], 3);
+        assert!(matches!(
+            parsed.verify_restored_header(&h0),
             Err(RecoveryError::StaleSequence(_))
         ));
 
-        // Same-sequence equivocation (different body/timestamp -> different hash) is rejected.
-        let conflicting_v10 = sample_root(acct, 10, 1_750_000_999);
+        // 4. Valid single-step chain successor (prev_sequence == checkpoint.sequence, matching hash) passes.
+        let h2_valid = signed_header(
+            &acct,
+            1_750_000_005_000,
+            1_750_000_005,
+            h1.sequence,
+            h1.canonical_hash(),
+            4,
+        );
+        assert!(parsed.verify_restored_header(&h2_valid).is_ok());
+
+        // 5. Single-step fork (prev_sequence == checkpoint.sequence, mismatched prev_capsule_hash) is rejected.
+        let h2_fork = signed_header(
+            &acct,
+            1_750_000_005_000,
+            1_750_000_005,
+            h1.sequence,
+            [0xEE; 32],
+            5,
+        );
         assert!(matches!(
-            parsed.verify_restored_root(&conflicting_v10),
+            parsed.verify_restored_header(&h2_fork),
+            Err(RecoveryError::InvalidBackup(_))
+        ));
+
+        // 6. Genesis reset (seq > checkpoint.sequence && prev_sequence == 0) is rejected.
+        let h2_genesis_reset =
+            signed_header(&acct, 1_750_000_005_000, 1_750_000_005, 0, [0u8; 32], 6);
+        assert!(matches!(
+            parsed.verify_restored_header(&h2_genesis_reset),
             Err(RecoveryError::InvalidBackup(_))
         ));
     }
@@ -233,12 +311,19 @@ mod tests {
         assert!(RecoveryCheckpoint::parse("bad").is_err());
         assert!(RecoveryCheckpoint::parse("bkdt-ckpt-v2:abababababababab:10:00").is_err());
         assert!(
-            RecoveryCheckpoint::parse(&format!("bkdt-ckpt-v1:abab:10:{}", "00".repeat(32)))
+            RecoveryCheckpoint::parse(&format!("bkdt-ckpt-v1:abab:10:{}", "11".repeat(32)))
                 .is_err()
         );
         assert!(
             RecoveryCheckpoint::parse(&format!(
                 "bkdt-ckpt-v1:abababababababab:0:{}",
+                "11".repeat(32)
+            ))
+            .is_err()
+        );
+        assert!(
+            RecoveryCheckpoint::parse(&format!(
+                "bkdt-ckpt-v1:abababababababab:10:{}",
                 "00".repeat(32)
             ))
             .is_err()

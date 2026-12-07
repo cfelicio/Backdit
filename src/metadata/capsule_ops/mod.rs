@@ -139,6 +139,9 @@ pub struct LocalRecoveryState {
     /// Exact Phase D segment byte totals currently reconciled into `TABLE_BILATERAL_LEDGER`.
     pub accounted_segment_bytes_by_host: HashMap<AccountId, u64>,
     pub last_published_sequence: u64,
+    /// Canonical SHA-256 digest (`RecoveryCapsuleHeader::canonical_hash`) of the latest
+    /// published or restored Recovery Capsule header for `prev_capsule_hash` chaining.
+    pub last_published_capsule_hash: Option<[u8; 32]>,
 }
 
 pub(super) fn encode_local_recovery_state(

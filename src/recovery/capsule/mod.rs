@@ -48,8 +48,12 @@ pub const MAX_CAPSULE_CIPHERTEXT_BYTES: usize = 1024 * 1024;
 /// Maximum allowed serialized plaintext size for a Recovery Capsule (32 MiB).
 pub const MAX_CAPSULE_PLAINTEXT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Fixed byte size of the pre-body authenticated header (221 bytes).
-pub const HEADER_SIZE: usize = 8 + 4 + 1 + 32 + 32 + 8 + 8 + 24 + 8 + 32 + 64;
+/// Domain separation tag for canonical Recovery Capsule header digests (`prev_capsule_hash`
+/// and offline `backdit recovery checkpoint`).
+pub const CAPSULE_HASH_DOMAIN: &[u8] = b"backdit/recovery-capsule-hash/v1\0";
+
+/// Fixed byte size of the pre-body authenticated header (261 bytes).
+pub const HEADER_SIZE: usize = 8 + 4 + 1 + 32 + 32 + 8 + 8 + 8 + 32 + 24 + 8 + 32 + 64;
 
 /// Capsule subtype discriminator for monolithic offline exports.
 pub const CAPSULE_SUBTYPE_MONOLITHIC: u8 = 0;
@@ -59,8 +63,9 @@ pub const CAPSULE_SUBTYPE_ROOT: u8 = 1;
 
 /// Fixed-size authenticated Recovery Capsule header.
 ///
-/// Enables zero-copy, 221-byte authentication of owner identity, DHT locator,
-/// capsule subtype, and ciphertext digest before buffering up to 1 MiB of encrypted body.
+/// Enables zero-copy, 261-byte authentication of owner identity, DHT locator,
+/// capsule subtype, predecessor hash-chain link (`prev_sequence`, `prev_capsule_hash`),
+/// and ciphertext digest before buffering up to 1 MiB of encrypted body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryCapsuleHeader {
     pub magic: [u8; 8],
@@ -70,6 +75,8 @@ pub struct RecoveryCapsuleHeader {
     pub locator: [u8; 32],
     pub sequence: u64,
     pub created_at: u64,
+    pub prev_sequence: u64,
+    pub prev_capsule_hash: [u8; 32],
     pub nonce: [u8; 24],
     pub ciphertext_len: u64,
     pub ciphertext_hash: [u8; 32],
@@ -134,7 +141,7 @@ impl RecoveryCapsuleHeader {
     /// Generates the transcript bytes signed by the owner's master Ed25519 account key.
     pub fn signing_message(&self) -> Vec<u8> {
         let mut msg = Vec::with_capacity(
-            CAPSULE_HEADER_DOMAIN.len() + 8 + 4 + 1 + 32 + 32 + 8 + 8 + 24 + 8 + 32,
+            CAPSULE_HEADER_DOMAIN.len() + 8 + 4 + 1 + 32 + 32 + 8 + 8 + 8 + 32 + 24 + 8 + 32,
         );
         msg.extend_from_slice(CAPSULE_HEADER_DOMAIN);
         msg.extend_from_slice(&self.magic);
@@ -144,13 +151,26 @@ impl RecoveryCapsuleHeader {
         msg.extend_from_slice(&self.locator);
         msg.extend_from_slice(&self.sequence.to_be_bytes());
         msg.extend_from_slice(&self.created_at.to_be_bytes());
+        msg.extend_from_slice(&self.prev_sequence.to_be_bytes());
+        msg.extend_from_slice(&self.prev_capsule_hash);
         msg.extend_from_slice(&self.nonce);
         msg.extend_from_slice(&self.ciphertext_len.to_be_bytes());
         msg.extend_from_slice(&self.ciphertext_hash);
         msg
     }
 
-    /// Verifies the Ed25519 signature over the pre-body header bytes.
+    /// Computes the canonical 32-byte domain-separated SHA-256 digest of this signed header.
+    /// Shared identically by `prev_capsule_hash` chaining and offline `backdit recovery checkpoint`.
+    pub fn canonical_hash(&self) -> [u8; 32] {
+        use sha2::Digest;
+        let encoded = self.encode();
+        let mut hasher = Sha256::new();
+        hasher.update(CAPSULE_HASH_DOMAIN);
+        hasher.update(encoded);
+        hasher.finalize().into()
+    }
+
+    /// Verifies structural hash-chain invariants and the Ed25519 signature over the header bytes.
     pub fn verify_signature(&self) -> Result<(), RecoveryError> {
         if self.magic != CAPSULE_MAGIC {
             return Err(RecoveryError::InvalidBackup("Invalid capsule magic".into()));
@@ -164,6 +184,27 @@ impl RecoveryCapsuleHeader {
             return Err(RecoveryError::InvalidBackup(
                 "Unsupported capsule subtype".into(),
             ));
+        }
+        if self.prev_sequence == 0 {
+            if self.prev_capsule_hash != [0u8; 32] {
+                return Err(RecoveryError::InvalidBackup(
+                    "Genesis capsule (prev_sequence == 0) must have all-zero prev_capsule_hash"
+                        .into(),
+                ));
+            }
+        } else {
+            if self.prev_sequence >= self.sequence {
+                return Err(RecoveryError::InvalidBackup(format!(
+                    "Non-genesis capsule prev_sequence ({}) must be strictly less than sequence ({})",
+                    self.prev_sequence, self.sequence
+                )));
+            }
+            if self.prev_capsule_hash == [0u8; 32] {
+                return Err(RecoveryError::InvalidBackup(
+                    "Non-genesis capsule (prev_sequence > 0) must have non-zero prev_capsule_hash"
+                        .into(),
+                ));
+            }
         }
         if self.ciphertext_len > MAX_CAPSULE_CIPHERTEXT_BYTES as u64 {
             return Err(RecoveryError::InvalidBackup(
@@ -179,7 +220,7 @@ impl RecoveryCapsuleHeader {
         Ok(())
     }
 
-    /// Serializes the header into its exact 221-byte representation.
+    /// Serializes the header into its exact 261-byte representation.
     pub fn encode(&self) -> [u8; HEADER_SIZE] {
         let mut buf = [0u8; HEADER_SIZE];
         buf[0..8].copy_from_slice(&self.magic);
@@ -189,14 +230,16 @@ impl RecoveryCapsuleHeader {
         buf[45..77].copy_from_slice(&self.locator);
         buf[77..85].copy_from_slice(&self.sequence.to_be_bytes());
         buf[85..93].copy_from_slice(&self.created_at.to_be_bytes());
-        buf[93..117].copy_from_slice(&self.nonce);
-        buf[117..125].copy_from_slice(&self.ciphertext_len.to_be_bytes());
-        buf[125..157].copy_from_slice(&self.ciphertext_hash);
-        buf[157..221].copy_from_slice(&self.signature);
+        buf[93..101].copy_from_slice(&self.prev_sequence.to_be_bytes());
+        buf[101..133].copy_from_slice(&self.prev_capsule_hash);
+        buf[133..157].copy_from_slice(&self.nonce);
+        buf[157..165].copy_from_slice(&self.ciphertext_len.to_be_bytes());
+        buf[165..197].copy_from_slice(&self.ciphertext_hash);
+        buf[197..261].copy_from_slice(&self.signature);
         buf
     }
 
-    /// Decodes and validates a 221-byte header from wire/disk bytes.
+    /// Decodes and validates a 261-byte header from wire/disk bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, RecoveryError> {
         if bytes.len() != HEADER_SIZE {
             return Err(RecoveryError::InvalidBackup(format!(
@@ -239,12 +282,19 @@ impl RecoveryCapsuleHeader {
             .ok_or_else(|| RecoveryError::InvalidBackup("Truncated capsule header".into()))?;
         let created_at = crate::common::bytes::read_u64_be(bytes, 85)
             .ok_or_else(|| RecoveryError::InvalidBackup("Truncated capsule header".into()))?;
-        let Some(nonce) = crate::common::bytes::read_array::<24>(bytes, 93) else {
+        let prev_sequence = crate::common::bytes::read_u64_be(bytes, 93)
+            .ok_or_else(|| RecoveryError::InvalidBackup("Truncated capsule header".into()))?;
+        let Some(prev_capsule_hash) = crate::common::bytes::read_array::<32>(bytes, 101) else {
             return Err(RecoveryError::InvalidBackup(
                 "Truncated capsule header".into(),
             ));
         };
-        let ciphertext_len = crate::common::bytes::read_u64_be(bytes, 117)
+        let Some(nonce) = crate::common::bytes::read_array::<24>(bytes, 133) else {
+            return Err(RecoveryError::InvalidBackup(
+                "Truncated capsule header".into(),
+            ));
+        };
+        let ciphertext_len = crate::common::bytes::read_u64_be(bytes, 157)
             .ok_or_else(|| RecoveryError::InvalidBackup("Truncated capsule header".into()))?;
         if ciphertext_len > MAX_CAPSULE_CIPHERTEXT_BYTES as u64 {
             return Err(RecoveryError::InvalidBackup(
@@ -252,9 +302,9 @@ impl RecoveryCapsuleHeader {
             ));
         }
         let mut ciphertext_hash = [0u8; 32];
-        ciphertext_hash.copy_from_slice(&bytes[125..157]);
+        ciphertext_hash.copy_from_slice(&bytes[165..197]);
         let mut signature = [0u8; 64];
-        signature.copy_from_slice(&bytes[157..221]);
+        signature.copy_from_slice(&bytes[197..261]);
 
         let header = Self {
             magic,
@@ -264,6 +314,8 @@ impl RecoveryCapsuleHeader {
             locator,
             sequence,
             created_at,
+            prev_sequence,
+            prev_capsule_hash,
             nonce,
             ciphertext_len,
             ciphertext_hash,
@@ -275,7 +327,8 @@ impl RecoveryCapsuleHeader {
 
     /// Computes Authenticated Additional Data (AAD) for XChaCha20Poly1305.
     pub fn aad(&self) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(CAPSULE_HEADER_DOMAIN.len() + 8 + 4 + 1 + 32 + 32 + 8 + 8);
+        let mut aad =
+            Vec::with_capacity(CAPSULE_HEADER_DOMAIN.len() + 8 + 4 + 1 + 32 + 32 + 8 + 8 + 8 + 32);
         aad.extend_from_slice(CAPSULE_HEADER_DOMAIN);
         aad.extend_from_slice(&self.magic);
         aad.extend_from_slice(&self.version.to_be_bytes());
@@ -284,6 +337,8 @@ impl RecoveryCapsuleHeader {
         aad.extend_from_slice(&self.locator);
         aad.extend_from_slice(&self.sequence.to_be_bytes());
         aad.extend_from_slice(&self.created_at.to_be_bytes());
+        aad.extend_from_slice(&self.prev_sequence.to_be_bytes());
+        aad.extend_from_slice(&self.prev_capsule_hash);
         aad
     }
 }

@@ -343,6 +343,7 @@ async fn bootstrap_only_and_zero_storage_peers_filtered_from_candidate_selection
             peer_audit_counts: &HashMap::new(),
             peer_availability: None,
             initial_subnet_counts: None,
+            initial_asn_counts: None,
         },
         &mut reuse_pool,
         || async { Vec::new() },
@@ -561,6 +562,7 @@ async fn test_reboot_reconnects_bilateral_cohort_and_prefers_credited_partners_o
                 peer_audit_counts: &HashMap::new(),
             peer_availability: None,
             initial_subnet_counts: None,
+            initial_asn_counts: None,
             },
             &mut reuse_pool,
             || async { Vec::new() },
@@ -627,6 +629,7 @@ fn subnet_diversity_prefers_strictly_one_per_public_subnet_and_respects_survivin
             peer: PeerId::random(),
         },
         subnets: vec![SubnetPrefix::V4([198, 51, octet3])],
+        asns: Vec::new(),
         pool_open: true,
         successful_audits: audits,
         rolling_availability: 0.95,
@@ -646,8 +649,14 @@ fn subnet_diversity_prefers_strictly_one_per_public_subnet_and_respects_survivin
     for c in &candidates {
         subnet_by_peer.insert(c.host.peer, c.subnets[0]);
     }
-    let ordered =
-        rank_candidates_with_policy_and_overflow(candidates, false, false, NetworkMode::Open, None);
+    let ordered = rank_candidates_with_policy_and_overflow(
+        candidates,
+        false,
+        false,
+        NetworkMode::Open,
+        None,
+        None,
+    );
     assert_eq!(ordered.len(), 16);
     let first14_subnets: HashSet<SubnetPrefix> = ordered[..14]
         .iter()
@@ -669,6 +678,7 @@ fn subnet_diversity_prefers_strictly_one_per_public_subnet_and_respects_survivin
         false,
         NetworkMode::Open,
         Some(&surviving),
+        None,
     );
     assert_eq!(repair_ordered[0].peer, peer_fresh_id);
     assert_eq!(repair_ordered[1].peer, peer_used_id);
@@ -680,8 +690,14 @@ fn subnet_diversity_prefers_strictly_one_per_public_subnet_and_respects_survivin
         sparse.push(make_candidate(s, 100, 1));
         sparse.push(make_candidate(s, 50, 2));
     }
-    let sparse_ordered =
-        rank_candidates_with_policy_and_overflow(sparse, false, false, NetworkMode::Open, None);
+    let sparse_ordered = rank_candidates_with_policy_and_overflow(
+        sparse,
+        false,
+        false,
+        NetworkMode::Open,
+        None,
+        None,
+    );
     assert_eq!(sparse_ordered.len(), 16);
 }
 
@@ -699,6 +715,7 @@ fn friends_only_laf_prefers_least_available_qualified_friend_without_affecting_o
             peer: PeerId::random(),
         },
         subnets: vec![SubnetPrefix::V4([203, 0, id_byte])],
+        asns: Vec::new(),
         pool_open: true,
         successful_audits: 10,
         rolling_availability: avail,
@@ -724,6 +741,7 @@ fn friends_only_laf_prefers_least_available_qualified_friend_without_affecting_o
         false,
         NetworkMode::FriendsOnly,
         None,
+        None,
     );
     assert_eq!(friends_ranked[0].account, test_account_id(1));
     assert_eq!(friends_ranked[1].account, test_account_id(2));
@@ -736,8 +754,123 @@ fn friends_only_laf_prefers_least_available_qualified_friend_without_affecting_o
         false,
         NetworkMode::Open,
         None,
+        None,
     );
     assert_eq!(open_ranked[0].peer, under_id);
     assert_eq!(open_ranked[1].peer, high_id);
     assert_eq!(open_ranked[2].peer, low_id);
+}
+
+#[test]
+fn asn_diversity_enforces_cap_in_strict_open_mode_softens_in_degraded_alpha_and_handles_dual_stack()
+{
+    use super::super::selection::{
+        MAX_SHARDS_PER_ASN, RankedCandidate, SubnetPrefix, rank_candidates_with_policy_and_overflow,
+    };
+
+    let make = |id_byte: u8, octet3: u8, asns: Vec<u32>, balance: i128| RankedCandidate {
+        balance,
+        host: HostEndpoint {
+            account: test_account_id(id_byte),
+            peer: PeerId::random(),
+        },
+        subnets: vec![SubnetPrefix::V4([198, 51, octet3])],
+        asns,
+        pool_open: true,
+        successful_audits: 10,
+        rolling_availability: 0.99,
+        availability_samples: 20,
+    };
+
+    // 1. Strict Open mode: 3 peers across distinct /24s in the SAME ASN (AS15169) + 1 peer in AS13335.
+    //    Must reject the 3rd peer in AS15169 (<= MAX_SHARDS_PER_ASN = 2) and pick AS13335 among top 2.
+    let strict_candidates = vec![
+        make(1, 1, vec![15169], 1000),
+        make(2, 2, vec![15169], 900),
+        make(3, 3, vec![15169], 800),
+        make(4, 4, vec![13335], 100),
+    ];
+    let strict_ranked = rank_candidates_with_policy_and_overflow(
+        strict_candidates,
+        false,
+        false,
+        NetworkMode::Open,
+        None,
+        None,
+    );
+    assert_eq!(
+        strict_ranked.len(),
+        3,
+        "3rd peer in same ASN must be rejected in strict mode"
+    );
+    assert!(
+        strict_ranked
+            .iter()
+            .any(|h| h.account == test_account_id(4))
+    );
+    assert_eq!(MAX_SHARDS_PER_ASN, 2);
+
+    // 2. Repair initial_asn_counts: AS15169 already has 2 surviving shards -> strict repair must
+    //    reject a new peer in AS15169 and select AS13335 instead.
+    let mut surviving_asns = HashMap::new();
+    surviving_asns.insert(15169, 2);
+    let repair_ranked = rank_candidates_with_policy_and_overflow(
+        vec![
+            make(10, 10, vec![15169], 999_999),
+            make(11, 11, vec![13335], 10),
+        ],
+        false,
+        false,
+        NetworkMode::Open,
+        None,
+        Some(&surviving_asns),
+    );
+    assert_eq!(repair_ranked.len(), 1);
+    assert_eq!(repair_ranked[0].account, test_account_id(11));
+
+    // 3. Day-1 GCP seed fleet (DegradedAlpha / allow_subnet_overflow = true):
+    //    4 peers in AS15169 + 1 peer in AS13335 -> ALL 5 peers remain usable, preferring distinct ASNs first.
+    let alpha_candidates = vec![
+        make(20, 20, vec![15169], 500),
+        make(21, 21, vec![15169], 400),
+        make(22, 22, vec![15169], 300),
+        make(23, 23, vec![15169], 200),
+        make(24, 24, vec![13335], 100),
+    ];
+    let alpha_ranked = rank_candidates_with_policy_and_overflow(
+        alpha_candidates,
+        false,
+        true,
+        NetworkMode::Open,
+        None,
+        None,
+    );
+    assert_eq!(
+        alpha_ranked.len(),
+        5,
+        "all 5 seed peers must remain usable in DegradedAlpha"
+    );
+    // Both distinct ASNs (15169 and 13335) must appear in the first 2 picks.
+    assert!(
+        alpha_ranked[..2]
+            .iter()
+            .any(|h| h.account == test_account_id(24))
+    );
+
+    // 4. Dual-stack candidate with two observed public ASNs [15169, 6939]:
+    //    When AS15169 already has 2 shards, the dual-stack peer is rejected in strict mode
+    //    (cannot bypass IPv4 ASN cap via an IPv6 tunnelbroker ASN).
+    let dual_stack_ranked = rank_candidates_with_policy_and_overflow(
+        vec![
+            make(30, 30, vec![15169, 6939], 500_000),
+            make(31, 31, vec![6939], 10),
+        ],
+        false,
+        false,
+        NetworkMode::Open,
+        None,
+        Some(&surviving_asns),
+    );
+    assert_eq!(dual_stack_ranked.len(), 1);
+    assert_eq!(dual_stack_ranked[0].account, test_account_id(31));
 }

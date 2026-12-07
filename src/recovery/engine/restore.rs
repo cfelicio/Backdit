@@ -256,7 +256,7 @@ pub async fn restore_clean_machine(
     };
 
     if let Some(checkpoint) = options.checkpoint
-        && let Err(err) = checkpoint.verify_restored_root(&root_body)
+        && let Err(err) = checkpoint.verify_restored_header(&winner_header)
     {
         if !options.allow_stale {
             return Err(err);
@@ -310,8 +310,14 @@ pub async fn restore_clean_machine(
         payload.placements.len(),
         total_segments
     );
+    let restored_capsule_hash = winner_header.canonical_hash();
     run_db_blocking(|| {
-        metadata.hydrate_recovery_capsule_with_segments(&payload, &ledgers, Some(&root_body))?;
+        metadata.hydrate_recovery_capsule_with_segments(
+            &payload,
+            &ledgers,
+            Some(&root_body),
+            Some(restored_capsule_hash),
+        )?;
         let _ = metadata.set_last_published_capsule_seq(winner_header.sequence);
         let _ = metadata.set_capsule_dirty(false);
         Ok::<_, RecoveryError>(())

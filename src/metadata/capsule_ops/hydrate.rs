@@ -10,7 +10,7 @@ impl MetadataDb {
         &self,
         payload: &RecoveryCapsulePayload,
     ) -> Result<(), MetadataError> {
-        self.hydrate_recovery_capsule_with_segments(payload, &[], None)
+        self.hydrate_recovery_capsule_with_segments(payload, &[], None, None)
     }
 
     /// Atomically hydrates a restored catalog snapshot plus bilateral ledgers into Schema 15.
@@ -19,16 +19,17 @@ impl MetadataDb {
         payload: &RecoveryCapsulePayload,
         explicit_ledgers: &[BilateralAccountLedger],
     ) -> Result<(), MetadataError> {
-        self.hydrate_recovery_capsule_with_segments(payload, explicit_ledgers, None)
+        self.hydrate_recovery_capsule_with_segments(payload, explicit_ledgers, None, None)
     }
 
     /// Atomically hydrates a restored catalog snapshot, historical ledgers, and optional
-    /// root segment accounting into Schema 15 for exact 0 B bilateral conservation on restore.
+    /// root segment accounting + canonical capsule header digest for post-restore chain continuity.
     pub fn hydrate_recovery_capsule_with_segments(
         &self,
         payload: &RecoveryCapsulePayload,
         explicit_ledgers: &[BilateralAccountLedger],
         root_body: Option<&RecoveryRootBody>,
+        restored_capsule_hash: Option<[u8; 32]>,
     ) -> Result<(), MetadataError> {
         payload
             .validate()
@@ -267,6 +268,7 @@ impl MetadataDb {
                     unconfirmed_staged_placements: Vec::new(),
                     accounted_segment_bytes_by_host: segment_usage,
                     last_published_sequence: root.sequence,
+                    last_published_capsule_hash: restored_capsule_hash,
                 };
                 let framed = encode_local_recovery_state(&restored_state)?;
                 let mut metrics_table = txn.open_table(TABLE_STORAGE_METRICS)?;

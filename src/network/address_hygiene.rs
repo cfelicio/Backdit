@@ -878,6 +878,8 @@ mod tests {
             locator: [9u8; 32],
             sequence: 1,
             created_at: 1_000,
+            prev_sequence: 0,
+            prev_capsule_hash: [0u8; 32],
             nonce: [1u8; 24],
             ciphertext_len: 128,
             ciphertext_hash: [2u8; 32],

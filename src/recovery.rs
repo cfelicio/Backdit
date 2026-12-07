@@ -12,9 +12,7 @@ pub use capsule::{
     RecoveryCapsule, RecoveryCapsuleHeader, RecoveryCapsulePayload, compute_capsule_locator,
     next_capsule_sequence,
 };
-pub use checkpoint::{
-    CHECKPOINT_VERSION_PREFIX, RecoveryCheckpoint, compute_root_body_checkpoint_hash,
-};
+pub use checkpoint::{CHECKPOINT_VERSION_PREFIX, RecoveryCheckpoint};
 pub use engine::{
     DiscoveredRecoveryCapsule, RecoveryRestoreOptions, discover_recovery_capsule,
     publish_recovery_capsule, restore_clean_machine,

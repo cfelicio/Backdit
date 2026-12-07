@@ -558,7 +558,7 @@ async fn test_chunked_capsule_5tb_catalog_and_delta_recovery() {
             .iter()
             .all(|s| s.kind == CapsuleSegmentKind::Base)
     );
-    let root1_encoded = seal_root_capsule(root1, owner.account(), root1.sequence)
+    let root1_encoded = seal_root_capsule(root1, owner.account(), root1.sequence, 0, [0u8; 32])
         .unwrap()
         .encode();
     assert!(

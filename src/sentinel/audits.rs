@@ -208,13 +208,17 @@ impl Sentinel {
                         audited_placements: Vec::new(),
                     };
 
-                    if !stats.should_audit(now) {
+                    let active_shards_on_host_usize = peer_placements.len();
+                    let (intensity, audit_interval_secs) =
+                        stats.audit_plan_for_host(active_shards_on_host_usize);
+
+                    if !stats.should_audit_for_host(now, active_shards_on_host_usize) {
                         let next = if stats.last_audit_timestamp == 0 {
                             0
                         } else {
                             stats
                                 .last_audit_timestamp
-                                .saturating_add(stats.audit_interval_secs())
+                                .saturating_add(audit_interval_secs)
                         };
                         let _ = db.set_peer_next_audit_due(&peer_id, next);
                         return out;
@@ -234,11 +238,10 @@ impl Sentinel {
                         return out;
                     }
 
-                    let intensity = stats.audit_intensity();
                     let mut rng: rand::rngs::StdRng = rand::make_rng();
 
                     // Select up to `intensity` placements via LRA + 1 random sweep.
-                    let active_shards_on_host = peer_placements.len() as u64;
+                    let active_shards_on_host = active_shards_on_host_usize as u64;
                     let sampled = select_lra_plus_random_placements(
                         peer_placements,
                         intensity,
@@ -567,6 +570,14 @@ impl Sentinel {
                         unreachable,
                         now,
                     );
+                    if risk == RiskLevel::Tenured
+                        && audit_interval_secs < crate::metadata::AUDIT_INTERVAL_TENURED_SECS
+                    {
+                        let _ = db.set_peer_next_audit_due(
+                            &peer_id,
+                            now.saturating_add(audit_interval_secs),
+                        );
+                    }
 
                     out
                 }

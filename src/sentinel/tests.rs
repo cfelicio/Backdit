@@ -1453,3 +1453,55 @@ fn lra_plus_random_sweep_covers_all_placements_includes_random_slot_and_prunes_d
     assert_eq!(last_audited.len(), 4);
     assert!(last_audited.keys().all(|id| active.contains(id)));
 }
+
+#[test]
+fn adaptive_tenured_audit_plan_scales_for_1yr_lra_and_wakes_large_peers_under_12h() {
+    use crate::metadata::{
+        AUDIT_INTERVAL_TENURED_SECS, MAX_TENURED_AUDIT_INTENSITY, MIN_TENURED_AUDIT_INTERVAL_SECS,
+        PeerStats, RiskLevel, adaptive_tenured_audit_plan,
+    };
+
+    // 50 MB (2 shards) -> base (3, 12h)
+    assert_eq!(
+        adaptive_tenured_audit_plan(2),
+        (3, AUDIT_INTERVAL_TENURED_SECS)
+    );
+    // 500 GB (2_400 shards) -> ceil(2400/730) = 4, 12h
+    assert_eq!(
+        adaptive_tenured_audit_plan(2_400),
+        (4, AUDIT_INTERVAL_TENURED_SECS)
+    );
+    // 1 TB (4_800 shards) -> ceil(4800/730) = 7, 12h
+    assert_eq!(
+        adaptive_tenured_audit_plan(4_800),
+        (7, AUDIT_INTERVAL_TENURED_SECS)
+    );
+    // 4 TB (19_115 shards) -> needed=27 > 24 -> (24, 43_200 * 24 / 27 = 38_400s)
+    assert_eq!(
+        adaptive_tenured_audit_plan(19_115),
+        (MAX_TENURED_AUDIT_INTENSITY, 38_400)
+    );
+    // 10 TB (47_787 shards) -> needed=66 > 24 -> (24, 43_200 * 24 / 66 = 15_709s)
+    assert_eq!(
+        adaptive_tenured_audit_plan(47_787),
+        (MAX_TENURED_AUDIT_INTENSITY, 15_709)
+    );
+    // Extreme (200_000 shards) -> clamped to (24, 7_200s = 2h floor)
+    assert_eq!(
+        adaptive_tenured_audit_plan(200_000),
+        (MAX_TENURED_AUDIT_INTENSITY, MIN_TENURED_AUDIT_INTERVAL_SECS)
+    );
+
+    // Guardrail: > 3.7 TB Tenured peer evaluates as due at its shortened < 12h interval
+    // (not blocked by static 43_200s `should_audit`).
+    let stats = PeerStats {
+        successful_audits: 25,
+        score: 10,
+        last_audit_timestamp: 1_750_000_000,
+        ..Default::default()
+    };
+    assert_eq!(stats.risk_level(), RiskLevel::Tenured);
+    assert!(!stats.should_audit(1_750_000_000 + 38_400));
+    assert!(!stats.should_audit_for_host(1_750_000_000 + 38_399, 19_115));
+    assert!(stats.should_audit_for_host(1_750_000_000 + 38_400, 19_115));
+}

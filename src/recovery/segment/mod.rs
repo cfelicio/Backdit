@@ -382,11 +382,14 @@ pub(super) fn zstd_decompress_bounded(
     Ok(out)
 }
 
-/// Seals and signs a compact `RecoveryRootBody` inside a uniform `<= 1 MiB` `RecoveryRootCapsule`.
+/// Seals and signs a compact `RecoveryRootBody` inside a uniform `<= 1 MiB` `RecoveryRootCapsule`,
+/// cryptographically chained to `(prev_sequence, prev_capsule_hash)` (`0` / `[0u8; 32]` on genesis).
 pub fn seal_root_capsule(
     body: &RecoveryRootBody,
     account: &AccountKeys,
     sequence: u64,
+    prev_sequence: u64,
+    prev_capsule_hash: [u8; 32],
 ) -> Result<RecoveryRootCapsule, RecoveryError> {
     if body.format_version != ROOT_BODY_VERSION
         || body.account_id != account.account_id()
@@ -394,6 +397,16 @@ pub fn seal_root_capsule(
     {
         return Err(RecoveryError::InvalidBackup(
             "Root body header mismatch before sealing".into(),
+        ));
+    }
+    if prev_sequence == 0 && prev_capsule_hash != [0u8; 32] {
+        return Err(RecoveryError::InvalidBackup(
+            "Genesis root capsule must have zero prev_capsule_hash".into(),
+        ));
+    }
+    if prev_sequence > 0 && (prev_sequence >= sequence || prev_capsule_hash == [0u8; 32]) {
+        return Err(RecoveryError::InvalidBackup(
+            "Non-genesis root capsule requires prev_sequence < sequence and non-zero prev_capsule_hash".into(),
         ));
     }
 
@@ -416,6 +429,8 @@ pub fn seal_root_capsule(
         locator: crate::recovery::capsule::compute_capsule_locator(account),
         sequence,
         created_at: body.timestamp,
+        prev_sequence,
+        prev_capsule_hash,
         nonce,
         ciphertext_len: 0,
         ciphertext_hash: [0u8; 32],
@@ -560,7 +575,7 @@ mod v0111_switch_parity_tests {
                 placements,
             }],
         };
-        seal_root_capsule(&body, account, 42).expect("seal root capsule")
+        seal_root_capsule(&body, account, 42, 0, [0u8; 32]).expect("seal root capsule")
     }
 
     #[test]

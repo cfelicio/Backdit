@@ -1,6 +1,6 @@
 use super::*;
 use crate::controller::distribution::selection::{
-    MAX_SHARDS_PER_PUBLIC_SUBNET, SubnetPrefix, extract_subnet_prefixes,
+    MAX_SHARDS_PER_ASN, MAX_SHARDS_PER_PUBLIC_SUBNET, SubnetPrefix, extract_subnet_prefixes,
 };
 use crate::network::NetworkError;
 use crate::network::protocol::RemoteError;
@@ -73,6 +73,32 @@ fn select_repair_shard_indices(
     let planned = sorted_failed[..target_count].to_vec();
     let remaining: HashSet<u16> = sorted_failed[target_count..].iter().copied().collect();
     (planned, remaining)
+}
+
+fn adjust_asn_counts(addrs: &[String], asn_counts: &mut HashMap<u32, usize>, delta: isize) {
+    for asn in crate::network::asn::extract_public_asns(addrs) {
+        if delta > 0 {
+            *asn_counts.entry(asn).or_insert(0) += delta as usize;
+        } else if let Some(count) = asn_counts.get_mut(&asn) {
+            *count = count.saturating_sub((-delta) as usize);
+        }
+    }
+}
+
+fn host_asn_tier(
+    addrs: &[String],
+    asn_counts: &HashMap<u32, usize>,
+    enforce_hard_cap: bool,
+) -> Option<usize> {
+    let mut max_tier = 0usize;
+    for asn in crate::network::asn::extract_public_asns(addrs) {
+        let count = *asn_counts.get(&asn).unwrap_or(&0);
+        if enforce_hard_cap && count >= MAX_SHARDS_PER_ASN {
+            return None;
+        }
+        max_tier = max_tier.max(count);
+    }
+    Some(max_tier)
 }
 
 fn adjust_subnet_counts(
@@ -458,11 +484,13 @@ impl Controller {
             .collect();
 
         let mut surviving_subnet_counts: HashMap<SubnetPrefix, usize> = HashMap::new();
+        let mut surviving_asn_counts: HashMap<u32, usize> = HashMap::new();
         for row in &committed_rows {
             if !failed_indices.contains(&row.shard_index)
                 && let Some(ref h) = row.host
             {
                 adjust_subnet_counts(&h.addresses, &mut surviving_subnet_counts, 1);
+                adjust_asn_counts(&h.addresses, &mut surviving_asn_counts, 1);
             }
         }
 
@@ -476,6 +504,7 @@ impl Controller {
                 enforce_distinct,
                 failed_indices.len(),
                 Some(&surviving_subnet_counts),
+                Some(&surviving_asn_counts),
                 &mut repair_pool,
             )
             .await?;
@@ -661,11 +690,13 @@ impl Controller {
                     && net_cfg.external_addresses.is_empty())
         };
         let mut stripe_subnet_counts: HashMap<SubnetPrefix, usize> = HashMap::new();
+        let mut stripe_asn_counts: HashMap<u32, usize> = HashMap::new();
         for row in &committed_rows {
             if !failed_indices.contains(&row.shard_index)
                 && let Some(h) = &row.host
             {
                 adjust_subnet_counts(&h.addresses, &mut stripe_subnet_counts, 1);
+                adjust_asn_counts(&h.addresses, &mut stripe_asn_counts, 1);
             }
         }
         let mut used_accounts = current_host_accounts;
@@ -675,6 +706,7 @@ impl Controller {
             {
                 used_accounts.insert(h.account_id);
                 adjust_subnet_counts(&h.addresses, &mut stripe_subnet_counts, 1);
+                adjust_asn_counts(&h.addresses, &mut stripe_asn_counts, 1);
             }
             for orig in &r.original {
                 if let Some(h) = &orig.host {
@@ -686,6 +718,8 @@ impl Controller {
         let mut refreshed_pool = false;
         let enforce_distinct =
             backup.policy == BackupPolicy::IndependentHosts || is_open_alpha_rebalance;
+        let enforce_asn_hard_cap = enforce_distinct
+            && self.config.active().network.mode == crate::config::NetworkMode::Open;
         let mut active_plan = active_plan;
 
         let mut published_count = 0;
@@ -773,6 +807,7 @@ impl Controller {
                 if let Some(err) = failover_err {
                     if let Some(host) = &rep.pending.host {
                         adjust_subnet_counts(&host.addresses, &mut stripe_subnet_counts, -1);
+                        adjust_asn_counts(&host.addresses, &mut stripe_asn_counts, -1);
                         if let Ok(peer) = libp2p::PeerId::from_bytes(&host.device_peer_id) {
                             rejected_peers.insert(peer);
                             match err {
@@ -800,6 +835,7 @@ impl Controller {
                     )> = None;
                     for pass in 0..2 {
                         let mut overflow_candidate: Option<(
+                            (usize, usize),
                             crate::network::protocol::HostEndpoint,
                             Vec<String>,
                         )> = None;
@@ -817,28 +853,39 @@ impl Controller {
                                 .placement_addresses(cand.peer)
                                 .await
                                 .unwrap_or_default();
-                            match host_subnet_tier(
+                            let Some(subnet_tier) = host_subnet_tier(
                                 &addrs,
                                 &stripe_subnet_counts,
                                 allow_local_network,
-                            ) {
-                                Some(0) => {
-                                    next_candidate = Some((cand, addrs));
-                                    break;
+                            ) else {
+                                continue;
+                            };
+                            let Some(asn_tier) =
+                                host_asn_tier(&addrs, &stripe_asn_counts, enforce_asn_hard_cap)
+                            else {
+                                continue;
+                            };
+                            let tier = (subnet_tier, asn_tier);
+                            if tier == (0, 0) {
+                                next_candidate = Some((cand, addrs));
+                                break;
+                            }
+                            match &mut overflow_candidate {
+                                Some((best_tier, best_cand, best_addrs)) if tier < *best_tier => {
+                                    let prev = std::mem::replace(best_cand, cand);
+                                    *best_tier = tier;
+                                    *best_addrs = addrs;
+                                    deferred_pool.push(prev);
                                 }
-                                Some(_) => {
-                                    if overflow_candidate.is_none() {
-                                        overflow_candidate = Some((cand, addrs));
-                                    } else {
-                                        deferred_pool.push(cand);
-                                    }
-                                }
-                                None => {}
+                                Some(_) => deferred_pool.push(cand),
+                                None => overflow_candidate = Some((tier, cand, addrs)),
                             }
                         }
                         if next_candidate.is_none() {
-                            next_candidate = overflow_candidate;
-                        } else if let Some((ov_cand, _)) = overflow_candidate {
+                            if let Some((_, ov_cand, ov_addrs)) = overflow_candidate {
+                                next_candidate = Some((ov_cand, ov_addrs));
+                            }
+                        } else if let Some((_, ov_cand, _)) = overflow_candidate {
                             deferred_pool.insert(0, ov_cand);
                         }
                         deferred_pool.append(&mut repair_pool);
@@ -859,6 +906,7 @@ impl Controller {
                                 enforce_distinct,
                                 extra_needed,
                                 Some(&stripe_subnet_counts),
+                                Some(&stripe_asn_counts),
                                 &mut repair_pool,
                             )
                             .await
@@ -874,6 +922,7 @@ impl Controller {
                     };
                     used_accounts.insert(next_ep.account);
                     adjust_subnet_counts(&next_addrs, &mut stripe_subnet_counts, 1);
+                    adjust_asn_counts(&next_addrs, &mut stripe_asn_counts, 1);
 
                     let retarget_claim = claim.clone();
                     let retarget_guard = admission.clone();

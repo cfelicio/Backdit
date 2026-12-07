@@ -38,6 +38,9 @@ pub const DEGRADED_ON_DEMAND_OVERALL_TIMEOUT: std::time::Duration =
 
 /// Hard per-stripe cap on hosts sharing any observed public IPv4 `/24` or IPv6 `/48`.
 pub const MAX_SHARDS_PER_PUBLIC_SUBNET: usize = 2;
+/// Hard per-stripe cap on hosts sharing any observed public Autonomous System Number (ASN)
+/// in strict `Open` mode (acts as a soft diversity preference in `DegradedAlpha` overflow mode).
+pub const MAX_SHARDS_PER_ASN: usize = 2;
 /// Minimum rolling availability samples (~1 week of audits) required before Least-Available-First
 /// (LAF) tie-breaking activates in `FriendsOnly` mode.
 pub const LAF_MIN_AVAILABILITY_SAMPLES: u8 = 14;
@@ -118,6 +121,9 @@ pub(crate) struct CandidateDiscoveryInput<'a> {
     /// Optional pre-existing subnet counts from surviving shard holders (used during repair
     /// so replacement placements prefer `<= 1` shard per public `/24` or `/48` first).
     pub initial_subnet_counts: Option<&'a HashMap<SubnetPrefix, usize>>,
+    /// Optional pre-existing public ASN counts from surviving shard holders (used during repair
+    /// so replacement placements prefer distinct ASNs and enforce `<= 2` per ASN in strict mode).
+    pub initial_asn_counts: Option<&'a HashMap<u32, usize>>,
 }
 
 pub(crate) use crate::network::address_hygiene::SubnetPrefix;
@@ -215,6 +221,7 @@ pub(super) struct RankedCandidate {
     pub balance: i128,
     pub host: HostEndpoint,
     pub subnets: Vec<SubnetPrefix>,
+    pub asns: Vec<u32>,
     pub pool_open: bool,
     pub successful_audits: u32,
     pub rolling_availability: f64,
@@ -222,9 +229,11 @@ pub(super) struct RankedCandidate {
 }
 
 /// Orders candidates by subnet diversity (preferring `<= 1` shard per public `/24` or `/48`
-/// before overflowing to `MAX_SHARDS_PER_PUBLIC_SUBNET = 2`), cold-start `;pool=open`,
-/// descending balance, and soft tenure (`successful_audits > 0`). In `FriendsOnly` mode,
-/// applies Least-Available-First (LAF) ordering among peers with `>= 14` availability samples.
+/// before overflowing to `MAX_SHARDS_PER_PUBLIC_SUBNET = 2`), public ASN diversity (preferring
+/// distinct ASNs and capping at `MAX_SHARDS_PER_ASN = 2` in strict `Open` mode, softening to
+/// preference in `DegradedAlpha` overflow mode), cold-start `;pool=open`, descending balance,
+/// and soft tenure (`successful_audits > 0`). In `FriendsOnly` mode, applies Least-Available-First
+/// (LAF) ordering among peers with `>= 14` availability samples.
 #[cfg(test)]
 pub(super) fn rank_candidates_with_policy(
     candidates: Vec<RankedCandidate>,
@@ -236,6 +245,7 @@ pub(super) fn rank_candidates_with_policy(
         false,
         NetworkMode::Open,
         None,
+        None,
     )
 }
 
@@ -245,6 +255,7 @@ pub(super) fn rank_candidates_with_policy_and_overflow(
     allow_subnet_overflow: bool,
     mode: NetworkMode,
     initial_subnet_counts: Option<&HashMap<SubnetPrefix, usize>>,
+    initial_asn_counts: Option<&HashMap<u32, usize>>,
 ) -> Vec<HostEndpoint> {
     // Shuffle before stable priority sort so equal-priority peers spread uniformly.
     candidates.shuffle(&mut rand::rng());
@@ -290,13 +301,15 @@ pub(super) fn rank_candidates_with_policy_and_overflow(
     }
     let mut subnet_counts: HashMap<SubnetPrefix, usize> =
         initial_subnet_counts.cloned().unwrap_or_default();
+    let mut asn_counts: HashMap<u32, usize> = initial_asn_counts.cloned().unwrap_or_default();
+    let enforce_asn = mode == NetworkMode::Open;
     let mut ordered = Vec::with_capacity(candidates.len());
 
     while !candidates.is_empty() {
         let mut best_idx: Option<usize> = None;
-        let mut best_tier = usize::MAX;
+        let mut best_tier: (usize, usize) = (usize::MAX, usize::MAX);
         for (idx, candidate) in candidates.iter().enumerate() {
-            let blocked_by_cap = candidate.subnets.iter().any(|prefix| {
+            let blocked_by_subnet_cap = candidate.subnets.iter().any(|prefix| {
                 let enforces_cap = match prefix {
                     SubnetPrefix::V4(_) | SubnetPrefix::V6(_) => {
                         !allow_local_network || prefix.is_public_subnet()
@@ -306,12 +319,28 @@ pub(super) fn rank_candidates_with_policy_and_overflow(
                 enforces_cap
                     && *subnet_counts.get(prefix).unwrap_or(&0) >= MAX_SHARDS_PER_PUBLIC_SUBNET
             });
-            if blocked_by_cap {
+            if blocked_by_subnet_cap {
+                continue;
+            }
+            let asn_tier = if enforce_asn {
+                candidate
+                    .asns
+                    .iter()
+                    .map(|asn| *asn_counts.get(asn).unwrap_or(&0))
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            // In strict Open mode, enforce a hard cap of MAX_SHARDS_PER_ASN (2) per ASN.
+            // In DegradedAlpha / overflow mode, treat ASN diversity as a soft preference so
+            // multi-region seed fleets sharing one cloud ASN remain fully usable.
+            if enforce_asn && !allow_subnet_overflow && asn_tier >= MAX_SHARDS_PER_ASN {
                 continue;
             }
             // Tier 0 strictly prefers unused public `/24` or `/48` subnets (`count == 0`, i.e.,
-            // `<= 1` shard per public subnet) before overflowing to `count == 1` (`<= 2`).
-            let tier = if candidate.subnets.is_empty() {
+            // `<= 1` shard per public subnet) and distinct ASNs (`asn_count == 0`) first.
+            let subnet_tier = if candidate.subnets.is_empty() {
                 1
             } else {
                 candidate
@@ -327,10 +356,11 @@ pub(super) fn rank_candidates_with_policy_and_overflow(
                     .max()
                     .unwrap_or(0)
             };
+            let tier = (subnet_tier, asn_tier);
             if tier < best_tier {
                 best_tier = tier;
                 best_idx = Some(idx);
-                if tier == 0 {
+                if tier == (0, 0) {
                     break;
                 }
             }
@@ -339,18 +369,28 @@ pub(super) fn rank_candidates_with_policy_and_overflow(
             if !allow_subnet_overflow {
                 break;
             }
-            // Alpha / private degraded fallback: maximize distinct subnets first, then allow
-            // remaining distinct eligible accounts even when fewer than 7 distinct /24 or /48
-            // subnets are reachable.
+            // Alpha / private degraded fallback: maximize distinct subnets and ASNs first, then
+            // allow remaining distinct eligible accounts while minimizing concentration.
             let mut overflow_idx: Option<usize> = None;
-            let mut overflow_tier = usize::MAX;
+            let mut overflow_tier: (usize, usize) = (usize::MAX, usize::MAX);
             for (idx, candidate) in candidates.iter().enumerate() {
-                let tier = candidate
+                let subnet_tier = candidate
                     .subnets
                     .iter()
                     .map(|prefix| *subnet_counts.get(prefix).unwrap_or(&0))
                     .max()
                     .unwrap_or(0);
+                let asn_tier = if enforce_asn {
+                    candidate
+                        .asns
+                        .iter()
+                        .map(|asn| *asn_counts.get(asn).unwrap_or(&0))
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let tier = (subnet_tier, asn_tier);
                 if tier < overflow_tier {
                     overflow_tier = tier;
                     overflow_idx = Some(idx);
@@ -363,12 +403,18 @@ pub(super) fn rank_candidates_with_policy_and_overflow(
             for prefix in chosen.subnets {
                 *subnet_counts.entry(prefix).or_insert(0) += 1;
             }
+            for asn in chosen.asns {
+                *asn_counts.entry(asn).or_insert(0) += 1;
+            }
             ordered.push(chosen.host);
             continue;
         };
         let chosen = candidates.remove(pick_idx);
         for prefix in chosen.subnets {
             *subnet_counts.entry(prefix).or_insert(0) += 1;
+        }
+        for asn in chosen.asns {
+            *asn_counts.entry(asn).or_insert(0) += 1;
         }
         ordered.push(chosen.host);
     }
@@ -386,6 +432,7 @@ pub(super) fn rank_candidates_with_subnet_diversity(
             balance,
             host,
             subnets,
+            asns: Vec::new(),
             pool_open: true,
             successful_audits: 0,
             rolling_availability: 0.0,
@@ -697,6 +744,10 @@ where
             .get(&host.peer)
             .map(|addrs| extract_subnet_prefixes(addrs))
             .unwrap_or_default();
+        let asns = addrs_map
+            .get(&host.peer)
+            .map(|addrs| crate::network::asn::extract_public_asns(addrs))
+            .unwrap_or_default();
         let pool_open = !input.pool_closed_peers.contains(&host.peer);
         let successful_audits = input
             .peer_audit_counts
@@ -711,6 +762,7 @@ where
             balance,
             host,
             subnets,
+            asns,
             pool_open,
             successful_audits,
             rolling_availability,
@@ -723,6 +775,7 @@ where
         !input.enforce_distinct_accounts,
         input.mode,
         input.initial_subnet_counts,
+        input.initial_asn_counts,
     );
 
     // Retain all usable connected verified hosts for subsequent stripes in the same upload.
@@ -762,13 +815,15 @@ impl Controller {
             enforce_distinct_accounts,
             needed_slots,
             None,
+            None,
             reuse_pool,
         )
         .await
     }
 
     /// Selects bounded, pre-filtered, economically ranked candidate hosts while accounting for
-    /// pre-existing subnet counts from surviving shard holders (used during repair).
+    /// pre-existing subnet and ASN counts from surviving shard holders (used during repair).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_candidate_hosts_with_subnets(
         &self,
         owner_account: AccountId,
@@ -776,6 +831,7 @@ impl Controller {
         enforce_distinct_accounts: bool,
         needed_slots: usize,
         initial_subnet_counts: Option<&HashMap<SubnetPrefix, usize>>,
+        initial_asn_counts: Option<&HashMap<u32, usize>>,
         reuse_pool: &mut Vec<HostEndpoint>,
     ) -> Result<Vec<HostEndpoint>, ControllerError> {
         let config = self.config.active();
@@ -931,6 +987,7 @@ impl Controller {
                 peer_audit_counts: &peer_audit_counts,
                 peer_availability: Some(&peer_availability),
                 initial_subnet_counts,
+                initial_asn_counts,
             },
             reuse_pool,
             || {

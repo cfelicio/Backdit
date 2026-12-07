@@ -4,6 +4,23 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.18] - 2026-12-07
+
+### Breaking (Pre-Launch Alpha Format Update)
+- **`METADATA_SCHEMA_VERSION = 4` & `261`-byte `RecoveryCapsuleHeader`:** Adding `prev_sequence: u64` and `prev_capsule_hash: [u8; 32]` to `RecoveryCapsuleHeader` (`221 -> 261` bytes) and `last_published_capsule_hash` to `LocalRecoveryState` bumps `METADATA_SCHEMA_VERSION` from `3` to `4` so older databases fail fast cleanly. Pre-launch test nodes upgrading from `v0.1.17` should stop Backdit and wipe `metadata.redb` and `chunks/hosted/capsules/*.capsule` (preserving `identity.bundle` and `config.toml`).
+
+### Added
+- **Offline IP-to-ASN diversity (`<= 2` shards per ASN) (`src/network/asn.rs`, `scripts/build-ip2asn.py`, `data/ip2asn.bin.zst`, `THIRD_PARTY_NOTICES.txt`, `src/controller/distribution/selection.rs`, `src/controller/repair/execute.rs`):**
+  - Embedded a `1.26 MiB` Zstd-compressed binary IPv4+IPv6 prefix-to-ASN table compiled from `iptoasn.com`'s PDDL / public-domain snapshot (`405,962` IPv4 + `94,375` IPv6 ranges; `asn == 0` stripped; zero build-time or runtime network calls; optional `<config_dir>/ip2asn.bin.zst` override).
+  - Enforces `MAX_SHARDS_PER_ASN = 2` in strict `Open` mode across both fresh uploads and repairs (with dual-stack multi-ASN tracking and `initial_asn_counts` for surviving shard holders), while acting as a soft diversity preference in `DegradedAlpha` overflow mode so multi-region cloud seed fleets remain fully usable.
+- **Cryptographic `prev_sequence` + `prev_capsule_hash` Recovery Capsule chaining (`src/recovery/capsule/mod.rs`, `src/recovery/checkpoint.rs`, `src/recovery/engine/publish.rs`, `src/recovery/engine/restore.rs`, `src/metadata/capsule_ops/hydrate.rs`):**
+  - Unified `RecoveryCapsuleHeader::canonical_hash()` (`SHA-256("backdit/recovery-capsule-hash/v1\0" || header.encode())`) across both `prev_capsule_hash` chaining and offline `backdit recovery checkpoint`.
+  - Restoring with `--checkpoint` now rejects genesis resets (`seq > checkpoint.sequence && prev_sequence == 0`) and detects single-step forks (`prev_sequence == checkpoint.sequence && prev_capsule_hash != checkpoint.capsule_hash`), and `restore_clean_machine` persists the restored canonical header digest into `LocalRecoveryState` for seamless post-restore chain continuity.
+
+### Changed
+- **Adaptive 1-year target LRA audit scheduling (`src/metadata/types/reputation.rs`, `src/sentinel/audits.rs`):**
+  - `Tenured` hosts now adaptively scale per-cycle audit intensity (`ceil(active_shards / 730).clamp(3, 24)`, preserving headroom below `PeerRpcRateLimiter`'s `30`-burst limit) and shorten the interval proportionally above `~3.7 TB` down to a `2h` (`7_200s`) floor, wired into both the Sentinel due-check and `set_peer_next_audit_due`.
+
 ## [0.1.17] - 2026-12-07
 
 ### Added

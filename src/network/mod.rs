@@ -5,6 +5,7 @@
 //! even for nodes behind home routers and firewalls.
 
 pub mod address_hygiene;
+pub mod asn;
 mod behaviour;
 mod builder;
 mod command;

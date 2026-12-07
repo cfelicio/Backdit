@@ -153,13 +153,24 @@ fn run_checkpoint(data_dir: Option<PathBuf>, json_output: bool) -> Result<()> {
     let recovery_state = db
         .load_local_recovery_state()
         .context("Failed to load local recovery state")?;
-    let Some(root) = recovery_state.published_root.filter(|r| r.sequence > 0) else {
+    let Some(capsule_hash) = recovery_state
+        .last_published_capsule_hash
+        .filter(|_| recovery_state.last_published_sequence > 0)
+    else {
         bail!(
             "No Recovery Capsule has been published yet (sequence is 0). Back up at least one file or wait for capsule publication."
         );
     };
-    let checkpoint = RecoveryCheckpoint::from_root_body(bundle.account().account_id(), &root)
-        .context("Failed to derive recovery checkpoint")?;
+    let checkpoint = RecoveryCheckpoint::from_parts(
+        bundle.account().account_id(),
+        recovery_state.last_published_sequence,
+        capsule_hash,
+    )
+    .context("Failed to derive recovery checkpoint")?;
+    let created_at = recovery_state
+        .published_root
+        .as_ref()
+        .map_or(0, |r| r.timestamp);
 
     if json_output {
         let obj = serde_json::json!({
@@ -167,7 +178,7 @@ fn run_checkpoint(data_dir: Option<PathBuf>, json_output: bool) -> Result<()> {
             "account_id_prefix": hex::encode(checkpoint.account_id_prefix),
             "sequence": checkpoint.sequence,
             "capsule_hash": hex::encode(checkpoint.capsule_hash),
-            "created_at": root.timestamp,
+            "created_at": created_at,
         });
         println!("{}", serde_json::to_string_pretty(&obj)?);
     } else {

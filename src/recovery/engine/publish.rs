@@ -715,13 +715,30 @@ pub(super) async fn publish_recovery_capsule_internal(
         now,
         &planned_active,
     )?;
+    let (chain_prev_sequence, chain_prev_hash) = match local_state.last_published_capsule_hash {
+        Some(prev_hash)
+            if local_state.last_published_sequence > 0
+                && local_state.last_published_sequence < sequence
+                && prev_hash != [0u8; 32] =>
+        {
+            (local_state.last_published_sequence, prev_hash)
+        }
+        _ => (0, [0u8; 32]),
+    };
     let seal_account = identity.account().clone();
     let (root_body, root_capsule) = tokio::task::spawn_blocking(move || {
-        let sealed = seal_root_capsule(&root_body, &seal_account, sequence)?;
+        let sealed = seal_root_capsule(
+            &root_body,
+            &seal_account,
+            sequence,
+            chain_prev_sequence,
+            chain_prev_hash,
+        )?;
         Ok::<_, RecoveryError>((root_body, sealed))
     })
     .await
     .map_err(|e| RecoveryError::InvalidBackup(format!("Root capsule seal task failed: {e}")))??;
+    let published_capsule_hash = root_capsule.header.canonical_hash();
     let locator = compute_capsule_locator(identity.account());
     let root_bytes: Arc<[u8]> = Arc::from(root_capsule.encode());
 
@@ -784,6 +801,7 @@ pub(super) async fn publish_recovery_capsule_internal(
     }
     local_state.published_root = Some(root_body);
     local_state.last_published_sequence = sequence;
+    local_state.last_published_capsule_hash = Some(published_capsule_hash);
 
     // Persist new root/segments AND pending retirements durably BEFORE deleting old shards.
     run_db_blocking(|| {

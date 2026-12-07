@@ -279,6 +279,8 @@ fn discover_deduplicates_confirming_accounts_breaks_ties_and_flags_equivocation(
             locator,
             sequence: seq,
             created_at,
+            prev_sequence: 0,
+            prev_capsule_hash: [0u8; 32],
             nonce: [hash_byte; 24],
             ciphertext_len: 128,
             ciphertext_hash: [hash_byte; 32],
@@ -384,7 +386,8 @@ async fn restore_fails_closed_on_silent_rollback_and_local_monotonic_floor() {
         segments: vec![],
     };
     let cap_old =
-        crate::recovery::segment::seal_root_capsule(&body_old, owner.account(), 100).unwrap();
+        crate::recovery::segment::seal_root_capsule(&body_old, owner.account(), 100, 0, [0u8; 32])
+            .unwrap();
 
     let body_new = crate::recovery::segment::RecoveryRootBody {
         format_version: crate::recovery::segment::ROOT_BODY_VERSION,
@@ -395,7 +398,8 @@ async fn restore_fails_closed_on_silent_rollback_and_local_monotonic_floor() {
         segments: vec![],
     };
     let cap_new =
-        crate::recovery::segment::seal_root_capsule(&body_new, owner.account(), 200).unwrap();
+        crate::recovery::segment::seal_root_capsule(&body_new, owner.account(), 200, 0, [0u8; 32])
+            .unwrap();
 
     // Seed capsules directly into each host's HostedObjectStore.
     let locator = compute_capsule_locator(owner.account());
@@ -681,9 +685,14 @@ async fn poisoned_capsule_segment_shard_is_skipped_on_restore_and_penalized() {
     // Flip slot 0's expected source_hash so host 0's unsealed bytes fail source_hash verification
     // even though its sealed_root + HPKE AEAD pass!
     tampered_body.segments[0].placements[poisoned_slot].source_hash[0] ^= 0xFF;
-    let tampered_cap =
-        crate::recovery::segment::seal_root_capsule(&tampered_body, owner.account(), seq + 1)
-            .unwrap();
+    let tampered_cap = crate::recovery::segment::seal_root_capsule(
+        &tampered_body,
+        owner.account(),
+        seq + 1,
+        0,
+        [0u8; 32],
+    )
+    .unwrap();
     let locator = compute_capsule_locator(owner.account());
     for peer in &host_peers {
         stores[peer]

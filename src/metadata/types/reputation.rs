@@ -95,6 +95,31 @@ pub const AUDIT_INTERVAL_INTERN_SECS: u64 = 4 * 3600;
 /// Issue #77: Reduced from 48h to 12h to improve drift detection and liveness
 /// confidence without hammering the network.
 pub const AUDIT_INTERVAL_TENURED_SECS: u64 = 12 * 3600;
+/// Maximum shards audited per cycle for a Tenured peer (leaves 6 slots of headroom below
+/// `PeerRpcRateLimiter`'s 30-burst limit for concurrent Store/Fetch/Capsule RPCs).
+pub const MAX_TENURED_AUDIT_INTENSITY: usize = 24;
+/// Minimum adaptive audit interval for very large Tenured peers (2-hour floor).
+pub const MIN_TENURED_AUDIT_INTERVAL_SECS: u64 = 7_200;
+/// Target number of base 12h audit rounds per year (`365 * 2 = 730`) for a <= 1-year LRA sweep.
+pub const TENURED_TARGET_ANNUAL_ROUNDS: usize = 730;
+
+/// Computes the adaptive `(intensity, interval_secs)` audit plan for a `Tenured` host holding
+/// `active_shards_on_host` committed shards, targeting a `<= 1 year` full LRA sweep while
+/// keeping per-cycle burst strictly `<= MAX_TENURED_AUDIT_INTENSITY` (`24`) and interval
+/// `>= MIN_TENURED_AUDIT_INTERVAL_SECS` (`7_200s`).
+pub fn adaptive_tenured_audit_plan(active_shards_on_host: usize) -> (usize, u64) {
+    let needed_per_12h = active_shards_on_host
+        .div_ceil(TENURED_TARGET_ANNUAL_ROUNDS)
+        .max(3);
+    if needed_per_12h <= MAX_TENURED_AUDIT_INTENSITY {
+        (needed_per_12h, AUDIT_INTERVAL_TENURED_SECS)
+    } else {
+        let interval = ((AUDIT_INTERVAL_TENURED_SECS * MAX_TENURED_AUDIT_INTENSITY as u64)
+            / needed_per_12h as u64)
+            .max(MIN_TENURED_AUDIT_INTERVAL_SECS);
+        (MAX_TENURED_AUDIT_INTENSITY, interval)
+    }
+}
 
 /// Audit interval for Suspect peers (in seconds).
 pub const AUDIT_INTERVAL_SUSPECT_SECS: u64 = 30 * 60;
@@ -333,6 +358,24 @@ impl PeerStats {
     pub fn should_audit(&self, now: u64) -> bool {
         let elapsed = now.saturating_sub(self.last_audit_timestamp);
         elapsed >= self.audit_interval_secs()
+    }
+
+    /// Adaptive `(intensity, interval_secs)` plan for this peer given its active shard count.
+    /// Tenured peers scale adaptively toward a `<= 1 year` full LRA sweep; Intern and Suspect
+    /// peers retain their fixed onboarding/remediation schedules.
+    pub fn audit_plan_for_host(&self, active_shards_on_host: usize) -> (usize, u64) {
+        match self.risk_level() {
+            RiskLevel::Tenured => adaptive_tenured_audit_plan(active_shards_on_host),
+            RiskLevel::Intern | RiskLevel::Suspect => {
+                (self.audit_intensity(), self.audit_interval_secs())
+            }
+        }
+    }
+
+    /// Returns `true` if this peer is due for an audit under its adaptive host schedule.
+    pub fn should_audit_for_host(&self, now: u64, active_shards_on_host: usize) -> bool {
+        let (_, interval_secs) = self.audit_plan_for_host(active_shards_on_host);
+        now.saturating_sub(self.last_audit_timestamp) >= interval_secs
     }
 
     /// Audit interval in seconds for this peer (derived from current risk level).

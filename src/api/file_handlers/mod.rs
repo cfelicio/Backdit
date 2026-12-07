@@ -299,22 +299,33 @@ pub async fn recovery_checkpoint_handler(
         .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"))?
         .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"))?;
 
-    let Some(root) = recovery_state.published_root.filter(|r| r.sequence > 0) else {
+    let Some(capsule_hash) = recovery_state
+        .last_published_capsule_hash
+        .filter(|_| recovery_state.last_published_sequence > 0)
+    else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "No Recovery Capsule has been published yet (sequence is 0). Back up at least one file or wait for capsule publication.",
         ));
     };
 
-    let checkpoint = crate::recovery::RecoveryCheckpoint::from_root_body(account_id, &root)
-        .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"))?;
+    let checkpoint = crate::recovery::RecoveryCheckpoint::from_parts(
+        account_id,
+        recovery_state.last_published_sequence,
+        capsule_hash,
+    )
+    .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "recovery"))?;
+    let created_at = recovery_state
+        .published_root
+        .as_ref()
+        .map_or(0, |r| r.timestamp);
 
     Ok(Json(serde_json::json!({
         "checkpoint": checkpoint.encode(),
         "account_id_prefix": hex::encode(checkpoint.account_id_prefix),
         "sequence": checkpoint.sequence,
         "capsule_hash": hex::encode(checkpoint.capsule_hash),
-        "created_at": root.timestamp,
+        "created_at": created_at,
     })))
 }
 
