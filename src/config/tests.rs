@@ -503,3 +503,28 @@ fn legacy_512mib_bootstrap_triple_migrates_while_custom_overrides_stay_intact() 
     );
     assert_eq!(preserved.storage.bootstrap_reclaim_threshold_bps, 9000);
 }
+
+#[test]
+fn env_locked_fields_matches_normalized_for_env_overrides() {
+    use super::env::env_locked_fields_with;
+    let locked_quota = env_locked_fields_with(|k| {
+        matches!(
+            k,
+            "BACKDIT_OFFERED_STORAGE_GB" | "BACKDIT_MONTHLY_TRANSFER_CAP_GIB"
+        )
+        .then(|| "50".to_string())
+    });
+    assert!(locked_quota.contains(&"max_capacity_gb".to_string()));
+    assert!(locked_quota.contains(&"offered_storage_gb".to_string()));
+    assert!(locked_quota.contains(&"max_monthly_transfer_gib".to_string()));
+
+    // Unread env vars must not be reported as locked.
+    let unread = env_locked_fields_with(|k| {
+        matches!(
+            k,
+            "BACKDIT_NETWORK_MODE" | "BACKDIT_ALLOW_DEGRADED_BACKUPS" | "BACKDIT_LOG_LEVEL"
+        )
+        .then(|| "true".to_string())
+    });
+    assert!(unread.is_empty(), "unexpected env locks: {unread:?}");
+}

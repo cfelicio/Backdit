@@ -117,9 +117,9 @@ fn run_checkpoint(data_dir: Option<PathBuf>, json_output: bool) -> Result<()> {
     };
 
     // If using the default data dir and the daemon is running, delegate to GET /api/v1/recovery/checkpoint
+    // When a local daemon is running and using the default data_dir, query its API
     // so we don't contend on the exclusive `metadata.redb` file lock.
-    if !custom_data_dir
-        && let Ok(Some(api_val)) = fetch_checkpoint_from_running_daemon(&loaded_config)
+    if !custom_data_dir && let Some(api_val) = fetch_checkpoint_from_running_daemon(&loaded_config)?
     {
         if json_output {
             println!("{}", serde_json::to_string_pretty(&api_val)?);
@@ -230,7 +230,10 @@ fn fetch_checkpoint_from_running_daemon(
             return Ok(Some(parsed));
         }
         if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(body)
-            && let Some(msg) = err_json.get("error").and_then(|v| v.as_str())
+            && let Some(msg) = err_json
+                .get("message")
+                .or_else(|| err_json.get("error"))
+                .and_then(|v| v.as_str())
         {
             bail!("{msg}");
         }

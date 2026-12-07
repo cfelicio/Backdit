@@ -119,20 +119,124 @@ pub fn temporary_location_warning_for(path: &Path) -> Option<String> {
     }
 }
 
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xdg_exec_quote(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '\\' | '"' | '`' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn active_explicit_config_dir() -> Option<PathBuf> {
+    std::env::var_os("BACKDIT_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn build_windows_run_command(daemon_path: &Path, config_dir: Option<&Path>) -> String {
+    let mut cmd = format!("\"{}\" daemon --background", daemon_path.display());
+    if let Some(cfg) = config_dir {
+        cmd.push_str(&format!(" --config-dir \"{}\"", cfg.display()));
+    }
+    cmd
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn build_macos_plist(daemon_path: &Path, config_dir: Option<&Path>) -> String {
+    let mut args = format!(
+        "        <string>{}</string>\n        <string>daemon</string>",
+        xml_escape(&daemon_path.display().to_string())
+    );
+    if let Some(cfg) = config_dir {
+        args.push_str(&format!(
+            "\n        <string>--config-dir</string>\n        <string>{}</string>",
+            xml_escape(&cfg.display().to_string())
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.backdit.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+{args}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn build_linux_desktop_entry(daemon_path: &Path, config_dir: Option<&Path>) -> String {
+    let mut exec = format!(
+        "{} daemon",
+        xdg_exec_quote(&daemon_path.display().to_string())
+    );
+    if let Some(cfg) = config_dir {
+        exec.push_str(&format!(
+            " --config-dir {}",
+            xdg_exec_quote(&cfg.display().to_string())
+        ));
+    }
+    format!(
+        r#"[Desktop Entry]
+Type=Application
+Name=Backdit Daemon
+Comment=Backdit P2P Backup Storage Daemon
+Exec={exec}
+Terminal=false
+StartupNotify=false
+"#
+    )
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::path::Path;
 
     const REG_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 
-    pub fn enable(daemon_path: &Path) -> anyhow::Result<()> {
+    pub fn enable(daemon_path: &Path, config_dir: Option<&Path>) -> anyhow::Result<()> {
         use winreg::RegKey;
         use winreg::enums::*;
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (key, _) = hkcu.create_subkey(REG_KEY)?;
 
-        let command = format!("\"{}\" daemon --background", daemon_path.display());
+        let command = super::build_windows_run_command(daemon_path, config_dir);
         key.set_value(super::APP_NAME, &command)?;
 
         Ok(())
@@ -184,31 +288,11 @@ mod platform {
         Ok(get_launch_agents_dir()?.join(PLIST_NAME))
     }
 
-    pub fn enable(daemon_path: &Path) -> anyhow::Result<()> {
+    pub fn enable(daemon_path: &Path, config_dir: Option<&Path>) -> anyhow::Result<()> {
         let launch_agents = get_launch_agents_dir()?;
         fs::create_dir_all(&launch_agents)?;
 
-        let plist_content = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>io.backdit.daemon</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{}</string>
-        <string>daemon</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-</dict>
-</plist>
-"#,
-            daemon_path.display()
-        );
+        let plist_content = super::build_macos_plist(daemon_path, config_dir);
 
         let path = plist_path()?;
         fs::write(&path, plist_content)?;
@@ -247,21 +331,11 @@ mod platform {
         Ok(get_autostart_dir()?.join(DESKTOP_NAME))
     }
 
-    pub fn enable(daemon_path: &Path) -> anyhow::Result<()> {
+    pub fn enable(daemon_path: &Path, config_dir: Option<&Path>) -> anyhow::Result<()> {
         let autostart_dir = get_autostart_dir()?;
         fs::create_dir_all(&autostart_dir)?;
 
-        let desktop_content = format!(
-            r#"[Desktop Entry]
-Type=Application
-Name=Backdit Daemon
-Comment=Backdit P2P Backup Storage Daemon
-Exec="{}" daemon
-Terminal=false
-StartupNotify=false
-"#,
-            daemon_path.display()
-        );
+        let desktop_content = super::build_linux_desktop_entry(daemon_path, config_dir);
 
         let path = desktop_path()?;
         fs::write(&path, desktop_content)?;
@@ -286,7 +360,7 @@ StartupNotify=false
 mod platform {
     use std::path::Path;
 
-    pub fn enable(_daemon_path: &Path) -> anyhow::Result<()> {
+    pub fn enable(_daemon_path: &Path, _config_dir: Option<&Path>) -> anyhow::Result<()> {
         anyhow::bail!("OS autostart is not supported on this platform")
     }
 
@@ -305,7 +379,8 @@ pub fn enable_autostart() -> anyhow::Result<()> {
         anyhow::bail!("OS autostart is not supported in this runtime environment");
     }
     let daemon_path = get_daemon_path()?;
-    platform::enable(&daemon_path)?;
+    let config_dir = active_explicit_config_dir();
+    platform::enable(&daemon_path, config_dir.as_deref())?;
     tracing::info!("Autostart enabled for daemon at {:?}", daemon_path);
     Ok(())
 }
@@ -401,5 +476,34 @@ mod tests {
         assert!(temporary_location_warning_for(&os_temp_child).is_some());
         assert!(temporary_location_warning_for(perm_unix).is_none());
         assert!(temporary_location_warning_for(perm_win).is_none());
+    }
+
+    #[test]
+    fn autostart_builders_escape_special_chars_and_preserve_config_dir() {
+        let plist = build_macos_plist(
+            Path::new("/Users/A&B/Apps/<Backdit>/backdit"),
+            Some(Path::new("/Users/A&B/cfg")),
+        );
+        assert!(plist.contains("&amp;"));
+        assert!(plist.contains("&lt;Backdit&gt;"));
+        assert!(plist.contains("<string>--config-dir</string>"));
+        assert!(plist.contains("<string>/Users/A&amp;B/cfg</string>"));
+
+        let desktop = build_linux_desktop_entry(
+            Path::new("/home/user/$100%dir/backdit"),
+            Some(Path::new("/home/user/my cfg")),
+        );
+        assert!(desktop.contains(
+            r#"Exec="/home/user/\$100%%dir/backdit" daemon --config-dir "/home/user/my cfg""#
+        ));
+
+        let win = build_windows_run_command(
+            Path::new(r"C:\Backdit\backdit.exe"),
+            Some(Path::new(r"C:\Backdit\cfg")),
+        );
+        assert_eq!(
+            win,
+            r#""C:\Backdit\backdit.exe" daemon --background --config-dir "C:\Backdit\cfg""#
+        );
     }
 }

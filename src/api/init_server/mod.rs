@@ -435,7 +435,9 @@ async fn discover_recovery(
             .map_err(|e| error(crate::init::InitError::Identity(e)))?,
     );
 
-    let probe_root = state.directory.join(".recovery-probe");
+    let probe_root = state
+        .directory
+        .join(format!(".recovery-probe-{}", uuid::Uuid::new_v4()));
     let probe_cfg_path = probe_root.join("config.toml");
     let mut cfg = crate::config::BackditConfig::load()
         .unwrap_or_default()
@@ -471,7 +473,22 @@ async fn discover_recovery(
         })?,
     );
 
+    struct ProbeCleanupGuard {
+        cancel: CancellationToken,
+        probe_root: PathBuf,
+    }
+    impl Drop for ProbeCleanupGuard {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            let _ = std::fs::remove_dir_all(&self.probe_root);
+        }
+    }
+
     let cancel = CancellationToken::new();
+    let probe_guard = ProbeCleanupGuard {
+        cancel: cancel.clone(),
+        probe_root: probe_root.clone(),
+    };
     let network = crate::network::start_network_runtime(
         identity.device_keypair().clone(),
         rc,
@@ -480,7 +497,6 @@ async fn discover_recovery(
     )
     .await
     .map_err(|e| {
-        let _ = std::fs::remove_dir_all(&probe_root);
         error(crate::init::InitError::Validation(format!(
             "Network startup error: {e}"
         )))
@@ -508,7 +524,7 @@ async fn discover_recovery(
 
     cancel.cancel();
     let _ = network.task.await;
-    let _ = std::fs::remove_dir_all(&probe_root);
+    drop(probe_guard);
 
     let response = match probe {
         Ok(Ok(summary)) => crate::api::DiscoverRecoveryResponse {

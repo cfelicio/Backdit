@@ -45,6 +45,16 @@ pub async fn update_quota(
     State(state): State<Arc<ApiState>>,
     Json(payload): Json<QuotaRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let locked = crate::config::env_locked_fields();
+    if locked
+        .iter()
+        .any(|f| f == "max_capacity_gb" || f == "offered_storage_gb")
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Storage quota is managed by environment variables (e.g. BACKDIT_OFFERED_STORAGE_GB)",
+        ));
+    }
     let chunks_dir = state.config.active().storage.chunks_dir.clone();
     let available_gb = state
         .workers
@@ -57,16 +67,26 @@ pub async fn update_quota(
         .config
         .update_async(&state.workers, move |config| {
             config.storage.max_capacity_gb = payload.quota_gb;
+            config.storage.offered_storage_gb =
+                if config.network.profile == crate::config::NetworkProfile::Bootstrap {
+                    Some(payload.quota_gb)
+                } else {
+                    None
+                };
             Ok(())
         })
         .await
         .map_err(|error| {
             ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, error, "config_quota")
         })?;
-    Ok(Json(
-        serde_json::json!({ "success": true, "message": "Storage quota applied", "quota_gb": update.active.storage.max_capacity_gb,
-        "restart_required": update.status.restart_required, "pending_fields": update.status.pending_fields, "revision": update.status.revision }),
-    ))
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "message": "Storage quota applied",
+        "quota_gb": update.active.storage.effective_offered_storage_gb(update.active.network.profile),
+        "restart_required": update.status.restart_required,
+        "pending_fields": update.status.pending_fields,
+        "revision": update.status.revision
+    })))
 }
 
 pub async fn get_config_status(State(state): State<Arc<ApiState>>) -> Json<ConfigStatusResponse> {

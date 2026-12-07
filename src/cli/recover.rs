@@ -42,7 +42,10 @@ pub fn run_recover(
         Some(p) => p,
         None => paths::try_data_dir().map_err(|e| anyhow::anyhow!(e.to_string()))?,
     };
-    let resolved_quota = quota_gb.unwrap_or(10);
+    let is_bootstrap_env = std::env::var("BACKDIT_NODE_PROFILE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bootstrap"));
+    let resolved_quota = quota_gb.unwrap_or(if is_bootstrap_env { 0 } else { 10 });
     let resolved_port = port.unwrap_or(9010);
 
     let rt = tokio::runtime::Runtime::new()?;

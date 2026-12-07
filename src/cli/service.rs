@@ -47,12 +47,42 @@ pub fn install_service() -> anyhow::Result<()> {
 
     // Get the path to the current executable
     let exe_path = std::env::current_exe()?;
+    let config_dir = backdit::paths::try_config_dir().ok();
+    #[cfg(target_os = "linux")]
+    let contents = {
+        let mut exec_line = format!("\"{}\" daemon", exe_path.display());
+        if let Some(ref cfg) = config_dir {
+            exec_line.push_str(&format!(" --config-dir \"{}\"", cfg.display()));
+        }
+        Some(format!(
+            "[Unit]\n\
+             Description=Backdit P2P Backup Storage Daemon\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\n\
+             [Service]\n\
+             Type=simple\n\
+             ExecStart={exec_line}\n\
+             Restart=on-failure\n\
+             RestartSec=5\n\
+             LimitMEMLOCK=256M\n\n\
+             [Install]\n\
+             WantedBy=multi-user.target\n"
+        ))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let contents = None;
+
+    let mut args = vec![OsString::from("daemon")];
+    if let Some(ref cfg) = config_dir {
+        args.push(OsString::from("--config-dir"));
+        args.push(cfg.as_os_str().to_os_string());
+    }
 
     let ctx = ServiceInstallCtx {
         label: label.clone(),
         program: exe_path,
-        args: vec![OsString::from("daemon")],
-        contents: None,
+        args,
+        contents,
         username: None,
         working_directory: None,
         environment: None,

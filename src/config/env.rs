@@ -286,23 +286,20 @@ pub(super) fn normalize_path(path: &Path, base: &Path) -> Result<PathBuf, Config
 /// Returns UI setting field names currently overridden by non-empty environment variables
 /// (for example in Docker Compose deployments).
 pub fn env_locked_fields() -> Vec<String> {
-    let has = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-    };
+    env_locked_fields_with(|name| std::env::var(name).ok())
+}
+
+pub(crate) fn env_locked_fields_with<F>(env: F) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let has = |name: &str| env(name).is_some_and(|v| !v.trim().is_empty());
     let mut locked = Vec::new();
     if has("BACKDIT_API_PORT") {
         locked.push("api_port".to_string());
     }
     if has("BACKDIT_P2P_PORT") {
         locked.push("port".to_string());
-    }
-    if has("BACKDIT_NETWORK_MODE") {
-        locked.push("network_mode".to_string());
-    }
-    if has("BACKDIT_ALLOW_DEGRADED_BACKUPS") {
-        locked.push("allow_degraded_backups".to_string());
     }
     if has("BACKDIT_ALLOW_DEGRADED_OPEN_MESH") {
         locked.push("allow_degraded_open_mesh".to_string());
@@ -319,8 +316,15 @@ pub fn env_locked_fields() -> Vec<String> {
     if has("BACKDIT_STORAGE_BOOTSTRAP_POOL_BPS") {
         locked.push("bootstrap_pool_basis_points".to_string());
     }
-    if has("BACKDIT_LOG_LEVEL") {
-        locked.push("log_level".to_string());
+    if has("BACKDIT_OFFERED_STORAGE_GB")
+        || has("BACKDIT_STORAGE_MAX_CAPACITY_GB")
+        || has("BACKDIT_STORAGE_MAX_BYTES")
+    {
+        locked.push("max_capacity_gb".to_string());
+        locked.push("offered_storage_gb".to_string());
+    }
+    if has("BACKDIT_MONTHLY_TRANSFER_CAP_GIB") {
+        locked.push("max_monthly_transfer_gib".to_string());
     }
     locked
 }

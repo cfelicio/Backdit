@@ -59,6 +59,6 @@ VOLUME ["/data"]
 EXPOSE 9010/tcp 9010/udp 9011/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["curl", "-fsS", "http://127.0.0.1:9011/healthz"]
+  CMD curl -fsS "http://127.0.0.1:${BACKDIT_API_PORT:-9011}/healthz" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

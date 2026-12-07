@@ -32,12 +32,12 @@ jobs:
           - name: linux-x64
             target: x86_64-unknown-linux-gnu
             binary: backdit
-            archive: backdit-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
+            archive: backdit-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name || github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
             cross: false
           - name: linux-arm64
             target: aarch64-unknown-linux-gnu
             binary: backdit
-            archive: backdit-${{ github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz
+            archive: backdit-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name || github.ref_name }}-aarch64-unknown-linux-gnu.tar.gz
             cross: true
 
     steps:
@@ -58,11 +58,24 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Verify release tag matches Cargo.toml and web/package.json
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+        shell: bash
+        run: |
+          TAG="${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name }}"
+          EXPECTED="${TAG#v}"
+          CARGO_VER=$(node -e "const s=require('fs').readFileSync('Cargo.toml','utf8'); console.log(s.match(/^version\s*=\s*\"([^\"]+)\"/m)[1])")
+          WEB_VER=$(node -e "console.log(require('./web/package.json').version)")
+          if [ "$CARGO_VER" != "$EXPECTED" ] || [ "$WEB_VER" != "$EXPECTED" ]; then
+            echo "Version mismatch: tag=$TAG Cargo.toml=$CARGO_VER web/package.json=$WEB_VER" >&2
+            exit 1
+          fi
+
       - name: Install cargo-deny prerequisites
         shell: bash
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends jq=1.6-2.1 libjq1=1.6-2.1
+          apt-get install -y --no-install-recommends jq
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
@@ -150,6 +163,13 @@ jobs:
           echo "=== Artifact sizes ==="
           ls -lh "dist-stage/${{ matrix.binary }}" "dist-stage/${{ matrix.archive }}"
 
+      - name: Smoke-test native Linux release binary
+        if: "!matrix.cross"
+        shell: bash
+        run: |
+          "target/${{ matrix.target }}/release/${{ matrix.binary }}" --version
+          node scripts/web-smoke.mjs "target/${{ matrix.target }}/release/${{ matrix.binary }}"
+
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4
         with:
@@ -167,13 +187,13 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: backdit.exe
-            archive: backdit-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip
+            archive: backdit-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name || github.ref_name }}-x86_64-pc-windows-msvc.zip
             windows: true
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             binary: backdit
-            archive: backdit-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz
+            archive: backdit-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag_name || github.ref_name }}-aarch64-apple-darwin.tar.gz
             windows: false
 
     steps:
@@ -215,6 +235,11 @@ jobs:
 
       - name: Build binary
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke-test native release binary
+        shell: bash
+        run: |
+          "target/${{ matrix.target }}/release/${{ matrix.binary }}" --version
 
       - name: Package archive (Unix)
         if: "!matrix.windows"
@@ -321,7 +346,11 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             REF_NAME="${GITHUB_REF_NAME}"
             VERSION_NO_V="${REF_NAME#v}"
-            echo "tags=ghcr.io/${REPO_LOWER}:${REF_NAME},ghcr.io/${REPO_LOWER}:${VERSION_NO_V},ghcr.io/${REPO_LOWER}:latest" >> "$GITHUB_OUTPUT"
+            if [[ "${REF_NAME}" == *-* ]]; then
+              echo "tags=ghcr.io/${REPO_LOWER}:${REF_NAME},ghcr.io/${REPO_LOWER}:${VERSION_NO_V}" >> "$GITHUB_OUTPUT"
+            else
+              echo "tags=ghcr.io/${REPO_LOWER}:${REF_NAME},ghcr.io/${REPO_LOWER}:${VERSION_NO_V},ghcr.io/${REPO_LOWER}:latest" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "tags=ghcr.io/${REPO_LOWER}:dispatch-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
           fi

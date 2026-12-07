@@ -270,7 +270,10 @@ async fn initialize_with_mnemonic_in(
     config_dir: PathBuf,
     recovered: bool,
 ) -> Result<InitResult, InitError> {
-    if params.quota_gb == 0 || params.port == 0 {
+    let is_bootstrap_env = std::env::var("BACKDIT_NODE_PROFILE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bootstrap"));
+    if params.port == 0 || (params.quota_gb == 0 && !is_bootstrap_env) {
         return Err(InitError::Validation(
             "Quota and port must be nonzero".into(),
         ));
@@ -321,6 +324,11 @@ async fn initialize_with_mnemonic_in(
     let config = BackditConfig {
         schema_version: crate::config::CONFIG_SCHEMA_VERSION,
         network: NetworkConfig {
+            profile: if is_bootstrap_env {
+                crate::config::NetworkProfile::Bootstrap
+            } else {
+                crate::config::NetworkProfile::Desktop
+            },
             allow_degraded_backups: false,
             mode: NetworkMode::Open,
             port,

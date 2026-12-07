@@ -88,7 +88,8 @@ jobs:
         run: |
           set -eu
           cleanup() {
-            docker rm -f backdit-ci-smoke >/dev/null 2>&1 || true
+            docker rm -f backdit-ci-smoke backdit-ci-bootstrap >/dev/null 2>&1 || true
+            rm -f /tmp/backdit-ci-mnemonic.txt || true
           }
           trap cleanup EXIT
           docker run -d --name backdit-ci-smoke \
@@ -99,10 +100,35 @@ jobs:
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:9011/healthz; then
               echo ""
+              break
+            fi
+            if [ "$i" = "30" ]; then
+              echo "Container failed healthz smoke check:" >&2
+              docker logs backdit-ci-smoke >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          # Verify zero-storage Bootstrap recovery (AUD-027) + custom BACKDIT_API_PORT & CMD args (AUD-034)
+          printf '%s\n' "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art" > /tmp/backdit-ci-mnemonic.txt
+          chmod 0644 /tmp/backdit-ci-mnemonic.txt
+          docker run -d --name backdit-ci-bootstrap \
+            --ulimit memlock=-1:-1 \
+            -e BACKDIT_NODE_PROFILE=bootstrap \
+            -e BACKDIT_OFFERED_STORAGE_GB=0 \
+            -e BACKDIT_API_PORT=9012 \
+            -e BACKDIT_MNEMONIC_FILE=/run/mnemonic.txt \
+            -v /tmp/backdit-ci-mnemonic.txt:/run/mnemonic.txt:ro \
+            -p 127.0.0.1:9012:9012 \
+            backdit:ci-smoke --no-web-ui
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9012/healthz; then
+              echo ""
               exit 0
             fi
             sleep 1
           done
-          echo "Container failed healthz smoke check:" >&2
-          docker logs backdit-ci-smoke >&2 || true
+          echo "Bootstrap recovery container failed healthz smoke check:" >&2
+          docker logs backdit-ci-bootstrap >&2 || true
           exit 1

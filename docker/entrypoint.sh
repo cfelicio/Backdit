@@ -55,14 +55,12 @@ if [ ! -f "$CONFIG_PATH" ] || [ ! -f "$IDENTITY_PATH" ]; then
       fi
     }
     trap cleanup_mnemonic EXIT HUP INT TERM
-    (
+    TMP_MNEMONIC=$(
       umask 077
       TMP_FILE=$(mktemp "${TMPDIR:-/tmp}/backdit-mnemonic.XXXXXX")
       printf '%s\n' "$BACKDIT_MNEMONIC" > "$TMP_FILE"
       printf '%s' "$TMP_FILE"
-    ) > /tmp/.backdit-mnemonic-path.$$
-    TMP_MNEMONIC=$(cat /tmp/.backdit-mnemonic-path.$$)
-    rm -f /tmp/.backdit-mnemonic-path.$$
+    )
     unset BACKDIT_MNEMONIC
     backdit recover \
       --mnemonic-file "$TMP_MNEMONIC" \
@@ -91,4 +89,4 @@ if [ ! -f "$CONFIG_PATH" ] || [ ! -f "$IDENTITY_PATH" ]; then
   fi
 fi
 
-exec backdit daemon
+exec backdit daemon "$@"

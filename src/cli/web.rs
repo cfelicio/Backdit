@@ -47,14 +47,27 @@ fn has_desktop_browser_opener() -> bool {
     }
 }
 
+/// Validate that a launch code is strictly 64 ASCII hex characters.
+fn validate_launch_code(code: &str) -> anyhow::Result<()> {
+    if code.len() != 64 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("Invalid launch code format returned by Backdit API");
+    }
+    Ok(())
+}
+
 /// Open a URL in the OS default browser.
 pub fn open_browser(url: &str) -> anyhow::Result<()> {
+    if !url.starts_with("http://127.0.0.1:") {
+        anyhow::bail!("Refusing to open non-loopback Backdit Web UI URL");
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
+        // Invoke rundll32 directly rather than `cmd /C start` so shell metacharacters
+        // can never be interpreted.
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
     }
@@ -128,17 +141,26 @@ async fn request_launch_code(port: u16, token: &str) -> anyhow::Result<Zeroizing
     );
     stream.write_all(req.as_bytes()).await?;
 
+    const MAX_LAUNCH_CODE_RESPONSE_BYTES: u64 = 64 * 1024;
     let mut response = Zeroizing::new(Vec::new());
-    stream.read_to_end(&mut response).await?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        stream
+            .take(MAX_LAUNCH_CODE_RESPONSE_BYTES)
+            .read_to_end(&mut response),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out reading launch code response from Backdit API"))??;
     let text = Zeroizing::new(String::from_utf8_lossy(&response).into_owned());
     let (head, body) = text
         .split_once("\r\n\r\n")
         .ok_or_else(|| anyhow::anyhow!("Invalid HTTP response from Backdit API"))?;
     let status_line = head.lines().next().unwrap_or("");
-    if !status_line.contains("200 OK") {
+    if !status_line.contains(" 200 ") {
         anyhow::bail!("Launch code request rejected ({status_line})");
     }
     let parsed: MintLaunchCodeBody = serde_json::from_str(body.trim())?;
+    validate_launch_code(&parsed.code)?;
     Ok(Zeroizing::new(parsed.code))
 }
 
@@ -206,4 +228,19 @@ pub fn run_web(port: Option<u16>) -> anyhow::Result<()> {
         print_headless_guidance(resolved_port, &primary_token_path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_launch_code;
+
+    #[test]
+    fn launch_code_validation_rejects_malformed_and_injection_payloads() {
+        let valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(validate_launch_code(valid).is_ok());
+        assert!(validate_launch_code("short").is_err());
+        assert!(validate_launch_code(&format!("{}&calc", &valid[..59])).is_err());
+        assert!(validate_launch_code(&format!("{}\" & calc", &valid[..55])).is_err());
+        assert!(validate_launch_code(&format!("{}g", &valid[..63])).is_err());
+    }
 }

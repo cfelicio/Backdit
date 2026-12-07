@@ -105,18 +105,13 @@ pub fn run_init_wizard() -> anyhow::Result<()> {
     tracing::info!("═══════════════════════════════════════════════════════════════");
     tracing::info!("");
 
-    // Check if already initialized
+    // Refuse overwrite upfront before generating or displaying a fresh mnemonic.
     let config_path = BackditConfig::try_default_config_path()?;
     if config_path.exists() {
-        let overwrite = Confirm::new("Configuration already exists. Overwrite?")
-            .with_default(false)
-            .with_help_message("This will generate a new identity and reset your configuration")
-            .prompt()?;
-
-        if !overwrite {
-            tracing::info!("Setup cancelled.");
-            return Ok(());
-        }
+        anyhow::bail!(
+            "Backdit is already initialized at {}. Back up your recovery phrase and remove the existing configuration (or run `backdit wipe-data --yes`) before re-initializing.",
+            config_path.display()
+        );
     }
 
     // Step 1: Storage path

@@ -64,12 +64,37 @@ async fn print_status() -> anyhow::Result<()> {
     let mut response = String::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response)).await??;
 
-    let json_str = match response.split_once("\r\n\r\n") {
-        Some((_, body)) => body,
+    let (head, raw_body) = match response.split_once("\r\n\r\n") {
+        Some((h, b)) => (h, b),
         None => anyhow::bail!("Malformed HTTP response from local API daemon"),
     };
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = if head.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    }) {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_string()
+    };
+    if status_code != 200 {
+        if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(&body)
+            && let Some(msg) = err_json
+                .get("message")
+                .or_else(|| err_json.get("error"))
+                .and_then(|v| v.as_str())
+        {
+            anyhow::bail!("Local API returned HTTP {status_code}: {msg}");
+        }
+        anyhow::bail!("Local API returned HTTP {status_code} ({status_line})");
+    }
 
-    let status: serde_json::Value = serde_json::from_str(json_str)?;
+    let status: serde_json::Value = serde_json::from_str(&body)?;
 
     let version = status["version"]
         .as_str()
@@ -168,6 +193,28 @@ async fn print_status() -> anyhow::Result<()> {
     println!("==============================================================================");
 
     Ok(())
+}
+
+fn decode_chunked_body(raw: &str) -> anyhow::Result<String> {
+    let mut out = String::new();
+    let mut rest = raw;
+    loop {
+        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
+            anyhow::bail!("Malformed chunked HTTP response from local API daemon");
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| anyhow::anyhow!("Invalid chunk length in HTTP response"))?;
+        if size == 0 {
+            break;
+        }
+        if after_size.len() < size + 2 {
+            anyhow::bail!("Truncated chunked HTTP response from local API daemon");
+        }
+        out.push_str(&after_size[..size]);
+        rest = &after_size[size + 2..];
+    }
+    Ok(out)
 }
 
 /// Round tiny and non-finite values to a clean `0.00` so `-0.0`/`-0.001` never prints as `+-0.00`.
