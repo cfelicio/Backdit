@@ -1,4 +1,4 @@
-# Backdit Testing & Verification (`v0.1.19`)
+# Backdit Testing & Verification (`v0.1.20`)
 
 This document inventories the automated test coverage currently verified in this repository and clearly separates local/simulated coverage from real-world WAN milestones that remain unproven.
 
@@ -7,13 +7,13 @@ This document inventories the automated test coverage currently verified in this
 ## 1. Automated Test Suite Summary
 
 Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-stream`, `web/`, and `scripts/web-smoke.mjs`):
-- **Rust library unit tests (`src/lib.rs`):** `525` passed, `0` failed, `0` ignored.
-- **Rust binary unit tests (`src/main.rs`):** `10` passed, `0` failed, `0` ignored.
+- **Rust library unit tests (`src/lib.rs`):** `531` passed, `0` failed, `0` ignored.
+- **Rust binary unit tests (`src/main.rs`):** `12` passed, `0` failed, `0` ignored.
 - **Rust integration test suites (`tests/*.rs`):** `43` passed across `8` integration binaries (`0` ignored).
 - **Rust doc-tests (`src/`):** `3` passed, `0` failed, `0` ignored.
-- **Total Rust tests:** `581` passed, `0` failed, `0` ignored.
+- **Total Rust tests:** `589` passed, `0` failed, `0` ignored.
 - **Vendored `libp2p-stream` tests (`vendor/libp2p-stream`):** `5` unit + `2` doc-tests passed, `0` failed, `0` ignored.
-- **Frontend unit tests (`web/test/*.test.cjs`):** `47` passed, `0` failed.
+- **Frontend unit tests (`web/test/*.test.cjs`):** `49` passed, `0` failed.
 - **Embedded Web UI & API smoke test (`scripts/web-smoke.mjs`):** Automated isolated-CWD end-to-end HTTP verification against the compiled `backdit` binary.
 
 ---
@@ -36,7 +36,7 @@ Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-
    - Synthetic `5 TiB` *metadata* catalog sizing, `redb` batch commit scaling, NTFS-bounded shard directory sharding, Kademlia logarithmic scaling simulation, crypto/RS CPU throughput, and memory-bounded stripe reconstruction.
 
 4. **`tests/economics_simulation_test.rs` (`11` tests):**
-   - Symmetric and asymmetric bilateral `GiB-hour` zero-sum conservation, `64 MiB` starter debt cap enforcement and reciprocal repayment, strict starter-pool isolation (`bytes_stored_by_peer > 0`), bootstrap pool exhaustion, `30d` spend/bank horizons, `40% -> 75%` elastic multiplier taper & 80%-uptime/`FullFetch` lock, Intern `-25` SoftBan + inbound `Store` rejection + prepaid credit slash + offline accrual freeze, owner-delete severance credit vs repair supersession, recovery capsule debt-cap bypass, ledger restoration on capsule hydration, fail-fast `METADATA_SCHEMA_VERSION = 4` rejection of older schema databases, and `v0.1.6` cryptographic binding/anti-substitution/anti-rollback regression coverage (`tests/crypto_binding_v016_test.rs`).
+   - Symmetric and asymmetric bilateral `GiB-hour` zero-sum conservation, `64 MiB` starter debt cap enforcement and reciprocal repayment, strict starter-pool isolation (`bytes_stored_by_peer > 0`), bootstrap pool exhaustion, `30d` spend/bank horizons, `40% -> 75%` elastic multiplier taper & 80%-uptime/`FullFetch` lock, Intern `-25` SoftBan + inbound `Store` rejection + prepaid credit slash + offline accrual freeze, owner-delete severance credit vs repair supersession, recovery capsule debt-cap bypass, ledger restoration on capsule hydration, fail-fast `METADATA_SCHEMA_VERSION = 5` rejection of older schema databases, and `v0.1.6` cryptographic binding/anti-substitution/anti-rollback regression coverage (`tests/crypto_binding_v016_test.rs`).
 
 5. **`tests/protocol_fuzzing_test.rs` (`5` tests):**
    - Frame header length overflow bounds (`MAX_FRAME_BYTES`), control body fuzzing and tampered payload digests, timestamp window and clock-skew rejection, replay protection, and signature mutation checks.

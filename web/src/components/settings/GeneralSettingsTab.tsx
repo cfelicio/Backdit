@@ -66,6 +66,8 @@ export function GeneralSettingsTab({
 }: GeneralSettingsTabProps) {
     const { preference: themePreference, setTheme } = useTheme();
     const [copiedKey, setCopiedKey] = useState<string | null>(null);
+    const quotaLocked =
+        envLockedFields.includes('max_capacity_gb') || envLockedFields.includes('offered_storage_gb');
     const poolLocked = envLockedFields.includes('bootstrap_pool_basis_points');
     const logLocked = envLockedFields.includes('log_level');
 
@@ -132,12 +134,13 @@ export function GeneralSettingsTab({
                 <div className="card-title">STORAGE QUOTA</div>
                 <div className={`grid grid-cols-1 ${advancedMode ? 'md:grid-cols-2' : ''} gap-4`}>
                     <div>
-                        <label htmlFor="settings-quota-gb" className="text-sm mb-2 flex items-center gap-1">
+                        <label htmlFor="settings-quota-gb" className="text-sm mb-2 flex items-center gap-1.5 flex-wrap">
                             <span>Offered Storage Quota (GB, Live)</span>
                             <InfoTooltip
                                 label="Offered Storage Quota"
                                 text="Rule of thumb: offer ~2.2-2.5x your target backup volume (for example, 2.2-2.5 TB offered per 1 TB backed up) to cover 1.75x RS (8+6) redundancy plus repair headroom."
                             />
+                            {quotaLocked && <span className="badge badge-warning">Managed by Docker / env</span>}
                         </label>
                         <div className="flex items-center gap-3">
                             <input
@@ -146,14 +149,15 @@ export function GeneralSettingsTab({
                                 type="number"
                                 min="1"
                                 max="1000000"
+                                disabled={quotaLocked}
                                 value={quotaGB}
                                 onChange={(e) => setQuotaGB(e.target.value)}
-                                className={`input input-mono w-28 text-center ${!validateQuota(quotaGB) ? 'border-[var(--accent-danger)]' : ''}`}
+                                className={`input input-mono w-28 text-center disabled:opacity-60 ${!validateQuota(quotaGB) ? 'border-[var(--accent-danger)]' : ''}`}
                             />
                             <button
                                 type="button"
                                 onClick={handleSaveQuota}
-                                disabled={saving || !validateQuota(quotaGB)}
+                                disabled={quotaLocked || saving || !validateQuota(quotaGB)}
                                 className="btn btn-primary"
                             >
                                 APPLY QUOTA

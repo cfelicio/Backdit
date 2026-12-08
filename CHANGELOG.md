@@ -4,6 +4,17 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.20] - 2026-12-07
+
+### Compatibility
+- **No schema or wire breaking changes:** `METADATA_SCHEMA_VERSION = 5`, `/backdit/1.2.0`, `/backdit/placement-stream/1.2.0`, and the `261`-byte `RecoveryCapsuleHeader` are unchanged. Nodes upgrading from `v0.1.19` do **not** need to wipe `metadata.redb`.
+
+### Fixed
+- **Overwrite durability & transfer cancellation (`AUD-038`):** Prepared durable `JournalKind::Delete` entries for superseded `V1` placements and purged stale `V1` repair jobs atomically inside `finish_backup_with_pack_returning_superseded` (without marking `file_id` in `TABLE_BACKUP_DELETIONS` so `V2` stays repairable and `reap_pending_deletes` guarantees `V1` cleanup across crashes); cleaned up staged `V2` overwrite intents when cancelling `Failed` transfers and propagated Phase 1 retirement errors; and re-checked `latest.status == Completed` after acquiring `upload_driver` to prevent deleting concurrently completed uploads.
+- **Sentinel offline-ban loop, bandwidth concurrency & NAT edge cases (`AUD-042`, `AUD-046`, `AUD-047`):** Skipped permanently non-repairable files (uncommitted uploads, deleting files, non-live packs) in `queue_repairs_for_banned_peer` so `offline_repairs_queued` settles without 10-minute `PeerBanned` incident loops; synchronized `TransferVolumeTracker` rollover/flush snapshots and `TokenBucketRateLimiter::update_rate` burst/rate updates; tracked UPnP mappings in `NatHysteresis` and demoted on `ExpiredExternalAddr` when no direct external addresses remain; and required 2 distinct servers before evicting a confirmed address in `on_v2_probe_failure`.
+- **CLI, autostart/service escaping, env-lock parity & Docker hygiene (`AUD-040`, `AUD-041`, `AUD-043`, `AUD-044`, `AUD-049`):** Hardened Linux systemd `ExecStart=`, Freedesktop `.desktop` double-layer escaping, and Windows `CommandLineToArgvW` trailing-backslash/quote escaping while preserving CLI `--config-dir` in autostart entries; fixed chunked HTTP `usize::MAX - 1` overflow, mid-UTF-8 slicing, unbounded reads, and bare `HTTP/1.1 200` status lines by routing CLI clients through `local_client::parse_response`; unconditionally cleared `BACKDIT_MNEMONIC` before `exec backdit daemon` in `docker/entrypoint.sh`; rejected env-locked edits with `409 Conflict` in `POST /api/v1/config` and normalized empty/whitespace/malformed numeric env vars consistently; tightened `open_browser` loopback authority validation against `@` userinfo bypasses and aligned `tray.rs` to `rundll32.exe`.
+- **Embedded Web UI & docs sync (`AUD-039`, `AUD-044` UI, `AUD-045`, `AUD-048`):** Mirrored active local transfers in refs in `TransferContext.tsx` so completed/failed history preserves filename, true size, `started_at`, destination, and stage label; disabled and badged env-locked Storage Quota controls in `GeneralSettingsTab.tsx`; rendered successful peer-ban confirmations in a neutral status banner instead of the red error banner in `Nodes.tsx`; and cleared remaining stale schema-version / `v0.1.18` doc references across `backdit/` and `backdit-site/`.
+
 ## [0.1.19] - 2026-12-07
 
 ### Breaking (Pre-Launch Alpha Schema Update)

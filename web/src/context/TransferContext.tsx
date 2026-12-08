@@ -104,6 +104,10 @@ export function TransferProvider({ children }: { children: ReactNode }) {
 
   // Rolling 3-5s EMA rate tracker per transfer ID
   const speedMapRef = useRef<Map<string, EmaSpeedState>>(new Map());
+  // Mirror active local transfer metadata in refs so completed/failed history records
+  // can be constructed outside state updaters without losing filename/size/started_at/destination.
+  const localDownloadsRef = useRef<Map<string, TransferItem>>(new Map());
+  const localUploadsRef = useRef<Map<string, TransferItem>>(new Map());
 
   const applyEmaRate = useCallback(
     (key: string, bytesTransferred: number, totalBytes: number, status: TransferItem['status']) => {
@@ -137,24 +141,26 @@ export function TransferProvider({ children }: { children: ReactNode }) {
         emaBps: 0,
         hasRate: false,
       });
+      const initialItem: TransferItem = {
+        id: `dl-${fileId}`,
+        file_id: fileId,
+        direction: 'download',
+        status: 'in_progress',
+        file_name: fileName,
+        file_size: totalBytes,
+        bytes_transferred: 0,
+        percent_complete: 0,
+        eta_seconds: null,
+        speed_bps: 0,
+        started_at: Date.now(),
+        error: null,
+        has_retained_source: false,
+        destination,
+      };
+      localDownloadsRef.current.set(fileId, initialItem);
       setLocalDownloads((prev) => {
         const next = new Map(prev);
-        next.set(fileId, {
-          id: `dl-${fileId}`,
-          file_id: fileId,
-          direction: 'download',
-          status: 'in_progress',
-          file_name: fileName,
-          file_size: totalBytes,
-          bytes_transferred: 0,
-          percent_complete: 0,
-          eta_seconds: null,
-          speed_bps: 0,
-          started_at: Date.now(),
-          error: null,
-          has_retained_source: false,
-          destination,
-        });
+        next.set(fileId, initialItem);
         return next;
       });
     },
@@ -169,55 +175,45 @@ export function TransferProvider({ children }: { children: ReactNode }) {
       status: 'in_progress' | 'completed' | 'failed',
       error?: string
     ) => {
+      const existing = localDownloadsRef.current.get(fileId);
+      const size = totalBytes > 0 ? totalBytes : existing?.file_size ?? bytesReceived;
+      const pct = status === 'completed' ? 100 : calculatePercent(bytesReceived, size);
+      const { speed_bps, eta_seconds } = applyEmaRate(
+        `dl-${fileId}`,
+        status === 'completed' ? size : bytesReceived,
+        size,
+        status
+      );
+      const nowMs = Date.now();
+      const item: TransferItem = {
+        id: existing?.id ?? `dl-${fileId}`,
+        file_id: fileId,
+        direction: 'download',
+        status,
+        file_name: existing?.file_name ?? 'Download',
+        file_size: size,
+        bytes_transferred: status === 'completed' ? size : bytesReceived,
+        percent_complete: pct,
+        eta_seconds,
+        speed_bps,
+        started_at: existing?.started_at ?? nowMs,
+        completed_at: status === 'completed' || status === 'failed' ? nowMs : undefined,
+        error: status === 'failed' ? (error ?? 'Download failed') : null,
+        has_retained_source: false,
+        destination: existing?.destination,
+      };
+      localDownloadsRef.current.set(fileId, item);
       setLocalDownloads((prev) => {
         const next = new Map(prev);
-        const existing = next.get(fileId);
-        const size = totalBytes > 0 ? totalBytes : existing?.file_size ?? bytesReceived;
-        const pct = status === 'completed' ? 100 : calculatePercent(bytesReceived, size);
-        const { speed_bps, eta_seconds } = applyEmaRate(
-          `dl-${fileId}`,
-          status === 'completed' ? size : bytesReceived,
-          size,
-          status
-        );
-        const item: TransferItem = {
-          id: existing?.id ?? `dl-${fileId}`,
-          file_id: fileId,
-          direction: 'download',
-          status,
-          file_name: existing?.file_name ?? 'Download',
-          file_size: size,
-          bytes_transferred: status === 'completed' ? size : bytesReceived,
-          percent_complete: pct,
-          eta_seconds,
-          speed_bps,
-          started_at: existing?.started_at ?? Date.now(),
-          completed_at: status === 'completed' || status === 'failed' ? Date.now() : undefined,
-          error: status === 'failed' ? (error ?? 'Download failed') : null,
-          has_retained_source: false,
-          destination: existing?.destination,
-        };
         next.set(fileId, item);
         return next;
       });
       if (status === 'completed' || status === 'failed') {
-        const size = totalBytes > 0 ? totalBytes : bytesReceived;
-        const pct = status === 'completed' ? 100 : calculatePercent(bytesReceived, size);
         const completedItem: TransferItem = {
-          id: `dl-${fileId}`,
-          file_id: fileId,
-          direction: 'download',
-          status,
-          file_name: 'Download',
-          file_size: size,
-          bytes_transferred: status === 'completed' ? size : bytesReceived,
-          percent_complete: pct,
+          ...item,
           eta_seconds: null,
           speed_bps: 0,
-          started_at: Date.now(),
-          completed_at: Date.now(),
-          error: status === 'failed' ? (error ?? 'Download failed') : null,
-          has_retained_source: false,
+          completed_at: nowMs,
         };
         setHistory((prevHist) =>
           [completedItem, ...prevHist.filter((h) => h.id !== completedItem.id)].slice(
@@ -238,24 +234,26 @@ export function TransferProvider({ children }: { children: ReactNode }) {
         emaBps: 0,
         hasRate: false,
       });
+      const initialItem: TransferItem = {
+        id,
+        file_id: null,
+        direction: 'upload',
+        status: 'in_progress',
+        file_name: fileName,
+        file_size: totalBytes,
+        bytes_transferred: 0,
+        percent_complete: 0,
+        eta_seconds: null,
+        speed_bps: 0,
+        started_at: Date.now(),
+        error: null,
+        has_retained_source: false,
+        stage_label: stageLabel ?? null,
+      };
+      localUploadsRef.current.set(id, initialItem);
       setLocalUploads((prev) => {
         const next = new Map(prev);
-        next.set(id, {
-          id,
-          file_id: null,
-          direction: 'upload',
-          status: 'in_progress',
-          file_name: fileName,
-          file_size: totalBytes,
-          bytes_transferred: 0,
-          percent_complete: 0,
-          eta_seconds: null,
-          speed_bps: 0,
-          started_at: Date.now(),
-          error: null,
-          has_retained_source: false,
-          stage_label: stageLabel ?? null,
-        });
+        next.set(id, initialItem);
         return next;
       });
     },
@@ -272,50 +270,41 @@ export function TransferProvider({ children }: { children: ReactNode }) {
       fileId?: string | null,
       stageLabel?: string | null
     ) => {
+      const existing = localUploadsRef.current.get(id);
+      const totalSize = existing?.file_size ?? bytesTransferred;
+      const effectiveBytes = status === 'completed' ? totalSize : bytesTransferred;
+      const { speed_bps, eta_seconds } = applyEmaRate(id, effectiveBytes, totalSize, status);
+      const nowMs = Date.now();
+      const item: TransferItem = {
+        id,
+        file_id: fileId ?? existing?.file_id ?? null,
+        direction: 'upload',
+        status,
+        file_name: existing?.file_name ?? 'Upload',
+        file_size: totalSize,
+        bytes_transferred: effectiveBytes,
+        percent_complete: status === 'completed' ? 100 : percent,
+        eta_seconds,
+        speed_bps,
+        started_at: existing?.started_at ?? nowMs,
+        completed_at: status === 'completed' || status === 'failed' ? nowMs : undefined,
+        error: status === 'failed' ? (error ?? 'Upload failed') : null,
+        has_retained_source: false,
+        stage_label:
+          stageLabel !== undefined ? stageLabel : (existing?.stage_label ?? null),
+      };
+      localUploadsRef.current.set(id, item);
       setLocalUploads((prev) => {
         const next = new Map(prev);
-        const existing = next.get(id);
-        const totalSize = existing?.file_size ?? bytesTransferred;
-        const effectiveBytes = status === 'completed' ? totalSize : bytesTransferred;
-        const { speed_bps, eta_seconds } = applyEmaRate(id, effectiveBytes, totalSize, status);
-        const item: TransferItem = {
-          id,
-          file_id: fileId ?? existing?.file_id ?? null,
-          direction: 'upload',
-          status,
-          file_name: existing?.file_name ?? 'Upload',
-          file_size: totalSize,
-          bytes_transferred: effectiveBytes,
-          percent_complete: status === 'completed' ? 100 : percent,
-          eta_seconds,
-          speed_bps,
-          started_at: existing?.started_at ?? Date.now(),
-          completed_at: status === 'completed' || status === 'failed' ? Date.now() : undefined,
-          error: status === 'failed' ? (error ?? 'Upload failed') : null,
-          has_retained_source: false,
-          stage_label:
-            stageLabel !== undefined ? stageLabel : (existing?.stage_label ?? null),
-        };
         next.set(id, item);
         return next;
       });
       if (status === 'completed' || status === 'failed') {
         const completedItem: TransferItem = {
-          id,
-          file_id: fileId ?? null,
-          direction: 'upload',
-          status,
-          file_name: 'Upload',
-          file_size: bytesTransferred,
-          bytes_transferred: bytesTransferred,
-          percent_complete: status === 'completed' ? 100 : percent,
+          ...item,
           eta_seconds: null,
           speed_bps: 0,
-          started_at: Date.now(),
-          completed_at: Date.now(),
-          error: status === 'failed' ? (error ?? 'Upload failed') : null,
-          has_retained_source: false,
-          stage_label: stageLabel ?? null,
+          completed_at: nowMs,
         };
         setHistory((prevHist) => [completedItem, ...prevHist.filter((h) => h.id !== id)].slice(0, MAX_HISTORY));
       }

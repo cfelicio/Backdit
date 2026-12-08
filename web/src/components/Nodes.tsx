@@ -61,6 +61,7 @@ export function Nodes() {
     const [friendPeerIds, setFriendPeerIds] = useState<Set<string>>(new Set());
 
     const [banActionError, setBanActionError] = useState<string | null>(null);
+    const [banActionNotice, setBanActionNotice] = useState<string | null>(null);
     const [banInFlightPeerId, setBanInFlightPeerId] = useState<string | null>(null);
     const [refreshNonce, setRefreshNonce] = useState(0);
 
@@ -177,13 +178,14 @@ export function Nodes() {
             return;
         }
         setBanActionError(null);
+        setBanActionNotice(null);
         setBanInFlightPeerId(peerId);
         try {
             const res = await api.banHostedPeer(peerId, {
                 delete_shards: true,
             });
             if (res?.message) {
-                setBanActionError(res.message);
+                setBanActionNotice(res.message);
             }
             setRefreshNonce((n) => n + 1);
         } catch (e) {
@@ -415,8 +417,19 @@ export function Nodes() {
             <div className="card">
                 {activeTab === 'hosting' ? (
                     <div className="space-y-4">
+                        {banActionNotice && (
+                            <div
+                                role="status"
+                                className="p-3 bg-[var(--accent-primary)]/10 border border-[var(--accent-primary)]/30 rounded text-[var(--text-primary)] text-sm"
+                            >
+                                {banActionNotice}
+                            </div>
+                        )}
                         {banActionError && (
-                            <div className="p-3 bg-[var(--accent-danger)]/10 border border-[var(--accent-danger)]/30 rounded text-[var(--accent-danger)] text-sm">
+                            <div
+                                role="alert"
+                                className="p-3 bg-[var(--accent-danger)]/10 border border-[var(--accent-danger)]/30 rounded text-[var(--accent-danger)] text-sm"
+                            >
                                 {banActionError}
                             </div>
                         )}
