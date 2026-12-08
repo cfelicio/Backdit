@@ -219,6 +219,21 @@ pub async fn update_config(
     .into_iter()
     .filter_map(|(supplied, label)| supplied.then_some(label))
     .collect();
+    let locked = crate::config::env_locked_fields();
+    let conflicted: Vec<&str> = changes
+        .iter()
+        .copied()
+        .filter(|field| locked.iter().any(|l| l == field))
+        .collect();
+    if !conflicted.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "Configuration field(s) managed by environment variables: {}",
+                conflicted.join(", ")
+            ),
+        ));
+    }
     let update = state
         .config
         .update_async(&state.workers, move |config| {

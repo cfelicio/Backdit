@@ -528,3 +528,48 @@ fn env_locked_fields_matches_normalized_for_env_overrides() {
     });
     assert!(unread.is_empty(), "unexpected env locks: {unread:?}");
 }
+
+#[test]
+fn empty_whitespace_env_vars_do_not_mask_fallbacks_and_malformed_numbers_fail_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("config.toml");
+    let mut base = BackditConfig::default();
+    base.storage.data_dir = temp.path().join("data");
+    base.storage.chunks_dir = temp.path().join("chunks");
+
+    // Empty primary vars must fall back cleanly, whitespace optional vars must be treated as unset,
+    // and whitespace-padded numeric env vars must parse cleanly.
+    let env_ok = std::collections::HashMap::from([
+        ("BACKDIT_BOOTSTRAP_PEERS", "   "),
+        (
+            "BACKDIT_BOOTNODES",
+            "/ip4/127.0.0.1/tcp/9010/p2p/12D3KooWabc",
+        ),
+        ("BACKDIT_STORAGE_MAX_CAPACITY_GB", ""),
+        ("BACKDIT_OFFERED_STORAGE_GB", " 42 "),
+        ("BACKDIT_API_PORT", " 9123 "),
+        ("BACKDIT_NODE_PROFILE", "  "),
+        ("BACKDIT_ENABLE_IPV6", ""),
+    ]);
+    let normalized = base
+        .clone()
+        .normalized_for_env(&config_path, |k| env_ok.get(k).map(|v| (*v).to_string()))
+        .unwrap();
+    assert_eq!(
+        normalized.network.bootnodes,
+        vec!["/ip4/127.0.0.1/tcp/9010/p2p/12D3KooWabc"]
+    );
+    assert_eq!(normalized.storage.max_capacity_gb, 42);
+    assert_eq!(normalized.storage.offered_storage_gb, Some(42));
+    assert_eq!(normalized.network.api_port, 9123);
+
+    // Malformed numeric env var must return ConfigError::ValidationError (not silently ignore).
+    let env_bad = std::collections::HashMap::from([("BACKDIT_API_PORT", "not-a-port")]);
+    let err = base
+        .normalized_for_env(&config_path, |k| env_bad.get(k).map(|v| (*v).to_string()))
+        .unwrap_err();
+    assert!(
+        matches!(err, ConfigError::ValidationError(_)),
+        "expected ValidationError, got {err:?}"
+    );
+}

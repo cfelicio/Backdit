@@ -68,6 +68,15 @@ pub fn set_cli_config_dir(path: PathBuf) -> Result<(), PathError> {
     Ok(())
 }
 
+/// Returns the explicitly configured config directory if set via `--config-dir` or
+/// `BACKDIT_CONFIG_DIR`, or `None` when using default/portable resolution.
+pub fn explicit_config_dir() -> Option<PathBuf> {
+    if let Some(cli) = CLI_CONFIG_DIR.get() {
+        return Some(cli.clone());
+    }
+    override_dir("BACKDIT_CONFIG_DIR").ok().flatten()
+}
+
 /// Pre-scan process arguments for `--config-dir <DIR>` or `--config-dir=<DIR>` before clap runs.
 pub fn init_cli_config_dir_from_args() -> Result<(), PathError> {
     let mut args = std::env::args_os().skip(1);

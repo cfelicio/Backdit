@@ -134,51 +134,108 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
-fn xdg_exec_quote(input: &str) -> String {
+fn validate_autostart_path(path: &Path) -> anyhow::Result<String> {
+    let text = format_exe_path(path);
+    if text.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        anyhow::bail!("Autostart path contains forbidden control or newline characters");
+    }
+    Ok(text)
+}
+
+/// Quote an argument for a Freedesktop `.desktop` `Exec=` line.
+///
+/// Per the Desktop Entry Specification, `.desktop` string unescaping runs BEFORE `Exec` argument
+/// unquoting, so literal `\`, `"`, `` ` ``, and `$` inside a double-quoted `Exec` token require
+/// double-layer backslash escaping (`\\\\`, `\\"`, `` \\` ``, `\\$`), while `%` is doubled (`%%`).
+fn xdg_exec_quote(input: &str) -> anyhow::Result<String> {
+    if input.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        anyhow::bail!("Linux autostart Exec path contains forbidden control characters");
+    }
     let mut out = String::with_capacity(input.len() + 2);
     out.push('"');
     for ch in input.chars() {
         match ch {
-            '\\' | '"' | '`' | '$' => {
-                out.push('\\');
-                out.push(ch);
-            }
+            '\\' => out.push_str(r"\\\\"),
+            '"' => out.push_str(r#"\\""#),
+            '`' => out.push_str(r"\\`"),
+            '$' => out.push_str(r"\\$"),
             '%' => out.push_str("%%"),
             _ => out.push(ch),
         }
     }
     out.push('"');
-    out
+    Ok(out)
+}
+
+/// Quote a single argument according to Windows `CommandLineToArgvW` / MSVC CRT rules:
+/// runs of backslashes immediately before `"` or the closing quote are doubled, and embedded
+/// quotes are escaped as `\"`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn windows_quote_arg(input: &str) -> anyhow::Result<String> {
+    if input.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        anyhow::bail!("Windows autostart path contains forbidden control characters");
+    }
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in input.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    // Double trailing backslashes so they do not escape the closing quote.
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    Ok(out)
 }
 
 fn active_explicit_config_dir() -> Option<PathBuf> {
-    std::env::var_os("BACKDIT_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    crate::paths::explicit_config_dir()
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn build_windows_run_command(daemon_path: &Path, config_dir: Option<&Path>) -> String {
-    let mut cmd = format!("\"{}\" daemon --background", daemon_path.display());
+fn build_windows_run_command(
+    daemon_path: &Path,
+    config_dir: Option<&Path>,
+) -> anyhow::Result<String> {
+    let exe = windows_quote_arg(&validate_autostart_path(daemon_path)?)?;
+    let mut cmd = format!("{exe} daemon --background");
     if let Some(cfg) = config_dir {
-        cmd.push_str(&format!(" --config-dir \"{}\"", cfg.display()));
+        let quoted_cfg = windows_quote_arg(&validate_autostart_path(cfg)?)?;
+        cmd.push_str(&format!(" --config-dir {quoted_cfg}"));
     }
-    cmd
+    Ok(cmd)
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn build_macos_plist(daemon_path: &Path, config_dir: Option<&Path>) -> String {
+fn build_macos_plist(daemon_path: &Path, config_dir: Option<&Path>) -> anyhow::Result<String> {
+    let exe = validate_autostart_path(daemon_path)?;
     let mut args = format!(
         "        <string>{}</string>\n        <string>daemon</string>",
-        xml_escape(&daemon_path.display().to_string())
+        xml_escape(&exe)
     );
     if let Some(cfg) = config_dir {
+        let cfg_str = validate_autostart_path(cfg)?;
         args.push_str(&format!(
             "\n        <string>--config-dir</string>\n        <string>{}</string>",
-            xml_escape(&cfg.display().to_string())
+            xml_escape(&cfg_str)
         ));
     }
-    format!(
+    Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -196,22 +253,21 @@ fn build_macos_plist(daemon_path: &Path, config_dir: Option<&Path>) -> String {
 </dict>
 </plist>
 "#
-    )
+    ))
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn build_linux_desktop_entry(daemon_path: &Path, config_dir: Option<&Path>) -> String {
-    let mut exec = format!(
-        "{} daemon",
-        xdg_exec_quote(&daemon_path.display().to_string())
-    );
+fn build_linux_desktop_entry(
+    daemon_path: &Path,
+    config_dir: Option<&Path>,
+) -> anyhow::Result<String> {
+    let exe = xdg_exec_quote(&validate_autostart_path(daemon_path)?)?;
+    let mut exec = format!("{exe} daemon");
     if let Some(cfg) = config_dir {
-        exec.push_str(&format!(
-            " --config-dir {}",
-            xdg_exec_quote(&cfg.display().to_string())
-        ));
+        let quoted_cfg = xdg_exec_quote(&validate_autostart_path(cfg)?)?;
+        exec.push_str(&format!(" --config-dir {quoted_cfg}"));
     }
-    format!(
+    Ok(format!(
         r#"[Desktop Entry]
 Type=Application
 Name=Backdit Daemon
@@ -220,7 +276,7 @@ Exec={exec}
 Terminal=false
 StartupNotify=false
 "#
-    )
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -236,7 +292,7 @@ mod platform {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (key, _) = hkcu.create_subkey(REG_KEY)?;
 
-        let command = super::build_windows_run_command(daemon_path, config_dir);
+        let command = super::build_windows_run_command(daemon_path, config_dir)?;
         key.set_value(super::APP_NAME, &command)?;
 
         Ok(())
@@ -292,7 +348,7 @@ mod platform {
         let launch_agents = get_launch_agents_dir()?;
         fs::create_dir_all(&launch_agents)?;
 
-        let plist_content = super::build_macos_plist(daemon_path, config_dir);
+        let plist_content = super::build_macos_plist(daemon_path, config_dir)?;
 
         let path = plist_path()?;
         fs::write(&path, plist_content)?;
@@ -335,7 +391,7 @@ mod platform {
         let autostart_dir = get_autostart_dir()?;
         fs::create_dir_all(&autostart_dir)?;
 
-        let desktop_content = super::build_linux_desktop_entry(daemon_path, config_dir);
+        let desktop_content = super::build_linux_desktop_entry(daemon_path, config_dir)?;
 
         let path = desktop_path()?;
         fs::write(&path, desktop_content)?;
@@ -483,27 +539,38 @@ mod tests {
         let plist = build_macos_plist(
             Path::new("/Users/A&B/Apps/<Backdit>/backdit"),
             Some(Path::new("/Users/A&B/cfg")),
-        );
+        )
+        .unwrap();
         assert!(plist.contains("&amp;"));
         assert!(plist.contains("&lt;Backdit&gt;"));
         assert!(plist.contains("<string>--config-dir</string>"));
         assert!(plist.contains("<string>/Users/A&amp;B/cfg</string>"));
+        assert!(build_macos_plist(Path::new("/tmp/bad\nline/backdit"), None).is_err());
 
+        // Freedesktop .desktop requires double-layer backslash escaping for $, ", `, and \.
         let desktop = build_linux_desktop_entry(
             Path::new("/home/user/$100%dir/backdit"),
-            Some(Path::new("/home/user/my cfg")),
-        );
+            Some(Path::new(r#"/home/user/my "cfg"\x"#)),
+        )
+        .unwrap();
         assert!(desktop.contains(
-            r#"Exec="/home/user/\$100%%dir/backdit" daemon --config-dir "/home/user/my cfg""#
+            r#"Exec="/home/user/\\$100%%dir/backdit" daemon --config-dir "/home/user/my \\"cfg\\"\\\\x""#
         ));
+        assert!(build_linux_desktop_entry(Path::new("/tmp/bad\nline/backdit"), None).is_err());
 
+        // Windows CommandLineToArgvW quoting must double trailing backslashes, escape embedded
+        // quotes, and strip \\?\ verbatim prefixes.
         let win = build_windows_run_command(
-            Path::new(r"C:\Backdit\backdit.exe"),
-            Some(Path::new(r"C:\Backdit\cfg")),
-        );
+            Path::new(r"\\?\C:\Backdit\backdit.exe"),
+            Some(Path::new(r"\\?\C:\Backdit\cfg\")),
+        )
+        .unwrap();
         assert_eq!(
             win,
-            r#""C:\Backdit\backdit.exe" daemon --background --config-dir "C:\Backdit\cfg""#
+            r#""C:\Backdit\backdit.exe" daemon --background --config-dir "C:\Backdit\cfg\\""#
         );
+        let win_quote = windows_quote_arg(r#"C:\a\"b\"#).unwrap();
+        assert_eq!(win_quote, r#""C:\a\\\"b\\""#);
+        assert!(build_windows_run_command(Path::new("C:\\bad\r\n\\backdit.exe"), None).is_err());
     }
 }

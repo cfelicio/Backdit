@@ -60,28 +60,24 @@ async fn print_status() -> anyhow::Result<()> {
         token_str
     );
 
+    const MAX_STATUS_RESPONSE_BYTES: u64 = 1024 * 1024;
     stream.write_all(request.as_bytes()).await?;
-    let mut response = String::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response)).await??;
-
-    let (head, raw_body) = match response.split_once("\r\n\r\n") {
-        Some((h, b)) => (h, b),
-        None => anyhow::bail!("Malformed HTTP response from local API daemon"),
-    };
-    let status_line = head.lines().next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = if head.lines().any(|l| {
-        l.to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-    }) {
-        decode_chunked_body(raw_body)?
-    } else {
-        raw_body.to_string()
-    };
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        stream
+            .take(MAX_STATUS_RESPONSE_BYTES + 1)
+            .read_to_end(&mut raw),
+    )
+    .await??;
+    if raw.len() as u64 > MAX_STATUS_RESPONSE_BYTES {
+        anyhow::bail!("Local API status response exceeded maximum size");
+    }
+    let parsed_http = backdit::api::local_client::parse_response(&raw)
+        .map_err(|e| anyhow::anyhow!("Malformed HTTP response from local API daemon: {e}"))?;
+    let status_code = parsed_http.status;
+    let body = String::from_utf8(parsed_http.body)
+        .map_err(|_| anyhow::anyhow!("Non-UTF-8 response body from local API daemon"))?;
     if status_code != 200 {
         if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(&body)
             && let Some(msg) = err_json
@@ -91,7 +87,7 @@ async fn print_status() -> anyhow::Result<()> {
         {
             anyhow::bail!("Local API returned HTTP {status_code}: {msg}");
         }
-        anyhow::bail!("Local API returned HTTP {status_code} ({status_line})");
+        anyhow::bail!("Local API returned HTTP {status_code}");
     }
 
     let status: serde_json::Value = serde_json::from_str(&body)?;
@@ -193,28 +189,6 @@ async fn print_status() -> anyhow::Result<()> {
     println!("==============================================================================");
 
     Ok(())
-}
-
-fn decode_chunked_body(raw: &str) -> anyhow::Result<String> {
-    let mut out = String::new();
-    let mut rest = raw;
-    loop {
-        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
-            anyhow::bail!("Malformed chunked HTTP response from local API daemon");
-        };
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| anyhow::anyhow!("Invalid chunk length in HTTP response"))?;
-        if size == 0 {
-            break;
-        }
-        if after_size.len() < size + 2 {
-            anyhow::bail!("Truncated chunked HTTP response from local API daemon");
-        }
-        out.push_str(&after_size[..size]);
-        rest = &after_size[size + 2..];
-    }
-    Ok(out)
 }
 
 /// Round tiny and non-finite values to a clean `0.00` so `-0.0`/`-0.001` never prints as `+-0.00`.

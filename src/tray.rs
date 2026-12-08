@@ -289,8 +289,10 @@ fn open_web_ui_from_tray(state: &Arc<Mutex<TraySharedState>>) {
     } else {
         Zeroizing::new(format!("http://127.0.0.1:{port}"))
     };
-    let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "start", "", url.as_str()])
+    // Invoke rundll32 directly rather than `cmd /C start` so shell metacharacters
+    // can never be interpreted.
+    let mut cmd = Command::new("rundll32.exe");
+    cmd.args(["url.dll,FileProtocolHandler", url.as_str()])
         .creation_flags(CREATE_NO_WINDOW);
     if let Err(err) = cmd.spawn() {
         tracing::warn!(error = %err, "Failed to open Backdit Web UI from system tray");

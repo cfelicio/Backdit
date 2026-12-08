@@ -60,36 +60,71 @@ impl BackditConfig {
                 .unwrap_or(Path::new("host_store.key")),
             base,
         )?);
-        if let Some(val) = env("BACKDIT_STORAGE_BOOTSTRAP_POOL_BPS")
-            && let Ok(bps) = val.parse::<u16>()
-        {
+        let non_empty_env = |name: &str| {
+            env(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let parse_num = |name: &str, val: &str| -> Result<u64, ConfigError> {
+            val.parse::<u64>()
+                .map_err(|_| ConfigError::ValidationError(format!("Invalid {name} value: {val}")))
+        };
+        if let Some(val) = non_empty_env("BACKDIT_STORAGE_BOOTSTRAP_POOL_BPS") {
+            let bps = u16::try_from(parse_num("BACKDIT_STORAGE_BOOTSTRAP_POOL_BPS", &val)?)
+                .map_err(|_| {
+                    ConfigError::ValidationError(format!(
+                        "Invalid BACKDIT_STORAGE_BOOTSTRAP_POOL_BPS value: {val}"
+                    ))
+                })?;
             config.storage.bootstrap_pool_basis_points = bps;
         }
-        if let Some(val) = env("BACKDIT_DEFAULT_STRIPE_MIB") {
-            let mib = val.parse::<u32>().map_err(|_| {
-                ConfigError::ValidationError(format!(
-                    "Invalid BACKDIT_DEFAULT_STRIPE_MIB value: {val}"
-                ))
-            })?;
+        if let Some(val) = non_empty_env("BACKDIT_DEFAULT_STRIPE_MIB") {
+            let mib =
+                u32::try_from(parse_num("BACKDIT_DEFAULT_STRIPE_MIB", &val)?).map_err(|_| {
+                    ConfigError::ValidationError(format!(
+                        "Invalid BACKDIT_DEFAULT_STRIPE_MIB value: {val}"
+                    ))
+                })?;
             config.storage.default_stripe_mib = mib;
         }
-        if let Some(val) = env("BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_THRESHOLD_BPS")
-            && let Ok(bps) = val.parse::<u16>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_THRESHOLD_BPS") {
+            let bps = u16::try_from(parse_num(
+                "BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_THRESHOLD_BPS",
+                &val,
+            )?)
+            .map_err(|_| {
+                ConfigError::ValidationError(format!(
+                    "Invalid BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_THRESHOLD_BPS value: {val}"
+                ))
+            })?;
             config.storage.bootstrap_reclaim_threshold_bps = bps;
         }
-        if let Some(val) = env("BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_TARGET_BPS")
-            && let Ok(bps) = val.parse::<u16>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_TARGET_BPS") {
+            let bps = u16::try_from(parse_num(
+                "BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_TARGET_BPS",
+                &val,
+            )?)
+            .map_err(|_| {
+                ConfigError::ValidationError(format!(
+                    "Invalid BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_TARGET_BPS value: {val}"
+                ))
+            })?;
             config.storage.bootstrap_reclaim_target_bps = bps;
         }
-        if let Some(val) = env("BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_IDLE_DAYS")
-            && let Ok(days) = val.parse::<u32>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_IDLE_DAYS") {
+            let days = u32::try_from(parse_num(
+                "BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_IDLE_DAYS",
+                &val,
+            )?)
+            .map_err(|_| {
+                ConfigError::ValidationError(format!(
+                    "Invalid BACKDIT_STORAGE_BOOTSTRAP_RECLAIM_IDLE_DAYS value: {val}"
+                ))
+            })?;
             config.storage.bootstrap_reclaim_idle_days = days;
         }
-        if let Some(val) = env("BACKDIT_NODE_PROFILE") {
-            match val.trim().to_ascii_lowercase().as_str() {
+        if let Some(val) = non_empty_env("BACKDIT_NODE_PROFILE") {
+            match val.to_ascii_lowercase().as_str() {
                 "desktop" => config.network.profile = NetworkProfile::Desktop,
                 "bootstrap" => config.network.profile = NetworkProfile::Bootstrap,
                 "seed" => config.network.profile = NetworkProfile::Seed,
@@ -100,58 +135,74 @@ impl BackditConfig {
                 }
             }
         }
-        if let Some(val) = env("BACKDIT_MAX_INCOMING_CONNECTIONS")
-            && let Ok(max_in) = val.parse::<u32>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_MAX_INCOMING_CONNECTIONS") {
+            let max_in = u32::try_from(parse_num("BACKDIT_MAX_INCOMING_CONNECTIONS", &val)?)
+                .map_err(|_| {
+                    ConfigError::ValidationError(format!(
+                        "Invalid BACKDIT_MAX_INCOMING_CONNECTIONS value: {val}"
+                    ))
+                })?;
             config.network.max_incoming_connections = Some(max_in);
         }
-        if let Some(val) = env("BACKDIT_MAX_OUTGOING_CONNECTIONS")
-            && let Ok(max_out) = val.parse::<u32>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_MAX_OUTGOING_CONNECTIONS") {
+            let max_out = u32::try_from(parse_num("BACKDIT_MAX_OUTGOING_CONNECTIONS", &val)?)
+                .map_err(|_| {
+                    ConfigError::ValidationError(format!(
+                        "Invalid BACKDIT_MAX_OUTGOING_CONNECTIONS value: {val}"
+                    ))
+                })?;
             config.network.max_outgoing_connections = Some(max_out);
         }
-        if let Some(val) = env("BACKDIT_MAX_READY_SESSIONS")
-            && let Ok(max_ready) = val.parse::<usize>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_MAX_READY_SESSIONS") {
+            let max_ready = usize::try_from(parse_num("BACKDIT_MAX_READY_SESSIONS", &val)?)
+                .map_err(|_| {
+                    ConfigError::ValidationError(format!(
+                        "Invalid BACKDIT_MAX_READY_SESSIONS value: {val}"
+                    ))
+                })?;
             config.network.max_ready_sessions = Some(max_ready);
         }
-        if let Some(val) = env("BACKDIT_P2P_PORT")
-            && let Ok(port) = val.parse::<u16>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_P2P_PORT") {
+            let port = u16::try_from(parse_num("BACKDIT_P2P_PORT", &val)?).map_err(|_| {
+                ConfigError::ValidationError(format!("Invalid BACKDIT_P2P_PORT value: {val}"))
+            })?;
             config.network.port = port;
         }
-        if let Some(val) = env("BACKDIT_API_PORT")
-            && let Ok(port) = val.parse::<u16>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_API_PORT") {
+            let port = u16::try_from(parse_num("BACKDIT_API_PORT", &val)?).map_err(|_| {
+                ConfigError::ValidationError(format!("Invalid BACKDIT_API_PORT value: {val}"))
+            })?;
             config.network.api_port = port;
         }
-        if let Some(val) = env("BACKDIT_ENABLE_IPV6") {
+        if let Some(val) = non_empty_env("BACKDIT_ENABLE_IPV6") {
             config.network.enable_ipv6 = parse_bool_env("BACKDIT_ENABLE_IPV6", &val)?;
         }
-        if let Some(val) = env("BACKDIT_ENABLE_UPNP") {
+        if let Some(val) = non_empty_env("BACKDIT_ENABLE_UPNP") {
             config.network.enable_upnp = Some(parse_bool_env("BACKDIT_ENABLE_UPNP", &val)?);
         }
-        if let Some(val) = env("BACKDIT_ENABLE_RELAY_SERVER") {
+        if let Some(val) = non_empty_env("BACKDIT_ENABLE_RELAY_SERVER") {
             config.network.enable_relay_server =
                 Some(parse_bool_env("BACKDIT_ENABLE_RELAY_SERVER", &val)?);
         }
-        if let Some(val) = env("BACKDIT_ALLOW_LOCAL_PEERS") {
+        if let Some(val) = non_empty_env("BACKDIT_ALLOW_LOCAL_PEERS") {
             config.network.allow_local_peers =
                 Some(parse_bool_env("BACKDIT_ALLOW_LOCAL_PEERS", &val)?);
         }
-        if let Some(val) = env("BACKDIT_ALLOW_DEGRADED_OPEN_MESH") {
+        if let Some(val) = non_empty_env("BACKDIT_ALLOW_DEGRADED_OPEN_MESH") {
             config.network.allow_degraded_open_mesh =
                 parse_bool_env("BACKDIT_ALLOW_DEGRADED_OPEN_MESH", &val)?;
         }
-        if let Some(val) = env("BACKDIT_BOOTSTRAP_PEERS").or_else(|| env("BACKDIT_BOOTNODES")) {
+        if let Some(val) =
+            non_empty_env("BACKDIT_BOOTSTRAP_PEERS").or_else(|| non_empty_env("BACKDIT_BOOTNODES"))
+        {
             config.network.bootnodes = val
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        if let Some(val) =
-            env("BACKDIT_EXTERNAL_ADDRESSES").or_else(|| env("BACKDIT_EXTERNAL_ADDR"))
+        if let Some(val) = non_empty_env("BACKDIT_EXTERNAL_ADDRESSES")
+            .or_else(|| non_empty_env("BACKDIT_EXTERNAL_ADDR"))
         {
             config.network.external_addresses = val
                 .split(',')
@@ -159,40 +210,31 @@ impl BackditConfig {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        if let Some(val) = env("BACKDIT_STORAGE_MAX_BYTES")
-            && let Ok(bytes) = val.parse::<u64>()
-        {
+        if let Some(val) = non_empty_env("BACKDIT_STORAGE_MAX_BYTES") {
+            let bytes = parse_num("BACKDIT_STORAGE_MAX_BYTES", &val)?;
             let gb = bytes.div_ceil(1024 * 1024 * 1024);
             config.storage.max_capacity_gb = gb;
             config.storage.offered_storage_gb = Some(gb);
         }
-        if let Some(val) =
-            env("BACKDIT_STORAGE_MAX_CAPACITY_GB").or_else(|| env("BACKDIT_OFFERED_STORAGE_GB"))
-            && let Ok(gb) = val.parse::<u64>()
+        if let Some(val) = non_empty_env("BACKDIT_STORAGE_MAX_CAPACITY_GB")
+            .or_else(|| non_empty_env("BACKDIT_OFFERED_STORAGE_GB"))
         {
+            let gb = parse_num("BACKDIT_OFFERED_STORAGE_GB", &val)?;
             config.storage.max_capacity_gb = gb;
             config.storage.offered_storage_gb = Some(gb);
         }
-        if let Some(val) = env("BACKDIT_MONTHLY_TRANSFER_CAP_GIB") {
-            let trimmed = val.trim();
-            if trimmed.is_empty() {
-                config.bandwidth.max_monthly_transfer_gib = None;
-            } else {
-                let cap = trimmed.parse::<u32>().map_err(|_| {
+        if let Some(val) = non_empty_env("BACKDIT_MONTHLY_TRANSFER_CAP_GIB") {
+            let cap = u32::try_from(parse_num("BACKDIT_MONTHLY_TRANSFER_CAP_GIB", &val)?).map_err(
+                |_| {
                     ConfigError::ValidationError(format!(
                         "Invalid BACKDIT_MONTHLY_TRANSFER_CAP_GIB value: {val}"
                     ))
-                })?;
-                config.bandwidth.max_monthly_transfer_gib = Some(cap);
-            }
+                },
+            )?;
+            config.bandwidth.max_monthly_transfer_gib = Some(cap);
         }
-        if let Some(val) = env("BACKDIT_WEB_UI_DIR") {
-            let trimmed = val.trim();
-            config.web_ui_dir = if trimmed.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(trimmed))
-            };
+        if let Some(val) = non_empty_env("BACKDIT_WEB_UI_DIR") {
+            config.web_ui_dir = Some(PathBuf::from(val));
         }
         // Consolidate repair bandwidth settings so `RepairConfig::bytes_per_second` and
         // `BandwidthConfig::repair_bandwidth_bytes_per_sec` share one authoritative value.

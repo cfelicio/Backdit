@@ -89,4 +89,8 @@ if [ ! -f "$CONFIG_PATH" ] || [ ! -f "$IDENTITY_PATH" ]; then
   fi
 fi
 
+# Unconditionally clear BACKDIT_MNEMONIC so initialized container restarts never expose
+# the recovery mnemonic in the running daemon's environment.
+unset BACKDIT_MNEMONIC
+
 exec backdit daemon "$@"

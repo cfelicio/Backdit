@@ -217,19 +217,29 @@ fn fetch_checkpoint_from_running_daemon(
         let req = format!(
             "GET /api/v1/recovery/checkpoint HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         );
+        const MAX_CHECKPOINT_RESPONSE_BYTES: u64 = 1024 * 1024;
         stream.write_all(req.as_bytes()).await?;
-        let mut response = String::new();
-        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
-            .await??;
-        let Some((headers, body)) = response.split_once("\r\n\r\n") else {
+        let mut raw = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            stream
+                .take(MAX_CHECKPOINT_RESPONSE_BYTES + 1)
+                .read_to_end(&mut raw),
+        )
+        .await??;
+        if raw.len() as u64 > MAX_CHECKPOINT_RESPONSE_BYTES {
+            bail!("Local API checkpoint response exceeded maximum size");
+        }
+        let Ok(parsed_http) = backdit::api::local_client::parse_response(&raw) else {
             return Ok(None);
         };
-        let status_line = headers.lines().next().unwrap_or("");
-        if status_line.contains(" 200 ") {
-            let parsed: serde_json::Value = serde_json::from_str(body)?;
+        let body = String::from_utf8(parsed_http.body)
+            .map_err(|_| anyhow::anyhow!("Non-UTF-8 response body from local API daemon"))?;
+        if parsed_http.status == 200 {
+            let parsed: serde_json::Value = serde_json::from_str(&body)?;
             return Ok(Some(parsed));
         }
-        if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(body)
+        if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(&body)
             && let Some(msg) = err_json
                 .get("message")
                 .or_else(|| err_json.get("error"))
@@ -237,7 +247,7 @@ fn fetch_checkpoint_from_running_daemon(
         {
             bail!("{msg}");
         }
-        bail!("Daemon returned error status: {status_line}");
+        bail!("Daemon returned error status: HTTP {}", parsed_http.status);
     })
 }
 

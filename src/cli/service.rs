@@ -49,26 +49,7 @@ pub fn install_service() -> anyhow::Result<()> {
     let exe_path = std::env::current_exe()?;
     let config_dir = backdit::paths::try_config_dir().ok();
     #[cfg(target_os = "linux")]
-    let contents = {
-        let mut exec_line = format!("\"{}\" daemon", exe_path.display());
-        if let Some(ref cfg) = config_dir {
-            exec_line.push_str(&format!(" --config-dir \"{}\"", cfg.display()));
-        }
-        Some(format!(
-            "[Unit]\n\
-             Description=Backdit P2P Backup Storage Daemon\n\
-             After=network-online.target\n\
-             Wants=network-online.target\n\n\
-             [Service]\n\
-             Type=simple\n\
-             ExecStart={exec_line}\n\
-             Restart=on-failure\n\
-             RestartSec=5\n\
-             LimitMEMLOCK=256M\n\n\
-             [Install]\n\
-             WantedBy=multi-user.target\n"
-        ))
-    };
+    let contents = Some(build_systemd_unit(&exe_path, config_dir.as_deref())?);
     #[cfg(not(target_os = "linux"))]
     let contents = None;
 
@@ -135,6 +116,84 @@ pub fn uninstall_service() -> anyhow::Result<()> {
 fn get_service_manager() -> anyhow::Result<Box<dyn ServiceManager>> {
     let manager = <dyn ServiceManager>::native()?;
     Ok(manager)
+}
+
+/// Quote a single argument for a systemd `ExecStart=` double-quoted token, rejecting control/newline
+/// characters and escaping `\`, `"`, and `%` specifiers.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn systemd_exec_quote(input: &str) -> anyhow::Result<String> {
+    if input.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        anyhow::bail!("Systemd ExecStart path contains forbidden control or newline characters");
+    }
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn build_systemd_unit(
+    exe_path: &std::path::Path,
+    config_dir: Option<&std::path::Path>,
+) -> anyhow::Result<String> {
+    let mut exec_line = format!(
+        "{} daemon",
+        systemd_exec_quote(&exe_path.to_string_lossy())?
+    );
+    if let Some(cfg) = config_dir {
+        exec_line.push_str(&format!(
+            " --config-dir {}",
+            systemd_exec_quote(&cfg.to_string_lossy())?
+        ));
+    }
+    Ok(format!(
+        "[Unit]\n\
+         Description=Backdit P2P Backup Storage Daemon\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exec_line}\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         LimitMEMLOCK=256M\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    ))
+}
+
+#[cfg(test)]
+mod systemd_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn systemd_unit_escapes_specifiers_quotes_backslashes_and_rejects_newlines() {
+        let unit = build_systemd_unit(
+            Path::new(r#"/opt/backdit/%h/bin/"backdit""#),
+            Some(Path::new(r"/etc/backdit\cfg%i")),
+        )
+        .unwrap();
+        assert!(unit.contains(
+            r#"ExecStart="/opt/backdit/%%h/bin/\"backdit\"" daemon --config-dir "/etc/backdit\\cfg%%i""#
+        ));
+        assert!(build_systemd_unit(Path::new("/opt/backdit\nExecStart=/bin/sh"), None).is_err());
+        assert!(
+            build_systemd_unit(
+                Path::new("/usr/bin/backdit"),
+                Some(Path::new("/etc/backdit\r\nUser=root"))
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(all(test, windows))]

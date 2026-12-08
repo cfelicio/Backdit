@@ -55,11 +55,37 @@ fn validate_launch_code(code: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Open a URL in the OS default browser.
-pub fn open_browser(url: &str) -> anyhow::Result<()> {
-    if !url.starts_with("http://127.0.0.1:") {
+/// Validate that `url` is strictly a loopback `http://127.0.0.1:<port>[/...]` URL with no
+/// `@` userinfo, whitespace, or control characters.
+fn validate_loopback_url(url: &str) -> anyhow::Result<()> {
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '@')
+    {
+        anyhow::bail!("Refusing to open malformed or non-loopback Backdit Web UI URL");
+    }
+    let Some(after_scheme) = url.strip_prefix("http://127.0.0.1:") else {
+        anyhow::bail!("Refusing to open non-loopback Backdit Web UI URL");
+    };
+    let (port_str, rest) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Refusing to open non-loopback Backdit Web UI URL"))?;
+    if port == 0 {
+        anyhow::bail!("Refusing to open invalid loopback port 0");
+    }
+    if !rest.is_empty() && !rest.starts_with('/') {
         anyhow::bail!("Refusing to open non-loopback Backdit Web UI URL");
     }
+    Ok(())
+}
+
+/// Open a URL in the OS default browser.
+pub fn open_browser(url: &str) -> anyhow::Result<()> {
+    validate_loopback_url(url)?;
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -146,19 +172,23 @@ async fn request_launch_code(port: u16, token: &str) -> anyhow::Result<Zeroizing
     tokio::time::timeout(
         Duration::from_secs(5),
         stream
-            .take(MAX_LAUNCH_CODE_RESPONSE_BYTES)
+            .take(MAX_LAUNCH_CODE_RESPONSE_BYTES + 1)
             .read_to_end(&mut response),
     )
     .await
     .map_err(|_| anyhow::anyhow!("Timed out reading launch code response from Backdit API"))??;
-    let text = Zeroizing::new(String::from_utf8_lossy(&response).into_owned());
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| anyhow::anyhow!("Invalid HTTP response from Backdit API"))?;
-    let status_line = head.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
-        anyhow::bail!("Launch code request rejected ({status_line})");
+    if response.len() as u64 > MAX_LAUNCH_CODE_RESPONSE_BYTES {
+        anyhow::bail!("Launch code response from Backdit API exceeded maximum size");
     }
+    let parsed_http = backdit::api::local_client::parse_response(&response)
+        .map_err(|e| anyhow::anyhow!("Invalid HTTP response from Backdit API: {e}"))?;
+    if parsed_http.status != 200 {
+        anyhow::bail!("Launch code request rejected (HTTP {})", parsed_http.status);
+    }
+    let body = Zeroizing::new(
+        String::from_utf8(parsed_http.body)
+            .map_err(|_| anyhow::anyhow!("Non-UTF-8 launch code response from Backdit API"))?,
+    );
     let parsed: MintLaunchCodeBody = serde_json::from_str(body.trim())?;
     validate_launch_code(&parsed.code)?;
     Ok(Zeroizing::new(parsed.code))
@@ -232,7 +262,7 @@ pub fn run_web(port: Option<u16>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_launch_code;
+    use super::{validate_launch_code, validate_loopback_url};
 
     #[test]
     fn launch_code_validation_rejects_malformed_and_injection_payloads() {
@@ -242,5 +272,16 @@ mod tests {
         assert!(validate_launch_code(&format!("{}&calc", &valid[..59])).is_err());
         assert!(validate_launch_code(&format!("{}\" & calc", &valid[..55])).is_err());
         assert!(validate_launch_code(&format!("{}g", &valid[..63])).is_err());
+    }
+
+    #[test]
+    fn loopback_url_validation_rejects_userinfo_and_non_loopback_authorities() {
+        assert!(validate_loopback_url("http://127.0.0.1:9011").is_ok());
+        assert!(validate_loopback_url("http://127.0.0.1:9011/#code=deadbeef").is_ok());
+        assert!(validate_loopback_url("http://127.0.0.1:9011@evil.example/").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1:9011.evil.example/").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1:0/").is_err());
+        assert!(validate_loopback_url("https://127.0.0.1:9011/").is_err());
+        assert!(validate_loopback_url("http://127.0.0.1:9011/\n").is_err());
     }
 }

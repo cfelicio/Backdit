@@ -161,11 +161,17 @@ fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, DaemonClientError> {
         if size == 0 {
             return Ok(out);
         }
-        if rest.len() < size + 2 {
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| bad("chunk size overflow"))?;
+        if rest.len() < needed {
             return Err(bad("truncated chunk"));
         }
+        if &rest[size..needed] != b"\r\n" {
+            return Err(bad("missing chunk terminator"));
+        }
         out.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[needed..];
     }
 }
 
@@ -778,6 +784,27 @@ mod tests {
         assert_eq!(r.into_json().unwrap(), json!({"a": 1}));
         assert!(parse_response(b"garbage").is_err());
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}").is_err());
+
+        // RFC 9112 status line without trailing reason phrase or space.
+        let bare_200 = parse_response(b"HTTP/1.1 200\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert_eq!(bare_200.status, 200);
+        assert_eq!(bare_200.body, b"{}");
+
+        // Multi-byte UTF-8 character ("🚀" = F0 9F 9A 80) split across chunks must decode cleanly.
+        let mut utf8_chunked = b"HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n".to_vec();
+        utf8_chunked.extend_from_slice(&[0xF0, 0x9F]);
+        utf8_chunked.extend_from_slice(b"\r\n2\r\n");
+        utf8_chunked.extend_from_slice(&[0x9A, 0x80]);
+        utf8_chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let parsed_utf8 = parse_response(&utf8_chunked).unwrap();
+        assert_eq!(std::str::from_utf8(&parsed_utf8.body).unwrap(), "🚀");
+
+        // usize::MAX - 1 chunk length must return Protocol error without integer overflow or panic.
+        let overflow_hex = format!(
+            "HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\nabc\r\n0\r\n\r\n",
+            usize::MAX - 1
+        );
+        assert!(parse_response(overflow_hex.as_bytes()).is_err());
     }
 
     #[test]
