@@ -405,10 +405,7 @@ impl Controller {
             .ok_or_else(|| ControllerError::FileNotFound {
                 path: PathBuf::new(),
             })?;
-        if matches!(
-            transfer.status,
-            TransferStatus::Completed | TransferStatus::Failed
-        ) {
+        if transfer.status == TransferStatus::Completed {
             self.metadata_work(move |db| db.delete_transfer(&id))
                 .await?;
             return Ok(());
@@ -448,6 +445,13 @@ impl Controller {
         let Some(latest) = self.metadata_work(move |db| db.get_transfer(&id)).await? else {
             return Ok(());
         };
+        // Re-check after acquiring upload_driver: an in-progress upload may have committed
+        // concurrently while we waited for its driver to exit. Never delete a completed file.
+        if latest.status == TransferStatus::Completed {
+            self.metadata_work(move |db| db.delete_transfer(&id))
+                .await?;
+            return Ok(());
+        }
         if latest.direction == TransferDirection::Upload
             && let Some(file_id) = latest.file_id
         {
@@ -455,16 +459,17 @@ impl Controller {
                 .metadata_work(move |db| db.get_pending_backup_intent(file_id))
                 .await?;
             if let Some(pending) = pending_overwrite {
-                // Cancelling an in-progress overwrite must only clean up the staged V2 shards
-                // and leave the committed V1 manifest, intent, and placements completely intact.
-                let _ = self.retire_backup_intent_placements(&pending, false).await;
+                // Cancelling an in-progress or failed overwrite must only clean up the staged V2
+                // shards and leave the committed V1 manifest, intent, and placements intact.
+                self.retire_backup_intent_placements(&pending, false)
+                    .await?;
                 let version = pending.file_version_id;
                 let chunks = latest.total_chunks;
                 self.metadata_work(move |db| {
                     db.clear_pending_backup_intent(file_id, version, chunks)
                 })
                 .await?;
-            } else {
+            } else if latest.status != TransferStatus::Failed {
                 let has_intent = self
                     .metadata_work(move |db| Ok(db.get_backup_intent(file_id)?.is_some()))
                     .await?;

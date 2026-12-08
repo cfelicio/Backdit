@@ -955,7 +955,7 @@ pub(super) fn handle_upnp_event(
             }
             info!(external_addr = %addr, "🧭 UPnP mapped external address");
             swarm.add_external_address(addr.clone());
-            ctx.nat_hysteresis.on_upnp_external();
+            ctx.nat_hysteresis.on_upnp_external(&addr);
 
             // If UPnP succeeded, we have a working inbound mapping and can participate
             // as a full DHT node immediately.
@@ -970,6 +970,19 @@ pub(super) fn handle_upnp_event(
         } => {
             info!(external_addr = %addr, "🧭 UPnP external address expired");
             swarm.remove_external_address(&addr);
+            let has_other_direct = swarm
+                .external_addresses()
+                .any(crate::network::address_hygiene::is_direct_routable_external_addr);
+            if ctx.nat_hysteresis.on_upnp_expired(&addr, has_other_direct) {
+                info!(
+                    external_addr = %addr,
+                    "🔒 UPnP external address expired with no remaining direct external addresses; demoting PUBLIC -> PRIVATE"
+                );
+                swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .set_mode(Some(KadMode::Client));
+            }
         }
         upnp::Event::GatewayNotFound | upnp::Event::NonRoutableGateway => {
             if !*ctx.upnp_unavailable_logged {

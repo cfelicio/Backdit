@@ -518,9 +518,88 @@ impl MetadataDb {
             dirty_keys.push(super::DirtyRecoveryKey::Pack(manifest.id));
             dirty_keys.extend(members.iter().map(|m| super::DirtyRecoveryKey::File(m.id)));
         }
+        let mut ledger_deltas = Vec::new();
+        if let Some(ref prior) = superseded_intent {
+            // Purge stale V1 repair jobs without marking file_id in TABLE_BACKUP_DELETIONS
+            // (V2 is live and must remain repairable).
+            super::repair_ops::purge_repair_jobs_for_version(
+                &transaction,
+                prior.file_id,
+                prior.file_version_id,
+            )?;
+            // Durably prepare JournalKind::Delete entries for every committed V1 placement inside
+            // this same Immediate transaction so Sentinel::reap_pending_deletes guarantees
+            // retirement even across a crash or Phase 2 network error.
+            let mut low = [0u8; 74];
+            let mut high = [u8::MAX; 74];
+            low[..16].copy_from_slice(prior.file_id.as_bytes());
+            low[16..32].copy_from_slice(prior.file_version_id.as_bytes());
+            high[..16].copy_from_slice(prior.file_id.as_bytes());
+            high[16..32].copy_from_slice(prior.file_version_id.as_bytes());
+            let mut v1_placements = Vec::new();
+            let mut seen_pids = HashSet::new();
+            {
+                let index_table = transaction.open_table(TABLE_PLACEMENT_INDEX)?;
+                let placements_table = transaction.open_table(TABLE_PLACEMENTS)?;
+                for item in index_table.range(low.as_slice()..=high.as_slice())? {
+                    let (key, _) = item?;
+                    if key.value().len() != 74 {
+                        return Err(invalid("invalid placement index key"));
+                    }
+                    let pid = PlacementId::from_bytes(
+                        key.value()[42..]
+                            .try_into()
+                            .map_err(|_| invalid("invalid placement id in index"))?,
+                    );
+                    if !seen_pids.insert(pid) {
+                        continue;
+                    }
+                    if let Some(raw) = placements_table.get(pid.as_bytes().as_slice())? {
+                        let row: PlacementRecord = deserialize(raw.value())?;
+                        if row.state == PlacementState::Committed && row.receipt.is_some() {
+                            v1_placements.push(row);
+                        }
+                    }
+                }
+            }
+            if !v1_placements.is_empty() {
+                let now_ts = crate::common::time::unix_timestamp()
+                    .unwrap_or(transfer.updated_at)
+                    .max(transfer.updated_at);
+                let mut prepared_entries: Vec<(super::JournalEntry, [PlacementRecord; 1])> =
+                    Vec::with_capacity(v1_placements.len());
+                for mut row in v1_placements {
+                    let ts = now_ts.max(row.updated_at);
+                    row.state = PlacementState::DeletePending;
+                    row.updated_at = ts;
+                    dirty_keys.push(super::DirtyRecoveryKey::Placement(row.id));
+                    let entry = super::JournalEntry {
+                        id: Uuid::new_v4(),
+                        owner_account_id: row.owner_account_id,
+                        kind: super::JournalKind::Delete,
+                        state: super::JournalState::Prepared,
+                        revision: 0,
+                        placements: vec![row.id],
+                        created_at: ts,
+                        updated_at: ts,
+                    };
+                    prepared_entries.push((entry, [row]));
+                }
+                let batch: Vec<(&super::JournalEntry, &[PlacementRecord])> = prepared_entries
+                    .iter()
+                    .map(|(e, p)| (e, p.as_slice()))
+                    .collect();
+                ledger_deltas = super::journal_ops::prepare_journals_in_transaction_with_deltas(
+                    &transaction,
+                    &batch,
+                    &mut dirty_keys,
+                )?;
+            }
+        }
         super::capsule_ops::record_dirty_keys_in_txn(&transaction, &dirty_keys)?;
         let commit_token = self.summary_counters.begin_commit();
         transaction.commit()?;
+        let had_ledger_deltas = !ledger_deltas.is_empty();
         self.summary_counters
             .finish_commit(commit_token, |counters| {
                 counters.apply_file_upsert(old_main.as_ref(), manifest);
@@ -529,7 +608,13 @@ impl MetadataDb {
                         counters.apply_file_upsert(None, member);
                     }
                 }
+                for delta in ledger_deltas {
+                    counters.apply_ledger_delta(delta);
+                }
             });
+        if had_ledger_deltas {
+            self.bump_summary_epoch();
+        }
         Ok(superseded_intent)
     }
 
@@ -777,5 +862,196 @@ mod overwrite_intent_tests {
         let bad_intent = make_intent(packed_id, Uuid::new_v4(), 0x44);
         let bad_transfer = make_transfer(&bad_intent);
         assert!(db.begin_backup(&bad_intent, &bad_transfer).is_err());
+    }
+
+    #[test]
+    fn overwrite_commit_prepares_durable_v1_delete_journals_and_purges_v1_repair_jobs() {
+        let db = MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap();
+        let file_id = Uuid::new_v4();
+        let v1 = Uuid::new_v4();
+        let v2 = Uuid::new_v4();
+        let now = 1_700_000_000u64;
+        let host_words = crate::identity::generate_mnemonic().unwrap();
+        let host = crate::identity::IdentityBundle::from_mnemonic(&host_words, now - 100).unwrap();
+        let host_peer = host.device_keypair().public().to_peer_id();
+        let mut intent_v1 = make_intent(file_id, v1, 0x11);
+        intent_v1.policy = BackupPolicy::DegradedAlpha;
+        let mut transfer_v1 = make_transfer(&intent_v1);
+        db.begin_backup(&intent_v1, &transfer_v1).unwrap();
+
+        let v1_pid = PlacementId::random();
+        let make_row = |pid: PlacementId, version: Uuid, shard: u16, ts: u64| {
+            let binding = crate::metadata::ReceiptBinding {
+                placement_id: pid,
+                owner_account_id: intent_v1.owner_account_id,
+                storage_recipient_public_key: [3u8; 32],
+                source_size: 128,
+                sealed_size: 200,
+                sealed_root: [9u8; 32],
+                sealed_audit_root: [10u8; 32],
+                store_fingerprint: crate::metadata::placement_store_fingerprint(
+                    pid,
+                    intent_v1.owner_account_id,
+                    [3u8; 32],
+                    128,
+                    [(shard as u8).wrapping_add(1); 32],
+                ),
+            };
+            let receipt = crate::metadata::StorageReceipt::sign(
+                binding,
+                ts,
+                host.certificate(),
+                host.device_keypair(),
+            )
+            .unwrap();
+            let pending = PlacementRecord {
+                id: pid,
+                owner_account_id: intent_v1.owner_account_id,
+                file_id,
+                file_version_id: version,
+                chunk_index: 0,
+                shard_index: shard,
+                source_size: 128,
+                source_hash: [(shard as u8).wrapping_add(1); 32],
+                storage_recipient_public_key: [3u8; 32],
+                host: None,
+                state: PlacementState::Pending,
+                receipt: None,
+                created_at: ts,
+                updated_at: ts,
+            };
+            let mut committed = pending.clone();
+            committed.host = Some(PlacementHost {
+                account_id: host.account().account_id(),
+                device_peer_id: host_peer.to_bytes(),
+                addresses: Vec::new(),
+            });
+            committed.state = PlacementState::Committed;
+            committed.receipt = Some(receipt);
+            (pending, committed)
+        };
+
+        // Commit V1 with 14 shards (one tracked explicitly as v1_pid) and queue a V1 repair job.
+        for s in 0..crate::config::TOTAL_SHARDS as u16 {
+            let pid = if s == 0 {
+                v1_pid
+            } else {
+                PlacementId::random()
+            };
+            let (pending, committed) = make_row(pid, v1, s, now);
+            let entry = JournalEntry {
+                id: Uuid::new_v4(),
+                owner_account_id: intent_v1.owner_account_id,
+                kind: JournalKind::Upload,
+                state: JournalState::Prepared,
+                revision: 0,
+                placements: vec![pid],
+                created_at: now,
+                updated_at: now,
+            };
+            db.begin_journal(&entry, &[pending]).unwrap();
+            let entry = db
+                .advance_journal(entry.id, 0, JournalState::Applying, now, &[])
+                .unwrap();
+            db.advance_journal(
+                entry.id,
+                entry.revision,
+                JournalState::Committed,
+                now,
+                &[committed],
+            )
+            .unwrap();
+        }
+        transfer_v1.status = TransferStatus::Completed;
+        transfer_v1.chunks_completed = 1;
+        transfer_v1.bytes_transferred = 1024;
+        let manifest_v1 = FileManifest {
+            storage: FileStorage::Direct,
+            profile: StripeProfile::new(64).unwrap(),
+            id: file_id,
+            name: "doc.bin".into(),
+            size: 1024,
+            content_hash: [0x11; 32],
+            nonce: [0x11; 24],
+            merkle_root: [0; 32],
+            created_at: now,
+            expires_at: None,
+        };
+        db.finish_backup(&manifest_v1, &transfer_v1).unwrap();
+        let repair_key = crate::metadata::repair_policy::RepairKey {
+            file: file_id,
+            version: v1,
+            stripe: 0,
+        };
+        db.request_manual_repair(
+            repair_key,
+            now,
+            &crate::metadata::repair_policy::RepairPolicy::default(),
+        )
+        .unwrap();
+        assert!(db.repair_job(repair_key).unwrap().is_some());
+
+        // Stage and commit V2 overwrite.
+        let mut intent_v2 = make_intent(file_id, v2, 0x22);
+        intent_v2.policy = BackupPolicy::DegradedAlpha;
+        let mut transfer_v2 = make_transfer(&intent_v2);
+        db.begin_backup(&intent_v2, &transfer_v2).unwrap();
+        for s in 0..crate::config::TOTAL_SHARDS as u16 {
+            let pid = PlacementId::random();
+            let (pending, committed) = make_row(pid, v2, s, now + 1);
+            let entry = JournalEntry {
+                id: Uuid::new_v4(),
+                owner_account_id: intent_v2.owner_account_id,
+                kind: JournalKind::Upload,
+                state: JournalState::Prepared,
+                revision: 0,
+                placements: vec![pid],
+                created_at: now + 1,
+                updated_at: now + 1,
+            };
+            db.begin_journal(&entry, &[pending]).unwrap();
+            let entry = db
+                .advance_journal(entry.id, 0, JournalState::Applying, now + 1, &[])
+                .unwrap();
+            db.advance_journal(
+                entry.id,
+                entry.revision,
+                JournalState::Committed,
+                now + 1,
+                &[committed],
+            )
+            .unwrap();
+        }
+        transfer_v2.status = TransferStatus::Completed;
+        transfer_v2.chunks_completed = 1;
+        transfer_v2.bytes_transferred = 1024;
+        transfer_v2.updated_at = now + 2;
+        let manifest_v2 = FileManifest {
+            content_hash: [0x22; 32],
+            nonce: [0x22; 24],
+            ..manifest_v1
+        };
+        let superseded = db
+            .finish_backup_with_pack_returning_superseded(&manifest_v2, &transfer_v2, None)
+            .unwrap()
+            .expect("superseded V1 intent");
+        assert_eq!(superseded.file_version_id, v1);
+
+        // V1 placements must already be DeletePending with durable JournalKind::Delete entries,
+        // V1 repair jobs must be purged, and file_id must NOT be marked deleting so V2 stays live.
+        assert_eq!(
+            db.get_placement(v1_pid).unwrap().unwrap().state,
+            PlacementState::DeletePending
+        );
+        assert!(db.delete_journal_for_placement(v1_pid).unwrap().is_some());
+        let unfinished_deletes: Vec<_> = db
+            .unfinished_journals()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == JournalKind::Delete && !e.state.is_terminal())
+            .collect();
+        assert_eq!(unfinished_deletes.len(), crate::config::TOTAL_SHARDS);
+        assert!(db.repair_job(repair_key).unwrap().is_none());
+        assert!(!db.is_backup_deleting(file_id).unwrap());
     }
 }

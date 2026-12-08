@@ -16,6 +16,46 @@ pub(in crate::metadata) use helpers::{
     check_claim, live_rows, load_job, load_state, physical_backup, sync_job,
 };
 
+pub(in crate::metadata) fn purge_repair_jobs_for_version(
+    tx: &redb::WriteTransaction,
+    file_id: Uuid,
+    version_id: Uuid,
+) -> Result<(), MetadataError> {
+    let mut low = [0; 36];
+    let mut high = [255; 36];
+    low[..16].copy_from_slice(file_id.as_bytes());
+    low[16..32].copy_from_slice(version_id.as_bytes());
+    high[..16].copy_from_slice(file_id.as_bytes());
+    high[16..32].copy_from_slice(version_id.as_bytes());
+    let mut jobs = tx.open_table(TABLE_REPAIR_JOBS)?;
+    let mut due = tx.open_table(TABLE_REPAIR_DUE)?;
+    loop {
+        let mut removed = Vec::with_capacity(128);
+        for entry in jobs.range(low.as_slice()..=high.as_slice())?.take(128) {
+            let (job_key, bytes) = entry?;
+            let job: PersistedRepairJob = deserialize(bytes.value())?;
+            if job_key.value() != key_bytes(job.key)
+                || due
+                    .get(due_key(&job).as_slice())?
+                    .is_none_or(|v| !v.value().is_empty())
+            {
+                return Err(invalid("deleting repair job index is invalid"));
+            }
+            removed.push(job);
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for job in removed {
+            jobs.remove(key_bytes(job.key).as_slice())?;
+            due.remove(due_key(&job).as_slice())?;
+            tx.open_table(TABLE_REPAIR_CLAIMS)?
+                .remove(key_bytes(job.key).as_slice())?;
+        }
+    }
+    Ok(())
+}
+
 impl MetadataDb {
     /// Intentional file deletion is durable before its first placement Delete.
     /// The marker survives interrupted deletion and prevents repair resurrection.
@@ -50,38 +90,7 @@ impl MetadataDb {
                 markers.insert(key.as_slice(), now.to_be_bytes().as_slice())?;
             }
         }
-        let mut low = [0; 36];
-        let mut high = [255; 36];
-        low[..32].copy_from_slice(&key);
-        high[..32].copy_from_slice(&key);
-        let mut jobs = tx.open_table(TABLE_REPAIR_JOBS)?;
-        let mut due = tx.open_table(TABLE_REPAIR_DUE)?;
-        loop {
-            let mut removed = Vec::with_capacity(128);
-            for entry in jobs.range(low.as_slice()..=high.as_slice())?.take(128) {
-                let (job_key, bytes) = entry?;
-                let job: PersistedRepairJob = deserialize(bytes.value())?;
-                if job_key.value() != key_bytes(job.key)
-                    || due
-                        .get(due_key(&job).as_slice())?
-                        .is_none_or(|v| !v.value().is_empty())
-                {
-                    return Err(invalid("deleting repair job index is invalid"));
-                }
-                removed.push(job);
-            }
-            if removed.is_empty() {
-                break;
-            }
-            for job in removed {
-                jobs.remove(key_bytes(job.key).as_slice())?;
-                due.remove(due_key(&job).as_slice())?;
-                tx.open_table(TABLE_REPAIR_CLAIMS)?
-                    .remove(key_bytes(job.key).as_slice())?;
-            }
-        }
-        drop(due);
-        drop(jobs);
+        purge_repair_jobs_for_version(&tx, expected.file_id, expected.file_version_id)?;
         drop(intents);
         tx.commit()?;
         Ok(())

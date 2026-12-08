@@ -149,32 +149,62 @@ impl Sentinel {
                         skipped_dedup += 1;
                         continue;
                     }
-                    if let Ok(Some(backup)) = self.db.get_backup_intent(file_id)
-                        && let Ok(manifest) = self.db.get_file(&file_id)
-                        && let Ok(stripe_count) = manifest.profile.stripe_count(manifest.size)
-                    {
-                        let mut file_failed = false;
-                        for stripe in 0..stripe_count {
-                            let key = crate::metadata::repair_policy::RepairKey {
-                                file: file_id,
-                                version: backup.file_version_id,
-                                stripe,
-                            };
-                            if let Err(err) = self.db.request_manual_repair(key, now, &policy) {
+                    if matches!(self.db.is_backup_deleting(file_id), Ok(true)) {
+                        continue;
+                    }
+                    let backup = match self.db.get_backup_intent(file_id) {
+                        Ok(Some(b)) => b,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            warn!(file_id = %file_id, error = %err, "Transient error loading backup intent for banned peer");
+                            failed += 1;
+                            repairs_queued.remove(&file_id);
+                            continue;
+                        }
+                    };
+                    let manifest = match self.db.get_file(&file_id) {
+                        Ok(m) => m,
+                        Err(crate::metadata::MetadataError::FileNotFound(_)) => continue,
+                        Err(err) => {
+                            warn!(file_id = %file_id, error = %err, "Transient error loading file manifest for banned peer");
+                            failed += 1;
+                            repairs_queued.remove(&file_id);
+                            continue;
+                        }
+                    };
+                    let Ok(stripe_count) = manifest.profile.stripe_count(manifest.size) else {
+                        continue;
+                    };
+                    let mut file_failed = false;
+                    let mut queued_any = false;
+                    for stripe in 0..stripe_count {
+                        let key = crate::metadata::repair_policy::RepairKey {
+                            file: file_id,
+                            version: backup.file_version_id,
+                            stripe,
+                        };
+                        match self.db.request_manual_repair(key, now, &policy) {
+                            Ok(_) => queued_any = true,
+                            Err(
+                                crate::metadata::MetadataError::InvalidState(_)
+                                | crate::metadata::MetadataError::InvalidRecord(_)
+                                | crate::metadata::MetadataError::FileNotFound(_),
+                            ) => {
+                                // Permanently non-repairable (deleting file, non-live pack, or
+                                // missing manifest/intent) — do not stall offline_repairs_queued.
+                            }
+                            Err(err) => {
                                 warn!(file_id = %file_id, stripe, error = %err, "Failed queueing repair for banned peer");
                                 file_failed = true;
                             }
                         }
-                        if file_failed {
-                            failed += 1;
-                            repairs_queued.remove(&file_id);
-                        } else {
-                            queued += 1;
-                            metrics::inc_repair_queue_enqueued();
-                        }
-                    } else {
+                    }
+                    if file_failed {
                         failed += 1;
                         repairs_queued.remove(&file_id);
+                    } else if queued_any {
+                        queued += 1;
+                        metrics::inc_repair_queue_enqueued();
                     }
                 }
 

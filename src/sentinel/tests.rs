@@ -1505,3 +1505,183 @@ fn adaptive_tenured_audit_plan_scales_for_1yr_lra_and_wakes_large_peers_under_12
     assert!(!stats.should_audit_for_host(1_750_000_000 + 38_399, 19_115));
     assert!(stats.should_audit_for_host(1_750_000_000 + 38_400, 19_115));
 }
+
+#[tokio::test]
+async fn banned_peer_with_non_repairable_files_settles_offline_repairs_queued() {
+    use crate::identity::IdentityBundle;
+    use crate::metadata::{
+        BackupIntent, BackupPolicy, FileManifest, FileStorage, JournalEntry, JournalKind,
+        JournalState, PeerStats, PlacementHost, PlacementId, PlacementRecord, PlacementState,
+        ReceiptBinding, StorageReceipt, StripeProfile, TransferDirection, TransferProgress,
+        TransferStatus,
+    };
+    use crate::network::NetworkHandle;
+    use crate::storage::OwnedShardStore;
+    use std::collections::HashSet;
+    use tokio::sync::mpsc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db =
+        Arc::new(MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap());
+    let shard_store = Arc::new(
+        OwnedShardStore::open(
+            tmp.path().join("owned"),
+            crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new()),
+        )
+        .await
+        .unwrap(),
+    );
+    let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+    let cfg = Arc::new(
+        crate::runtime_config::RuntimeConfig::new(
+            crate::config::BackditConfig::default(),
+            &tmp.path().join("config.toml"),
+        )
+        .unwrap(),
+    );
+    let sentinel = Sentinel::new(Arc::clone(&db), shard_store, NetworkHandle { cmd_tx }, cfg);
+
+    let now = 1_750_000_000u64;
+    let owner_words = crate::identity::generate_mnemonic().unwrap();
+    let owner = IdentityBundle::from_mnemonic(&owner_words, now - 400_000).unwrap();
+    let owner_acct = owner.account().account_id();
+    let host_words = crate::identity::generate_mnemonic().unwrap();
+    let host = IdentityBundle::from_mnemonic(&host_words, now - 400_000).unwrap();
+    let peer_bytes = host.device_keypair().public().to_peer_id().to_bytes();
+
+    // 1. Uncommitted file (has a Committed placement on banned peer, but no TABLE_FILES manifest).
+    let uncommitted_file = uuid::Uuid::new_v4();
+    let uncommitted_ver = uuid::Uuid::new_v4();
+    let pid1 = PlacementId::random();
+    let binding = ReceiptBinding {
+        placement_id: pid1,
+        owner_account_id: owner_acct,
+        storage_recipient_public_key: [3u8; 32],
+        source_size: 128,
+        sealed_size: 200,
+        sealed_root: [9u8; 32],
+        sealed_audit_root: [10u8; 32],
+        store_fingerprint: crate::metadata::placement_store_fingerprint(
+            pid1, owner_acct, [3u8; 32], 128, [1u8; 32],
+        ),
+    };
+    let receipt1 = StorageReceipt::sign(
+        binding,
+        now - 400_000,
+        host.certificate(),
+        host.device_keypair(),
+    )
+    .unwrap();
+    let pending1 = PlacementRecord {
+        id: pid1,
+        owner_account_id: owner_acct,
+        file_id: uncommitted_file,
+        file_version_id: uncommitted_ver,
+        chunk_index: 0,
+        shard_index: 0,
+        source_size: 128,
+        source_hash: [1u8; 32],
+        storage_recipient_public_key: [3u8; 32],
+        host: None,
+        state: PlacementState::Pending,
+        receipt: None,
+        created_at: now - 400_000,
+        updated_at: now - 400_000,
+    };
+    let mut committed1 = pending1.clone();
+    committed1.host = Some(PlacementHost {
+        account_id: host.account().account_id(),
+        device_peer_id: peer_bytes.clone(),
+        addresses: Vec::new(),
+    });
+    committed1.state = PlacementState::Committed;
+    committed1.receipt = Some(receipt1);
+    let j1 = JournalEntry {
+        id: uuid::Uuid::new_v4(),
+        owner_account_id: owner_acct,
+        kind: JournalKind::Upload,
+        state: JournalState::Prepared,
+        revision: 0,
+        placements: vec![pid1],
+        created_at: now - 400_000,
+        updated_at: now - 400_000,
+    };
+    db.begin_journal(&j1, &[pending1]).unwrap();
+    let j1 = db
+        .advance_journal(j1.id, 0, JournalState::Applying, now - 400_000, &[])
+        .unwrap();
+    db.advance_journal(
+        j1.id,
+        j1.revision,
+        JournalState::Committed,
+        now - 400_000,
+        &[committed1],
+    )
+    .unwrap();
+
+    // 2. Deleting file (marked in TABLE_BACKUP_DELETIONS).
+    let deleting_file = uuid::Uuid::new_v4();
+    let deleting_ver = uuid::Uuid::new_v4();
+    let intent = BackupIntent {
+        file_id: deleting_file,
+        file_version_id: deleting_ver,
+        owner_account_id: owner_acct,
+        source_size: 1024,
+        source_hash: [2u8; 32],
+        nonce: [2u8; 24],
+        profile: StripeProfile::new(64).unwrap(),
+        policy: BackupPolicy::DegradedAlpha,
+        created_at: now - 400_000,
+    };
+    let transfer = TransferProgress {
+        id: uuid::Uuid::new_v4(),
+        file_id: Some(deleting_file),
+        direction: TransferDirection::Upload,
+        status: TransferStatus::InProgress,
+        file_name: "del.bin".into(),
+        file_size: 1024,
+        total_chunks: 1,
+        chunks_completed: 0,
+        bytes_transferred: 0,
+        started_at: now - 400_000,
+        updated_at: now - 400_000,
+        error: None,
+        source_path: None,
+        nonce: Some(intent.nonce),
+        content_hash: Some(intent.source_hash),
+    };
+    db.begin_backup(&intent, &transfer).unwrap();
+    db.put_file(&FileManifest {
+        storage: FileStorage::Direct,
+        profile: StripeProfile::new(64).unwrap(),
+        id: deleting_file,
+        name: "del.bin".into(),
+        size: 1024,
+        content_hash: [2u8; 32],
+        nonce: [2u8; 24],
+        merkle_root: [0; 32],
+        created_at: now - 400_000,
+        expires_at: None,
+    })
+    .unwrap();
+    db.mark_backup_deleting(&intent, now - 10).unwrap();
+
+    // Mark peer offline long enough to trigger offline ban.
+    let stats = PeerStats {
+        last_seen: now - 200 * 3600,
+        last_successful_audit: now - 200 * 3600,
+        ..Default::default()
+    };
+    db.put_peer(&peer_bytes, &stats).unwrap();
+    db.set_peer_next_offline_check_due(&peer_bytes, now - 1)
+        .unwrap();
+
+    let mut repairs_queued = HashSet::new();
+    sentinel.check_offline_bans(now, &mut repairs_queued).await;
+
+    let updated = db.get_peer(&peer_bytes).unwrap().unwrap();
+    assert!(
+        updated.offline_repairs_queued,
+        "non-repairable/deleting files must not prevent offline_repairs_queued from settling"
+    );
+}

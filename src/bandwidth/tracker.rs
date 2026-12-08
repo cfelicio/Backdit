@@ -7,7 +7,8 @@
 //! - Decision 3: Metered mode selectively pauses routine maintenance while admitting emergency repairs.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::BandwidthConfig;
 use crate::metadata::MetadataDb;
@@ -48,12 +49,32 @@ pub struct BandwidthUsageRecord {
     pub updated_at: u64,
 }
 
-/// In-memory lock-free transfer volume tracker (Guardrail 3).
+struct VolumeState {
+    daily_bytes: u64,
+    monthly_bytes: u64,
+    current_day_epoch: u64,
+    current_month_epoch: u32,
+}
+
+impl VolumeState {
+    fn apply_rollover(&mut self, now_ts: u64) {
+        let day_epoch = now_ts / 86400;
+        let (year, month) = unix_to_utc_year_month(now_ts);
+        let month_epoch = year * 100 + (month as u32);
+        if day_epoch > self.current_day_epoch {
+            self.current_day_epoch = day_epoch;
+            self.daily_bytes = 0;
+        }
+        if month_epoch > self.current_month_epoch {
+            self.current_month_epoch = month_epoch;
+            self.monthly_bytes = 0;
+        }
+    }
+}
+
+/// In-memory transfer volume tracker (Guardrail 3: zero Redb writes on hot path).
 pub struct TransferVolumeTracker {
-    daily_bytes: AtomicU64,
-    monthly_bytes: AtomicU64,
-    current_day_epoch: AtomicU64,
-    current_month_epoch: AtomicU32,
+    state: Mutex<VolumeState>,
     unflushed_bytes: AtomicU64,
 }
 
@@ -71,10 +92,12 @@ impl TransferVolumeTracker {
         let month_epoch = year * 100 + (month as u32);
 
         Self {
-            daily_bytes: AtomicU64::new(0),
-            monthly_bytes: AtomicU64::new(0),
-            current_day_epoch: AtomicU64::new(day_epoch),
-            current_month_epoch: AtomicU32::new(month_epoch),
+            state: Mutex::new(VolumeState {
+                daily_bytes: 0,
+                monthly_bytes: 0,
+                current_day_epoch: day_epoch,
+                current_month_epoch: month_epoch,
+            }),
             unflushed_bytes: AtomicU64::new(0),
         }
     }
@@ -87,23 +110,16 @@ impl TransferVolumeTracker {
             let (year, month) = unix_to_utc_year_month(now_ts);
             let current_month = year * 100 + (month as u32);
 
+            let mut state = tracker.state.lock().unwrap_or_else(|e| e.into_inner());
             // Restore daily count only if within the same UTC day
             if record.day_epoch == current_day {
-                tracker
-                    .daily_bytes
-                    .store(record.daily_bytes, Ordering::Relaxed);
-                tracker
-                    .current_day_epoch
-                    .store(current_day, Ordering::Relaxed);
+                state.daily_bytes = record.daily_bytes;
+                state.current_day_epoch = current_day;
             }
             // Restore monthly count only if within the same UTC month
             if record.month_epoch == current_month {
-                tracker
-                    .monthly_bytes
-                    .store(record.monthly_bytes, Ordering::Relaxed);
-                tracker
-                    .current_month_epoch
-                    .store(current_month, Ordering::Relaxed);
+                state.monthly_bytes = record.monthly_bytes;
+                state.current_month_epoch = current_month;
             }
         }
         Ok(tracker)
@@ -139,14 +155,15 @@ impl TransferVolumeTracker {
             return false;
         }
 
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if now_ts > 0 {
-            self.check_rollover(now_ts);
+            state.apply_rollover(now_ts);
         }
 
         // Check daily volume cap
         if let Some(daily_cap_gib) = config.max_daily_transfer_gib {
             let daily_cap_bytes = (daily_cap_gib as u64).saturating_mul(1024 * 1024 * 1024);
-            if self.daily_bytes().saturating_add(incoming_bytes) > daily_cap_bytes {
+            if state.daily_bytes.saturating_add(incoming_bytes) > daily_cap_bytes {
                 return false;
             }
         }
@@ -154,7 +171,7 @@ impl TransferVolumeTracker {
         // Check monthly volume cap
         if let Some(monthly_cap_gib) = config.max_monthly_transfer_gib {
             let monthly_cap_bytes = (monthly_cap_gib as u64).saturating_mul(1024 * 1024 * 1024);
-            if self.monthly_bytes().saturating_add(incoming_bytes) > monthly_cap_bytes {
+            if state.monthly_bytes.saturating_add(incoming_bytes) > monthly_cap_bytes {
                 return false;
             }
         }
@@ -162,46 +179,24 @@ impl TransferVolumeTracker {
         true
     }
 
-    /// Checks and applies UTC midnight and month rollover using atomic compare_exchange (Item 2).
-    /// Only the winning thread that transitions from cur_epoch to new_epoch zeroes out the byte counters,
-    /// preventing concurrent transfers from being clobbered.
+    /// Checks and applies UTC midnight and month rollover atomically with byte counters.
     pub fn check_rollover(&self, now_ts: u64) {
-        let day_epoch = now_ts / 86400;
-        let (year, month) = unix_to_utc_year_month(now_ts);
-        let month_epoch = year * 100 + (month as u32);
-
-        let cur_day = self.current_day_epoch.load(Ordering::Acquire);
-        if day_epoch > cur_day
-            && self
-                .current_day_epoch
-                .compare_exchange(cur_day, day_epoch, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.daily_bytes.store(0, Ordering::Release);
-        }
-
-        let cur_month = self.current_month_epoch.load(Ordering::Acquire);
-        if month_epoch > cur_month
-            && self
-                .current_month_epoch
-                .compare_exchange(cur_month, month_epoch, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.monthly_bytes.store(0, Ordering::Release);
-        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.apply_rollover(now_ts);
     }
 
-    /// Records transferred bytes on the hot path in lock-free atomic counters (Guardrail 3).
+    /// Records transferred bytes on the hot path atomically with midnight/month rollover.
     pub fn record_transfer(&self, bytes: u64, now_ts: u64) {
         if bytes == 0 {
             return;
         }
 
-        // Apply atomic CAS midnight / month rollover before accumulating
-        self.check_rollover(now_ts);
-
-        self.daily_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.monthly_bytes.fetch_add(bytes, Ordering::Relaxed);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.apply_rollover(now_ts);
+            state.daily_bytes = state.daily_bytes.saturating_add(bytes);
+            state.monthly_bytes = state.monthly_bytes.saturating_add(bytes);
+        }
         self.unflushed_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
@@ -210,27 +205,44 @@ impl TransferVolumeTracker {
         self.unflushed_bytes.load(Ordering::Relaxed) >= FLUSH_THRESHOLD_BYTES
     }
 
-    /// Flushes in-memory atomic counters to Redb (e.g. on Sentinel tick or daemon shutdown).
+    /// Flushes a consistent snapshot of in-memory counters to Redb (never holds lock across I/O).
     pub fn flush_to_db(&self, db: &MetadataDb, now_ts: u64) -> Result<(), MetadataError> {
-        let record = BandwidthUsageRecord {
-            day_epoch: self.current_day_epoch.load(Ordering::Relaxed),
-            daily_bytes: self.daily_bytes.load(Ordering::Relaxed),
-            month_epoch: self.current_month_epoch.load(Ordering::Relaxed),
-            monthly_bytes: self.monthly_bytes.load(Ordering::Relaxed),
-            updated_at: now_ts,
+        let record = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if now_ts > 0 {
+                state.apply_rollover(now_ts);
+            }
+            BandwidthUsageRecord {
+                day_epoch: state.current_day_epoch,
+                daily_bytes: state.daily_bytes,
+                month_epoch: state.current_month_epoch,
+                monthly_bytes: state.monthly_bytes,
+                updated_at: now_ts,
+            }
         };
+        let unflushed_before = self.unflushed_bytes.load(Ordering::Acquire);
 
         db.set_bandwidth_usage(&record)?;
-        self.unflushed_bytes.store(0, Ordering::Relaxed);
+        let _ = self
+            .unflushed_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(unflushed_before))
+            });
         Ok(())
     }
 
     pub fn daily_bytes(&self) -> u64 {
-        self.daily_bytes.load(Ordering::Relaxed)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .daily_bytes
     }
 
     pub fn monthly_bytes(&self) -> u64 {
-        self.monthly_bytes.load(Ordering::Relaxed)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .monthly_bytes
     }
 }
 
@@ -285,9 +297,7 @@ mod tests {
     fn test_guardrail_4_critical_inbound_never_blocked() {
         let tracker = TransferVolumeTracker::new(1000);
         // Exceed daily cap
-        tracker
-            .daily_bytes
-            .store(100 * 1024 * 1024 * 1024, Ordering::Relaxed);
+        tracker.record_transfer(100 * 1024 * 1024 * 1024, 1000);
 
         let config = BandwidthConfig {
             max_daily_transfer_gib: Some(10), // 10 GiB cap
@@ -353,7 +363,7 @@ mod tests {
         }
 
         // The day must be 1
-        assert_eq!(tracker.current_day_epoch.load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.state.lock().unwrap().current_day_epoch, 1);
         // All 20 threads' transfers (20 * 1,000 = 20,000 bytes) must be preserved in the new day,
         // without clobbering from redundant zeroing.
         assert_eq!(tracker.daily_bytes(), 20_000);
@@ -415,5 +425,43 @@ mod tests {
         assert!(tracker.is_transfer_admissible_at(TrafficClass::UserTransfer, &cfg, 1024, feb01));
         assert_eq!(tracker.daily_bytes(), 0);
         assert_eq!(tracker.monthly_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_rollover_and_flush_preserve_new_day_bytes_and_consistent_snapshot() {
+        use std::sync::{Arc, Barrier};
+
+        let day1 = 1_769_900_400u64; // 2026-01-31 23:00:00 UTC
+        let day2 = day1 + 3_600; // 2026-02-01 00:00:00 UTC
+        let tracker = Arc::new(TransferVolumeTracker::new(day1));
+        tracker.record_transfer(50_000, day1);
+
+        let threads = 8usize;
+        let per_thread_iters = 500u64;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let t = Arc::clone(&tracker);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..per_thread_iters {
+                    t.record_transfer(100, day2);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let expected = (threads as u64) * per_thread_iters * 100;
+        assert_eq!(tracker.daily_bytes(), expected);
+        assert_eq!(tracker.monthly_bytes(), expected);
+
+        let db = MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap();
+        tracker.flush_to_db(&db, day2 + 86_400).unwrap();
+        let saved = db.get_bandwidth_usage().unwrap().unwrap();
+        assert_eq!(saved.day_epoch, (day2 + 86_400) / 86_400);
+        assert_eq!(saved.daily_bytes, 0);
+        assert_eq!(saved.monthly_bytes, expected);
     }
 }

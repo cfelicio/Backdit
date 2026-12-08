@@ -76,9 +76,13 @@ pub struct NatHysteresis {
     private_failure_peers: HashSet<PeerId>,
     observed_ip_voters: HashMap<std::net::IpAddr, HashSet<PeerId>>,
     probed_port_candidates: HashSet<Multiaddr>,
-    /// Externally confirmed addresses (AutoNAT v1 probe responses and AutoNAT v2 per-address
-    /// confirmations). Tracked so IPv4 and IPv6 reachability are judged independently.
+    /// Externally confirmed addresses (AutoNAT v1 probe responses, AutoNAT v2 per-address
+    /// confirmations, and UPnP external mappings). Tracked so IPv4 and IPv6 reachability are
+    /// judged independently.
     confirmed: HashSet<Multiaddr>,
+    /// Distinct AutoNAT v2 servers that have reported dial-back failure for a specific confirmed
+    /// address; requires 2 distinct servers before evicting a confirmed address.
+    v2_addr_failure_peers: HashMap<Multiaddr, HashSet<PeerId>>,
     /// Deduplicated relay circuit advertisements logged per `(relay_peer, ip_family)`.
     logged_relay_circuits:
         HashMap<(PeerId, Option<crate::network::ip_family::IpFamily>), Multiaddr>,
@@ -108,6 +112,7 @@ impl NatHysteresis {
             observed_ip_voters: HashMap::new(),
             probed_port_candidates: HashSet::new(),
             confirmed: HashSet::new(),
+            v2_addr_failure_peers: HashMap::new(),
             logged_relay_circuits: HashMap::new(),
             logged_confirmed_external: HashSet::new(),
             inbound_autonat_probes: HashMap::new(),
@@ -167,8 +172,9 @@ impl NatHysteresis {
             return false;
         }
         if self.confirmed.len() < MAX_CONFIRMED {
-            self.confirmed.insert(canonical);
+            self.confirmed.insert(canonical.clone());
         }
+        self.v2_addr_failure_peers.remove(&canonical);
         true
     }
 
@@ -178,6 +184,8 @@ impl NatHysteresis {
         let canonical = crate::network::address_hygiene::strip_trailing_p2p(addr);
         let removed_canonical = self.confirmed.remove(&canonical);
         let removed_exact = self.confirmed.remove(addr);
+        self.v2_addr_failure_peers.remove(&canonical);
+        self.v2_addr_failure_peers.remove(addr);
         self.logged_confirmed_external.remove(&canonical);
         self.logged_confirmed_external.remove(addr);
         removed_canonical || removed_exact
@@ -421,6 +429,7 @@ impl NatHysteresis {
     /// Returns `true` if the node transitioned into `Public`.
     pub fn on_probe_success(&mut self) -> bool {
         self.private_failure_peers.clear();
+        self.v2_addr_failure_peers.clear();
         let promoted = self.effective != EffectiveNatStatus::Public;
         self.effective = EffectiveNatStatus::Public;
         promoted
@@ -453,9 +462,31 @@ impl NatHysteresis {
     /// Unlike AutoNAT v1 (which probes all external addresses together), v2 probes each
     /// candidate independently. A failure on an unconfirmed candidate (e.g. IPv4 CGNAT while
     /// IPv6 is confirmed, or an unforwarded UDP sibling while TCP is confirmed) MUST NOT
-    /// demote a node that still has healthy confirmed direct addresses.
+    /// demote a node that still has healthy confirmed direct addresses. A confirmed address is
+    /// only evicted once 2 distinct servers report dial-back failure for that address, preventing
+    /// a single transient failure followed by an unconfirmed sibling failure from bypassing
+    /// 2-peer hysteresis.
     pub fn on_v2_probe_failure(&mut self, peer: PeerId, tested_addr: &Multiaddr) -> bool {
-        let _was_confirmed = self.note_expired(tested_addr);
+        let canonical = crate::network::address_hygiene::strip_trailing_p2p(tested_addr);
+        if self.confirmed.contains(&canonical) {
+            let failures = self
+                .v2_addr_failure_peers
+                .entry(canonical.clone())
+                .or_default();
+            failures.insert(peer);
+            if failures.len() < 2 {
+                return false;
+            }
+            let failing_peers: Vec<PeerId> = failures.iter().copied().collect();
+            self.note_expired(&canonical);
+            if !self.confirmed.is_empty() {
+                return false;
+            }
+            for p in failing_peers {
+                self.private_failure_peers.insert(p);
+            }
+            return self.on_probe_failure(peer);
+        }
         if !self.confirmed.is_empty() {
             return false;
         }
@@ -463,9 +494,33 @@ impl NatHysteresis {
     }
 
     /// Record a routable UPnP external address mapping.
-    pub fn on_upnp_external(&mut self) {
+    pub fn on_upnp_external(&mut self, addr: &Multiaddr) {
+        const MAX_CONFIRMED: usize = 16;
         self.private_failure_peers.clear();
+        self.v2_addr_failure_peers.clear();
+        let canonical = crate::network::address_hygiene::strip_trailing_p2p(addr);
+        if crate::network::address_hygiene::is_direct_routable_external_addr(&canonical)
+            && self.confirmed.len() < MAX_CONFIRMED
+        {
+            self.confirmed.insert(canonical);
+        }
         self.effective = EffectiveNatStatus::Public;
+    }
+
+    /// Record expiry of a UPnP external address mapping.
+    /// Returns `true` if no direct external addresses remain and the node demoted `Public -> Private`.
+    pub fn on_upnp_expired(&mut self, addr: &Multiaddr, has_other_direct_external: bool) -> bool {
+        self.note_expired(addr);
+        if !self.is_bootstrap()
+            && !self.has_explicit_external
+            && self.confirmed.is_empty()
+            && !has_other_direct_external
+            && self.effective == EffectiveNatStatus::Public
+        {
+            self.effective = EffectiveNatStatus::Private;
+            return true;
+        }
+        false
     }
 
     /// Apply a libp2p AutoNAT `StatusChanged` event and return whether the node should demote
@@ -1918,5 +1973,32 @@ mod tests {
         assert!(!h2.on_v2_probe_failure(PeerId::random(), &v4_tcp));
         assert!(h2.on_v2_probe_failure(PeerId::random(), &v4_tcp));
         assert_eq!(h2.effective_status(), EffectiveNatStatus::Private);
+    }
+
+    #[test]
+    fn upnp_expiry_demotes_to_private_and_single_v2_failure_plus_unconfirmed_sibling_stays_public()
+    {
+        // AUD-047 (1): UPnP mapping registers in confirmed and expiry demotes Public -> Private
+        // when no other direct external addresses remain.
+        let mut h = NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+        let upnp_addr: Multiaddr = "/ip4/203.0.113.55/tcp/41234".parse().unwrap();
+        h.on_upnp_external(&upnp_addr);
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Public);
+        assert_eq!(h.confirmed_addrs().len(), 1);
+        assert!(h.on_upnp_expired(&upnp_addr, false));
+        assert_eq!(h.effective_status(), EffectiveNatStatus::Private);
+        assert!(h.confirmed_addrs().is_empty());
+
+        // AUD-047 (2): Single-server failure on confirmed TCP followed by failure on an
+        // unconfirmed UDP sibling must NOT evict TCP or demote Public -> Private.
+        let mut h2 = NatHysteresis::new(NetworkProfile::Desktop, false).with_listen_port(9010);
+        let v4_tcp: Multiaddr = "/ip4/203.0.113.10/tcp/9010".parse().unwrap();
+        let v4_udp: Multiaddr = "/ip4/203.0.113.10/udp/9010/quic-v1".parse().unwrap();
+        assert!(h2.on_direct_probe_success(&v4_tcp));
+        assert!(!h2.on_v2_probe_failure(PeerId::random(), &v4_tcp));
+        assert_eq!(h2.confirmed_addrs().len(), 1);
+        assert!(!h2.on_v2_probe_failure(PeerId::random(), &v4_udp));
+        assert_eq!(h2.effective_status(), EffectiveNatStatus::Public);
+        assert_eq!(h2.confirmed_addrs().len(), 1);
     }
 }

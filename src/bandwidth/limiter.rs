@@ -60,9 +60,8 @@ impl TokenBucketRateLimiter {
     /// Dynamically updates the rate limit without requiring node restart.
     pub async fn update_rate(&self, bytes_per_sec: Option<u64>) {
         let rate = bytes_per_sec.unwrap_or(0);
-        let prev_rate = self.rate_bytes_per_sec.swap(rate, Ordering::Relaxed);
-
         let mut state = self.state.lock().await;
+        let prev_rate = self.rate_bytes_per_sec.swap(rate, Ordering::AcqRel);
         let now = Instant::now();
         if prev_rate > 0 {
             let elapsed = now.duration_since(state.last_refill).as_secs_f64();
@@ -93,15 +92,18 @@ impl TokenBucketRateLimiter {
 
         let mut remaining = total_bytes;
         while remaining > 0 {
-            let rate = self.rate_bytes_per_sec.load(Ordering::Relaxed);
-            if rate == 0 {
-                return; // Unlimited
+            if self.rate_bytes_per_sec.load(Ordering::Acquire) == 0 {
+                return; // Unlimited fast path
             }
-            let rate_f64 = rate as f64;
             let chunk = remaining.min(MAX_CHUNK_SIZE_BYTES);
 
             let sleep_duration = {
                 let mut state = self.state.lock().await;
+                let rate = self.rate_bytes_per_sec.load(Ordering::Acquire);
+                if rate == 0 {
+                    return;
+                }
+                let rate_f64 = rate as f64;
                 let now = Instant::now();
                 let elapsed = now.duration_since(state.last_refill).as_secs_f64();
                 state.tokens = (state.tokens + elapsed * rate_f64).min(state.burst_capacity);
@@ -193,6 +195,35 @@ mod tests {
             burst_start.elapsed() < Duration::from_millis(120),
             "update_rate discarded idle tokens; acquire slept {:?}",
             burst_start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_update_rate_keeps_rate_and_burst_capacity_synchronized() {
+        let limiter = std::sync::Arc::new(TokenBucketRateLimiter::new(Some(256 * 1024)));
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let l = limiter.clone();
+            handles.push(tokio::spawn(async move {
+                for j in 0..20 {
+                    if (i + j) % 2 == 0 {
+                        l.update_rate(None).await;
+                    } else {
+                        l.update_rate(Some(512 * 1024)).await;
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        limiter.update_rate(Some(512 * 1024)).await;
+        let state = limiter.state.lock().await;
+        assert_eq!(limiter.rate_bytes_per_sec(), Some(512 * 1024));
+        assert!(
+            state.burst_capacity >= MIN_BURST_CAPACITY_BYTES,
+            "burst_capacity desynced to {}",
+            state.burst_capacity
         );
     }
 }
