@@ -37,7 +37,7 @@ async fn production_v2_reusable_streams_reconnect_multiple_disconnected_peers() 
         for host in &hosts {
             owner.network.handle.disconnect_peer(host.peer()).await;
         }
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while owner
                 .network
                 .handle

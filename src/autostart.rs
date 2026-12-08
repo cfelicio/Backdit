@@ -70,18 +70,27 @@ fn get_daemon_path() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_exe()?)
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    raw.to_string()
+}
+
 fn format_exe_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
     {
-        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-            return format!(r"\\{unc}");
-        }
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-            return stripped.to_string();
-        }
+        strip_windows_verbatim_prefix(&raw)
     }
-    raw.into_owned()
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
 }
 
 /// Detect whether the executable resides in a temporary, Downloads, or AppTranslocation folder
@@ -212,10 +221,14 @@ fn build_windows_run_command(
     daemon_path: &Path,
     config_dir: Option<&Path>,
 ) -> anyhow::Result<String> {
-    let exe = windows_quote_arg(&validate_autostart_path(daemon_path)?)?;
+    let exe = windows_quote_arg(&strip_windows_verbatim_prefix(&validate_autostart_path(
+        daemon_path,
+    )?))?;
     let mut cmd = format!("{exe} daemon --background");
     if let Some(cfg) = config_dir {
-        let quoted_cfg = windows_quote_arg(&validate_autostart_path(cfg)?)?;
+        let quoted_cfg = windows_quote_arg(&strip_windows_verbatim_prefix(
+            &validate_autostart_path(cfg)?,
+        ))?;
         cmd.push_str(&format!(" --config-dir {quoted_cfg}"));
     }
     Ok(cmd)
