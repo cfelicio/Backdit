@@ -33,7 +33,7 @@ Backdit is delivered as a **single self-contained binary** with an **embedded Re
 - **Portable Mode & silent Windows desktop ergonomics:** When placed in a writable folder outside system install paths, Backdit automatically keeps `config/`, `logs/`, and `data/` self-contained beside the executable (`backdit.exe` double-click launches silently into the system tray with zero console window).
 - **Zero-WAN-download Local-Source stripe repair:** When a backed-up file remains untouched at its original local path (`TABLE_LOCAL_SOURCES`), Backdit re-encodes missing shards locally after verifying stripe hashes, falling back to `8`-of-`14` P2P reconstruction only if the local source is missing or modified.
 - **24-word BIP-39 cold recovery:** Two-tier encrypted metadata capsules (`1 MiB` Root Index + `2 MiB` erasure-coded segments) allow restoring file catalogs on a clean machine from a 24-word mnemonic.
-- **Friends-only mode:** Supports `friends_only` allowlists for a private mesh alongside `open` DHT discovery (`/backdit/1.2.0` and `/backdit/placement-stream/1.2.0`).
+- **Friends-only mode:** Supports `friends_only` allowlists for a private mesh alongside `open` DHT discovery (`/backdit/1.3.0` and `/backdit/placement-stream/1.3.0`).
 - **Tokenless bilateral GiB-hour economy (`v0.1.3`):** Strict pairwise zero-sum storage-time ledgers with a reachability-gated `64 MiB` per-account/`/24`-subnet starter pool, uptime-gated `1.0x-3.5x` elastic surplus (tapering smoothly across `40%-75%` host disk), two-tier starter GC (`50% -> 30%` at 30d + 60d unconditional expiry), and two-phase `72h` graceful surplus draining (`85% -> 78%` disk hysteresis + `< 70%` flaky-partner drain).
 
 ---
@@ -111,7 +111,7 @@ Backdit's default `open` mode ships with built-in public bootnodes and `allow_de
 - [Bootnode Hosting](docs/BOOTNODE_HOSTING.md): Running a pure zero-storage `Bootstrap` node (`systemd`, Docker, `iptables`/`ip6tables` `/64` guards, DNS failover, and cloud provider caveats).
 - [Testing & Verification](docs/TESTING.md): Exact test inventory, verification commands, and unproven WAN milestones.
 - [Security Policy](SECURITY.md): Unaudited-alpha notice and private vulnerability reporting.
-- [Changelog](CHANGELOG.md): `0.1.19` release notes and history.
+- [Changelog](CHANGELOG.md): `0.1.21` release notes and history.
 
 ---
 

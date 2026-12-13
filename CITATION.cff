@@ -9,14 +9,14 @@ authors:
 repository-code: "https://github.com/cfelicio/backdit"
 url: "https://backdit.org"
 license: "AGPL-3.0-only"
-version: "0.1.20"
-date-released: "2026-12-07"
+version: "0.1.21"
+date-released: "2026-12-13"
 doi: "10.5281/zenodo.24768014"
 abstract: >-
   Backdit is a tokenless, open-source peer-to-peer encrypted offsite backup
   daemon written in Rust. It combines client-side 256-bit XChaCha20-Poly1305
-  encryption, Reed-Solomon (8+6) erasure coding, receiver-enforced RFC 9180
-  HPKE sealing in locked RAM, 64 KiB Merkle Proof-of-Storage audits, Zero-WAN
+  encryption, Reed-Solomon (8+6) erasure coding, owner-side per-placement RFC 9180
+  HPKE sealing verified in locked host RAM, 64 KiB Merkle Proof-of-Storage audits, Zero-WAN
   local-source repair, deterministic 24-word blind-DHT cold recovery, and a
   strictly pairwise zero-sum GiB-hour bilateral economy with uptime-gated
   elastic surplus and two-phase graceful draining.

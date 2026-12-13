@@ -1,6 +1,6 @@
-# Backdit Architecture (`v0.1.19`)
+# Backdit Architecture (`v0.1.21`)
 
-Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.19` architecture directly against `src/`.
+Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written in Rust with an embedded React/Vite Web UI (`rust-embed`). This document describes the verified `v0.1.21` architecture directly against `src/`.
 
 ---
 
@@ -19,19 +19,19 @@ Backdit is a single-binary encrypted peer-to-peer offsite backup daemon written 
 +-----------------------------+               +-----------------------------+
 | Client Pipeline (`vault/`)  |               | Host Service (`storage/`)   |
 | - 64 MiB stripes / packing  |               | - Proof-of-Possession       |
-| - Zstd + XChaCha20-Poly1305 |               | - RFC 9180 HPKE in RAM      |
-| - RS 8+6 (14 shards)        |               | - 64 KiB Merkle block tree  |
+| - Zstd + XChaCha20-Poly1305 |               | - BKDTSEAL verify in RAM    |
+| - RS 8+6 + Owner HPKE seal  |               | - 64 KiB Merkle block tree  |
 | - Local-source repair       |               | - Optional disk wrapping    |
 +-------------+---------------+               +--------------+--------------+
               |                                              ^
               +----------> `PlacementStreams` <--------------+
-                   (`/backdit/placement-stream/1.2.0`,
+                   (`/backdit/placement-stream/1.3.0`,
                     QUIC v1 + TCP/Noise/Yamux, `serde_json` control + binary payload)
 ```
 
 Backdit separates two independent roles inside every daemon:
-- **Client / Owner:** Encrypts, packs, erasure-codes, and distributes backup stripes; runs Sentinel Merkle Proof-of-Storage audits; repairs degraded stripes; and publishes two-tier Recovery Capsules.
-- **Host / Provider:** Verifies authorization and Proof-of-Possession, seals incoming payloads to the owner's X25519 recipient key via RFC 9180 HPKE inside locked RAM, answers Merkle block challenges, and enforces bilateral `GiB-hour` quotas and garbage collection.
+- **Client / Owner:** Encrypts, packs, erasure-codes, and owner-seals backup stripes per placement (`RFC 9180 HPKE`) before upload; verifies signed `StorageReceipt` roots strictly against its own pre-computed `sealed_root` / `sealed_audit_root`; runs Sentinel Merkle Proof-of-Storage audits; repairs degraded stripes; and publishes two-tier Recovery Capsules.
+- **Host / Provider:** Verifies authorization and Proof-of-Possession, validates incoming `BKDTSEAL` HPKE objects against `expected_source_size` and `expected_sealed_root` inside locked RAM, answers Merkle block challenges, and enforces bilateral `GiB-hour` quotas and garbage collection.
 
 ---
 
@@ -49,7 +49,7 @@ To avoid per-file `8+6` placement overhead for thousands of small files, batch u
 - Up to `MAX_PACK_MEMBERS = 256` files per pack (`48`-byte header + contiguous member slices + encrypted `PackIndex`).
 - Packs are uploaded as a single physical `FileStorage::PackData` object (`8+6`), while individual files retain logical `FileManifest` entries (`FileStorage::Packed`) referencing their byte range inside the pack.
 
-### 2.3 Explicit Storage Semantics (`v0.1.19`)
+### 2.3 Explicit Storage Semantics (`v0.1.21`)
 Backdit is an explicit offsite object store:
 - No filesystem watcher or live background folder sync.
 - No built-in snapshot history, soft-delete trash, or cross-file deduplication.
@@ -57,13 +57,13 @@ Backdit is an explicit offsite object store:
 
 ---
 
-## 3. Host-Side RFC 9180 HPKE Sealing (`src/storage/sealing.rs`, `src/storage/hosted/`)
+## 3. Owner-Side Per-Placement RFC 9180 HPKE Sealing & Host Admission (`src/storage/sealing.rs`, `src/storage/hosted/`)
 
-Even though data is already `XChaCha20-Poly1305` encrypted on the client, Backdit enforces **receiver-side sealing** on storage hosts (`HostSealer`):
-1. **Session & Proof-of-Possession:** During `Hello -> Challenge -> Prove` over `PlacementStreams`, the host issues a one-time HPKE `ProofChallenge` encrypted to the owner's `storage_recipient_public_key` (X25519). The client must decrypt it and sign the response with its authorized device keypair.
-2. **RAM-Only Sealing (`LockedBuffer`):** Inbound `Store` payloads are streamed directly into `UnsealedPayload` (`LockedBuffer` best-effort page-locked RAM in `src/storage/memory.rs`) with a hard ceiling (`MAX_SEALED_BYTES = 64 MiB`).
-3. **HPKE Re-Sealing:** The host seals the payload in RAM using **RFC 9180 HPKE** (`X25519HkdfSha256` / `HkdfSha256` / `ChaCha20Poly1305`, domain `backdit/hosted-object/hpke`, magic `BKDTSEAL`), computes a `SHA-256` root (`sealed_root`) and a `64 KiB`-block Merkle tree (`SealedAuditTree`, `BLOCK_BYTES = 65_536`), and binds them into a signed `StorageReceipt`.
-4. **Disk Persistence:** Only the HPKE-sealed `SealedHostedObject` (`BKDTHOST`) is written to `chunks_dir` (with optional local disk wrapping via `host_store_encryption = true` and `host_store_key_path`). Unsealed incoming bytes are never persisted to disk.
+Even though data is already `XChaCha20-Poly1305` encrypted on the client, Backdit enforces **owner-side per-placement HPKE sealing** (`seal_for_owner`) paired with **host-side admission verification** (`HostSealer::admit_sealed`):
+1. **Session & Proof-of-Possession:** During `Hello -> Challenge -> Prove` over `PlacementStreams` (`/backdit/placement-stream/1.3.0`, capped at `MAX_INBOUND_PER_ACCOUNT = 8` concurrent streams per `AccountId` and `PRE_AUTH_READ_TIMEOUT = 10s`), the host issues a one-time HPKE `ProofChallenge` encrypted to the owner's `storage_recipient_public_key` (X25519). The client must decrypt it and sign the response with its authorized device keypair.
+2. **Owner-Side Per-Placement HPKE Sealing:** Before upload, the owner seals each shard on `PlacementCpu` using **RFC 9180 HPKE** (`X25519HkdfSha256` / `HkdfSha256` / `ChaCha20Poly1305`, domain `backdit/hosted-object/hpke`, magic `BKDTSEAL`) with a deterministic ephemeral key derived from `(storage_recipient_secret, placement_id, Sha256(source))`. This keeps retries idempotent while preventing hosts from deduplicating or outsourcing shards across peers, and lets the owner pre-compute the exact `sealed_root` and `64 KiB`-block `SealedAuditTree` (`sealed_audit_root`).
+3. **RAM-Only Admission Verification (`LockedBuffer`):** Inbound `Store` payloads (carrying `sealed_length` and `sealed_root`) stream into fail-closed OS-locked RAM (`LockedBuffer` in `src/storage/memory.rs`, `MAX_SEALED_BYTES = 64 MiB`), where `HostSealer::admit_sealed` verifies `BKDTSEAL` framing, `expected_source_size`, and `expected_sealed_root`, computes `SealedAuditTree`, and signs a `StorageReceipt`. The client rejects any receipt whose `source_size`, `sealed_size`, `sealed_root`, or `sealed_audit_root` mismatches its own pre-computed values.
+4. **Disk Persistence:** Only the verified HPKE-sealed `SealedHostedObject` (`BKDTHOST`) is written to `chunks_dir` (with optional local disk wrapping via `host_store_encryption = true` and `host_store_key_path`). Unsealed incoming bytes are never persisted to disk.
 
 ---
 
@@ -72,7 +72,7 @@ Even though data is already `XChaCha20-Poly1305` encrypted on the client, Backdi
 ### 4.1 Sentinel Merkle Proof-of-Storage Audits (`src/sentinel/`)
 `Sentinel` wakes every `10` minutes (`DEFAULT_AUDIT_INTERVAL`) and runs `run_risk_based_audits`:
 - **Risk Prioritization:** Samples committed placements from `TABLE_PLACEMENT_INDEX` (`10` Suspect, `5` Intern, and adaptive `3-24` Tenured LRA shards per peer with a `2h` interval floor above `~3.7 TB` to maintain a 1-year target sweep) and prioritizes peers by risk tier (`Suspect` -> `Intern` -> `Tenured`, displayed in the Web UI as `Degraded` -> `New Host` -> `Trusted`, alongside `Peer Client` for incoming uploaders), bounded to `MAX_AUDITS_PER_CYCLE = 256` peers at concurrency `4`.
-- **Challenge & Verification:** Sends `AuditChallenge` with random `BLOCK_BYTES` (`65,536`-byte) block indices and fresh timestamps (`MAX_CHALLENGE_AGE_SECS = 300s` anti-replay window) over `PlacementStreams`. Hosts return the **actual challenged block bytes** plus `rs_merkle` sibling proofs verified against the `StorageReceipt`'s `sealed_audit_root`, with bounded `FullFetch` possession checks (`MAX_FULL_FETCHES_PER_CYCLE = 10`, `MAX_FULL_FETCHES_PER_PEER_PER_CYCLE = 2`).
+- **Challenge & Verification:** Sends `AuditChallenge` with random `BLOCK_BYTES` (`65,536`-byte) block indices and fresh timestamps (`MAX_CHALLENGE_AGE_SECS = 300s` anti-replay window) over `PlacementStreams`. Hosts return the **actual challenged block bytes** plus `rs_merkle` sibling proofs verified strictly against the owner-computed `sealed_audit_root` bound in `StorageReceipt`, with bounded `FullFetch` possession checks (`MAX_FULL_FETCHES_PER_CYCLE = 10`, `MAX_FULL_FETCHES_PER_PEER_PER_CYCLE = 2`).
 - **Bandwidth & Failure Semantics:** Routine audits respect `audit_bandwidth_bytes_per_sec` (`512 KiB/s` default) and pause in `metered_mode`. Transient `PeerUnreachable` timeouts (`backdit_outbound_audits_unreachable_total`) lower the peer's 30-attempt rolling availability window and flag `is_currently_unreachable` (freezing prepaid credit accrual while offline) without applying cryptographic score penalties; `RemoteError::Evicted` and `Draining` notices (`draining_deadline` in `ResponseOperation::Audit`) are neutral and enqueue clean replacement migration without penalizing the host. Reachable Merkle/proof failures apply `-25` (immediate `SoftBan`) for Interns (`< 20` passes) or `-10` for Tenured peers (`20+` passes), slash banked prepaid credit to `0`, and enqueue repair.
 
 ### 4.2 Urgency-Scaled Repair Hysteresis (`src/metadata/repair_policy.rs`, `src/controller/repair/`)
@@ -115,7 +115,7 @@ Backdit uses direct account-to-account ledgers (`BilateralAccountLedger`) integr
 1. **Uncommitted / Deleted Placements:** Cleans expired `Prepared` reservations (`> 2h`) and completes `DeletePending` owner deletions.
 2. **Unconditional Cryptographic-Ban Eviction:** Immediately evicts hosted shards owned by cryptographically banned peers (`SoftBan` / `HardBan`, never transient offline) independent of starter-pool fullness, setting `evicted_for_non_recip = true`.
 3. **Two-Tier Starter-Pool Reclaim:** (a) Pressure-gated fast reclaim: when aggregate unbacked starter debt exceeds `50%` (`5000` bps) of the pool, oldest placements from zero-reciprocity accounts (`bytes_stored_by_peer == 0`) with `>= 30 days` of accumulated debt and `!is_trusted_gc_exempt` are reclaimed down to `30%` (`3000` bps); (b) Long-horizon unconditional expiry: unconditionally expires strictly zero-reciprocity starter shards after `60 days` without progress. Both set `evicted_for_non_recip = true`.
-4. **Two-Phase Graceful Surplus Draining:** Enters disk-draining mode at `>= 85%` usable host disk (exiting `< 78%`), and independently triggers draining for any reciprocating partner whose rolling availability drops `< 0.70` (with `>= 5` probes). Phase 1 marks oldest surplus shards strictly above `1:1 + prepaid` with a `72h` `draining_deadline` advertised in `1.2.0` `Audit` responses (validated by clients within `[now - 5m, now + 8d]` with a `24h` placement cooldown, zero score reward, and a dynamic `max(32, ceil(3% * active_shards))`/host/day migration cap); Phase 2 forcefully trims expired `Draining` surplus shards (or at `>= 90%` disk emergency) at max `2%/day` (min `1` shard) while strictly protecting `1:1` symmetric shards, net creditors (`balance_byte_seconds < 0`), `gc_exempt` trusted accounts, and Recovery Capsules.
+4. **Two-Phase Graceful Surplus Draining:** Enters disk-draining mode at `>= 85%` usable host disk (exiting `< 78%`), and independently triggers draining for any reciprocating partner whose rolling availability drops `< 0.70` (with `>= 5` probes). Phase 1 marks oldest surplus shards strictly above `1:1 + prepaid` with a `72h` `draining_deadline` advertised in `1.3.0` `Audit` responses (validated by clients within `[now - 5m, now + 8d]` with a `24h` placement cooldown, zero score reward, and a dynamic `max(32, ceil(3% * active_shards))`/host/day migration cap); Phase 2 forcefully trims expired `Draining` surplus shards (or at `>= 90%` disk emergency) at max `2%/day` (min `1` shard) while strictly protecting `1:1` symmetric shards, net creditors (`balance_byte_seconds < 0`), `gc_exempt` trusted accounts, and Recovery Capsules.
 5. **Stale-Partner Disk-Pressure Valve:** Fires when committed hosted disk usage exceeds `90%` (`STALE_PARTNER_PRESSURE_THRESHOLD_PCT`) of **usable quota** (reclaiming down to `<= 80%` of usable quota) or when physical free space drops below a conservative floor above `DISK_FLOOR`. Evicts oldest placements belonging to non-creditor (`balance_byte_seconds >= 0`), non-`gc_exempt` partners continuously unreachable/inactive for `>= 60 days` (`STALE_PARTNER_INACTIVE_DAYS`). Recovery Capsules and creditors are never evicted.
 
 ---

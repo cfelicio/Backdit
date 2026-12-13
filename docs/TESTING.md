@@ -1,4 +1,4 @@
-# Backdit Testing & Verification (`v0.1.20`)
+# Backdit Testing & Verification (`v0.1.21`)
 
 This document inventories the automated test coverage currently verified in this repository and clearly separates local/simulated coverage from real-world WAN milestones that remain unproven.
 
@@ -7,11 +7,11 @@ This document inventories the automated test coverage currently verified in this
 ## 1. Automated Test Suite Summary
 
 Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-stream`, `web/`, and `scripts/web-smoke.mjs`):
-- **Rust library unit tests (`src/lib.rs`):** `531` passed, `0` failed, `0` ignored.
-- **Rust binary unit tests (`src/main.rs`):** `12` passed, `0` failed, `0` ignored.
-- **Rust integration test suites (`tests/*.rs`):** `43` passed across `8` integration binaries (`0` ignored).
+- **Rust library unit tests (`src/lib.rs`):** `534` passed, `0` failed, `0` ignored.
+- **Rust binary unit tests (`src/main.rs`):** `13` passed, `0` failed, `0` ignored.
+- **Rust integration test suites (`tests/*.rs`):** `44` passed across `8` integration binaries (`0` ignored).
 - **Rust doc-tests (`src/`):** `3` passed, `0` failed, `0` ignored.
-- **Total Rust tests:** `589` passed, `0` failed, `0` ignored.
+- **Total Rust tests:** `594` passed, `0` failed, `0` ignored.
 - **Vendored `libp2p-stream` tests (`vendor/libp2p-stream`):** `5` unit + `2` doc-tests passed, `0` failed, `0` ignored.
 - **Frontend unit tests (`web/test/*.test.cjs`):** `49` passed, `0` failed.
 - **Embedded Web UI & API smoke test (`scripts/web-smoke.mjs`):** Automated isolated-CWD end-to-end HTTP verification against the compiled `backdit` binary.
@@ -22,10 +22,11 @@ Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-
 
 ### 2.1 Integration Test Suites (`tests/*.rs`)
 
-1. **`tests/disaster_recovery_drill_test.rs` (`3` tests):**
+1. **`tests/disaster_recovery_drill_test.rs` (`4` tests):**
    - `test_end_to_end_capsule_export_and_clean_machine_hydration_drill`: Exports a sealed `RecoveryCapsule` from an active owner `MetadataDb` and hydrates a clean machine starting solely from a 24-word mnemonic.
    - `test_upload_source_populates_file_manifest_and_placements`: Verifies `BackupIntent`, `prepare_backup_chunk`, committed `14`-shard placements, and `finish_backup_with_pack`.
    - `test_aborted_placement_recovery_and_crash_journal_reconciliation`: Verifies detection and rollback (`Prepared -> RollingBack -> RolledBack`) of unfinished crash-interrupted placement journals.
+   - `test_remote_8_of_14_p2p_reconstruction_drill_without_local_source_and_4_offline_hosts`: Deletes the local source file, takes `4` hosting peers offline, and verifies end-to-end remote `8`-of-`14` P2P stripe reconstruction.
 
 2. **`tests/recovery_capsule_test.rs` (`1` test) + `src/recovery/engine/tests/`:**
    - `test_disaster_recovery_end_to_end_with_stale_and_offline_replicas`: Simulates `5` capsule replica hosts (`2` offline, `1` stale sequence `5`, `2` current sequence `10`), hedged `261`-byte header polling, `BLAKE3` verification, atomic `redb` hydration, and `StaleSequence` monotonicity rejection.
@@ -83,7 +84,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo deny check
 cargo machete
 
-# 3. Full Rust test suite (581 tests) + vendored libp2p-stream (5 unit + 2 doc-tests)
+# 3. Full Rust test suite (594 tests) + vendored libp2p-stream (5 unit + 2 doc-tests)
 cargo test --manifest-path vendor/libp2p-stream/Cargo.toml
 cargo test --locked -- --test-threads=4
 
