@@ -160,7 +160,10 @@ impl BandwidthManager {
     /// - Records bytes in the volume tracker under `TrafficClass::RoutineMaintenance`.
     pub async fn acquire_audit(&self, bytes: usize, config: &BandwidthConfig, now_ts: u64) -> bool {
         self.tracker.check_rollover(now_ts);
-        if !self.scheduler.should_run_routine_audit(config, now_ts) {
+        if !self
+            .scheduler
+            .should_run_routine_audit_bytes(bytes as u64, config, now_ts)
+        {
             return false;
         }
         let effective_rate = self.scheduler.effective_audit_bandwidth(config, now_ts);

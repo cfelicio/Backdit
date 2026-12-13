@@ -309,7 +309,7 @@ pub fn handle_swarm_event(
         } => {
             // This is useful to diagnose repeated dial loops and simultaneous dial behaviour.
             // Note: peer_id may be None when dialing an address without /p2p/<peer>.
-            debug!(peer_id = ?peer_id, connection_id = ?connection_id, event = "dialing", "Dialing");
+            tracing::trace!(peer_id = ?peer_id, connection_id = ?connection_id, event = "dialing", "Dialing");
         }
         SwarmEvent::ConnectionEstablished {
             peer_id,
@@ -396,7 +396,7 @@ pub fn handle_swarm_event(
                     "Peer disconnected"
                 );
             } else {
-                debug!(
+                tracing::trace!(
                     peer_id = %peer_id,
                     event = "peer_auxiliary_connection_closed",
                     cause = ?cause,
@@ -487,7 +487,7 @@ pub fn handle_swarm_event(
             }
             relay::Event::ReservationClosed { src_peer_id }
             | relay::Event::ReservationTimedOut { src_peer_id } => {
-                debug!(peer_id = %src_peer_id, "Signaling relay reservation closed or timed out");
+                tracing::trace!(peer_id = %src_peer_id, "Signaling relay reservation closed or timed out");
             }
             relay::Event::CircuitReqAccepted {
                 src_peer_id,

@@ -499,11 +499,14 @@ impl Admission {
             )
             .map_err(sealing_error)
     }
-    pub fn seal(
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_sealed(
         &self,
         permit: &RequestPermit,
         actual_peer: PeerId,
         placement: PlacementId,
+        expected_source_size: u64,
+        expected_sealed_root: [u8; 32],
         payload: UnsealedPayload,
         now: u64,
     ) -> io::Result<SealedHostedObject> {
@@ -513,7 +516,7 @@ impl Admission {
             for_account(&state, permit.owner())
         };
         self.sealer
-            .seal(
+            .admit_sealed(
                 &permit.session,
                 StorageAuthorization {
                     connection: &permit.connection,
@@ -521,6 +524,8 @@ impl Admission {
                     revocations: &revocations,
                 },
                 placement,
+                expected_source_size,
+                expected_sealed_root,
                 payload,
             )
             .map_err(sealing_error)

@@ -161,6 +161,20 @@ pub async fn restore_clean_machine(
             summary.capsule_published_unix,
             summary.confirming_hosts
         );
+        if options.checkpoint.is_none() && options.min_sequence_floor.is_none() {
+            warn!(
+                sequence = summary.capsule_sequence,
+                confirming_hosts = summary.confirming_hosts,
+                "Clean-machine restore running without an offline checkpoint or sequence floor; cannot cryptographically rule out DHT rollback"
+            );
+        }
+        if summary.confirming_hosts < 3 {
+            warn!(
+                sequence = summary.capsule_sequence,
+                confirming_hosts = summary.confirming_hosts,
+                "Top Recovery Capsule has low independent host confirmation (< 3 distinct accounts)"
+            );
+        }
     }
 
     // Enforce local monotonic sequence floor and offline checkpoint floor unless overridden.

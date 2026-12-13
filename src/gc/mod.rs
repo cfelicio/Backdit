@@ -303,12 +303,14 @@ impl GarbageCollector {
                         );
                     }
 
+                    let peer_display = libp2p::PeerId::from_bytes(&peer_id)
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|_| hex::encode(&peer_id));
                     match reason {
                         PeerDeletionReason::HardBanned { score } => {
                             debug!(
-                                "Peer {:?} hard banned (score: {}), retaining shards",
-                                hex::encode(&peer_id),
-                                score
+                                "Peer {} hard banned (score: {}), retaining shards",
+                                peer_display, score
                             );
                         }
                         PeerDeletionReason::Abandoned {
@@ -316,10 +318,8 @@ impl GarbageCollector {
                             days_since_last_seen,
                         } => {
                             debug!(
-                                "Peer {:?} abandoned (retention: {} days, last_seen: {} days ago)",
-                                hex::encode(&peer_id),
-                                retention_days,
-                                days_since_last_seen
+                                "Peer {} abandoned (retention: {} days, last_seen: {} days ago)",
+                                peer_display, retention_days, days_since_last_seen
                             );
                         }
                     }

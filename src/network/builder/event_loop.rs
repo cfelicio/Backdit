@@ -223,6 +223,9 @@ pub(in crate::network) async fn run_network_loop_with_options(
         crate::network::events::NatHysteresis::new(config.profile, has_explicit_routable_external)
             .with_listen_port(config.port)
             .with_dial_policy(dial_policy);
+    nat_hysteresis
+        .dial_policy()
+        .set_allow_local_network(allow_local_addrs || cfg!(test));
     let mut loopback_conns: std::collections::HashMap<
         PeerId,
         HashSet<libp2p::swarm::ConnectionId>,
@@ -929,6 +932,27 @@ pub(in crate::network) async fn run_network_loop_with_options(
                 } = &event
                 {
                     let now = Instant::now();
+                    // On WrongPeerId, prune the stale (expected_peer, address) from Kademlia and
+                    // back off redialing it without penalizing IpFamilyGate (connectivity succeeded).
+                    if let libp2p::swarm::DialError::WrongPeerId { address, .. } = error
+                        && let Some(expected_peer) = *peer_id
+                    {
+                        swarm
+                            .behaviour_mut()
+                            .kademlia
+                            .remove_address(&expected_peer, address);
+                        if let Some(delay) = nat_hysteresis
+                            .dial_policy()
+                            .record_direct_dial_failure(Some(expected_peer), address, now)
+                        {
+                            tracing::debug!(
+                                peer_id = %expected_peer,
+                                addr = %address,
+                                backoff_secs = delay.as_secs(),
+                                "Pruned stale Kademlia address and recorded DialPolicy backoff after WrongPeerId"
+                            );
+                        }
+                    }
                     // Back off failed `/p2p-circuit/p2p/<target>` dials (`ResourceLimitExceeded`,
                     // `Unsupported`, `ReservationRefused`, `NoReservation`, `Canceled`) so a
                     // failing circuit target or saturated relay is not hammered every 5-10s.

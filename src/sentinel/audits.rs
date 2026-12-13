@@ -330,8 +330,8 @@ impl Sentinel {
                         ) = pool.connect_hint(endpoint, &host.addresses).await
                         {
                             debug!(
-                                "Risk audit: peer {:?} unreachable on dial (no penalty)",
-                                hex::encode(&peer_id)
+                                "Risk audit: peer {} unreachable on dial (no penalty)",
+                                peer
                             );
                             out.touched_files.insert(placement.file_id);
                             out.unreachable_placements.insert(placement.id);
@@ -350,8 +350,8 @@ impl Sentinel {
                                 ),
                             ) => {
                                 debug!(
-                                    "Risk audit: peer {:?} unreachable on session setup (no penalty)",
-                                    hex::encode(&peer_id)
+                                    "Risk audit: peer {} unreachable on session setup (no penalty)",
+                                    peer
                                 );
                                 out.touched_files.insert(placement.file_id);
                                 out.unreachable_placements.insert(placement.id);
@@ -359,11 +359,7 @@ impl Sentinel {
                                 continue;
                             }
                             Err(e) => {
-                                debug!(
-                                    "Risk audit: pinned client failed for {:?}: {}",
-                                    hex::encode(&peer_id),
-                                    e
-                                );
+                                debug!("Risk audit: pinned client failed for {}: {}", peer, e);
                                 match verification_type {
                                     AuditVerification::FullFetch => {
                                         metrics::inc_outbound_audit_failed();

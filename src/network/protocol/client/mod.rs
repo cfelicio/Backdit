@@ -195,14 +195,25 @@ impl PlacementClient {
             expected_hash[..],
             "outbound store_owned_with_progress digest mismatch"
         );
+        let identity = self.identity.clone();
+        let sealed = self
+            .cpu
+            .run(move || {
+                sealing::seal_for_owner(placement, identity.account(), &source)
+                    .map_err(sealing_error)
+            })
+            .await
+            .map_err(cpu_error)??;
         let reply = self
             .exchange_with_progress(
                 RequestOperation::Store {
                     placement,
-                    length: source.len() as u64,
+                    length: sealed.source_size,
                     digest: expected_hash,
+                    sealed_length: sealed.sealed_size,
+                    sealed_root: sealed.sealed_root,
                 },
-                Some(source),
+                Some(Arc::clone(&sealed.ciphertext)),
                 true,
                 on_progress,
             )
@@ -210,6 +221,13 @@ impl PlacementClient {
         let ResponseOperation::Stored { receipt } = reply.control.body else {
             return Err(NetworkError::PlacementAuthenticationFailed);
         };
+        if receipt.source_size != sealed.source_size
+            || receipt.sealed_size != sealed.sealed_size
+            || receipt.sealed_root != sealed.sealed_root
+            || receipt.sealed_audit_root != sealed.sealed_audit_root
+        {
+            return Err(NetworkError::CorruptedPlacement);
+        }
         Ok(receipt)
     }
 

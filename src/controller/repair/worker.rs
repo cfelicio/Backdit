@@ -117,7 +117,7 @@ impl Controller {
                 tracing::info!(
                     path = %path.display(),
                     stripe = stripe_idx,
-                    "Repaired stripe from local source with zero WAN shard download"
+                    "Reconstructed stripe shards from local source (zero WAN download)"
                 );
                 Some(shards)
             })

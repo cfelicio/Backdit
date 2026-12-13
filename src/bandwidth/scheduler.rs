@@ -58,8 +58,21 @@ impl ResourceScheduler {
 
     /// Evaluates whether routine background audits should proceed.
     pub fn should_run_routine_audit(&self, config: &BandwidthConfig, now_ts: u64) -> bool {
-        self.tracker
-            .is_transfer_admissible_at(TrafficClass::RoutineMaintenance, config, 0, now_ts)
+        self.should_run_routine_audit_bytes(0, config, now_ts)
+    }
+
+    pub fn should_run_routine_audit_bytes(
+        &self,
+        bytes: u64,
+        config: &BandwidthConfig,
+        now_ts: u64,
+    ) -> bool {
+        self.tracker.is_transfer_admissible_at(
+            TrafficClass::RoutineMaintenance,
+            config,
+            bytes,
+            now_ts,
+        )
     }
 
     /// Evaluates whether a repair job should be admitted.

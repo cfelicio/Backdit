@@ -47,7 +47,7 @@ use crate::paths;
 // ============================================================================
 
 /// Protocol identifier for libp2p streams.
-pub const PROTOCOL_ID: &str = "/backdit/1.2.0";
+pub const PROTOCOL_ID: &str = "/backdit/1.3.0";
 
 /// HTTP reception chunk size. Stored erasure stripes use the recorded StripeProfile.
 pub const CHUNK_SIZE: usize = 1024 * 1024;

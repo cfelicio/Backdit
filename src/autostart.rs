@@ -318,11 +318,15 @@ mod platform {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let key = match hkcu.open_subkey_with_flags(REG_KEY, KEY_WRITE) {
             Ok(k) => k,
-            Err(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
         };
 
-        let _ = key.delete_value(super::APP_NAME);
-        Ok(())
+        match key.delete_value(super::APP_NAME) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub fn is_enabled() -> anyhow::Result<bool> {

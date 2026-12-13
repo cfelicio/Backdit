@@ -52,8 +52,10 @@ impl DefaultGcPolicy {
         }
 
         // Dynamic retention based on owner trust.
+        // Enforce a 1-day minimum floor so active day-0 peers (`retention_days == 0`) are never
+        // falsely classified as abandoned while genuinely stale peers are still detected (#10).
         let retention_days = stats.compute_retention_days();
-        let threshold_secs = retention_days * SECONDS_PER_DAY;
+        let threshold_secs = retention_days.max(1) * SECONDS_PER_DAY;
 
         // Check if last_seen is older than their retention window.
         let age = now.saturating_sub(stats.last_seen);
@@ -129,5 +131,37 @@ impl GcPolicy for DefaultGcPolicy {
         }
 
         PeerPolicyAction::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_zero_active_peer_is_not_abandoned_while_stale_peer_is() {
+        let policy = DefaultGcPolicy;
+        let now = 1_800_000_000u64;
+
+        // Newly seen peer (`retention_days == 0`, last_seen 60s ago) must NOT be abandoned (#10).
+        let mut fresh = PeerStats {
+            last_seen: now - 60,
+            ..PeerStats::default()
+        };
+        assert_eq!(fresh.compute_retention_days(), 0);
+        assert!(matches!(
+            policy.peer_action(&mut fresh, now),
+            PeerPolicyAction::None
+        ));
+
+        // Peer unseen for > 1 day exceeds the 1-day minimum floor and is classified as abandoned.
+        let mut stale = PeerStats {
+            last_seen: now - 2 * SECONDS_PER_DAY,
+            ..PeerStats::default()
+        };
+        assert!(matches!(
+            policy.peer_action(&mut stale, now),
+            PeerPolicyAction::DeleteShards(PeerDeletionReason::Abandoned { .. })
+        ));
     }
 }

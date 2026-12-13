@@ -58,7 +58,9 @@ impl GarbageCollector {
             let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
                 continue;
             };
-            let _ = self.hosted_store.delete_for_owner(id, owner).await;
+            if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
+                warn!(placement = %id, error = %err, "GC delete_for_owner failed");
+            }
             let _ = self.hosted_store.confirm_absent_durable(id).await;
             self.db.finish_hosted_eviction(&pending, now)?;
             reclaimed_shards += 1;
@@ -172,7 +174,9 @@ impl GarbageCollector {
             let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
                 continue;
             };
-            let _ = self.hosted_store.delete_for_owner(id, owner).await;
+            if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
+                warn!(placement = %id, error = %err, "GC delete_for_owner failed");
+            }
             let _ = self.hosted_store.confirm_absent_durable(id).await;
             self.db.finish_hosted_eviction(&pending, now)?;
 
@@ -199,7 +203,9 @@ impl GarbageCollector {
                 let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
                     continue;
                 };
-                let _ = self.hosted_store.delete_for_owner(id, owner).await;
+                if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
+                    warn!(placement = %id, error = %err, "GC delete_for_owner failed");
+                }
                 let _ = self.hosted_store.confirm_absent_durable(id).await;
                 self.db.finish_hosted_eviction(&pending, now)?;
 
@@ -380,7 +386,9 @@ impl GarbageCollector {
                 let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
                     continue;
                 };
-                let _ = self.hosted_store.delete_for_owner(id, owner).await;
+                if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
+                    warn!(placement = %id, error = %err, "GC delete_for_owner failed");
+                }
                 let _ = self.hosted_store.confirm_absent_durable(id).await;
                 self.db.finish_hosted_eviction(&pending, now)?;
 
@@ -533,7 +541,9 @@ impl GarbageCollector {
             let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
                 continue;
             };
-            let _ = self.hosted_store.delete_for_owner(id, owner).await;
+            if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
+                warn!(placement = %id, error = %err, "GC delete_for_owner failed");
+            }
             let _ = self.hosted_store.confirm_absent_durable(id).await;
             self.db.finish_hosted_eviction(&pending, now)?;
 

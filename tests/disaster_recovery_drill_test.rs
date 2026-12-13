@@ -397,3 +397,87 @@ fn test_aborted_placement_recovery_and_crash_journal_reconciliation() {
         "No unfinished journals should remain after reconciliation"
     );
 }
+
+#[test]
+fn test_remote_8_of_14_p2p_reconstruction_drill_without_local_source_and_4_offline_hosts() {
+    use backdit::storage::sealing::{seal_for_owner, unseal_received};
+    use backdit::vault::{StripeContext, process_chunk, reconstruct_chunk};
+    use sha2::{Digest, Sha256};
+
+    let (account, owner_id) = test_account();
+    let dir = TempDir::new().unwrap();
+    let local_source_path = dir.path().join("important-archive.bin");
+
+    // 1. Write original local file and encode into 14 erasure-coded shards (8+6 RS).
+    let original_data: Vec<u8> = (0..(256 * 1024))
+        .map(|i| ((i * 31 + 17) % 251) as u8)
+        .collect();
+    std::fs::write(&local_source_path, &original_data).unwrap();
+
+    let key = [0xA5u8; 32];
+    let nonce = [0x5Au8; 24];
+    let ctx = StripeContext::new(owner_id, Uuid::new_v4(), Uuid::new_v4(), 0);
+    let (manifest, shards) = process_chunk(&original_data, &key, &nonce, &ctx).unwrap();
+    assert_eq!(shards.len(), 14);
+
+    // 2. Owner-seal each shard into a per-placement BKDTSEAL container and place on 14 hosts.
+    let mut hosted_shards: Vec<Option<(PlacementId, Vec<u8>)>> = shards
+        .iter()
+        .map(|shard| {
+            let placement = PlacementId::random();
+            let sealed = seal_for_owner(placement, &account, &shard.data).unwrap();
+            Some((placement, sealed.ciphertext.to_vec()))
+        })
+        .collect();
+
+    // 3. Delete the local source file completely AND take 4 hosting peers offline (0, 3, 7, 12).
+    std::fs::remove_file(&local_source_path).unwrap();
+    assert!(!local_source_path.exists());
+    for offline_idx in [0usize, 3, 7, 12] {
+        hosted_shards[offline_idx] = None;
+    }
+
+    // 4. Retrieve 8 surviving remote shards, unseal with owner keys, and reconstruct plaintext.
+    let mut retrieved: Vec<Option<backdit::vault::Shard>> = vec![None; 14];
+    let mut fetched = 0usize;
+    for (idx, slot) in hosted_shards.iter().enumerate() {
+        if let Some((placement, sealed_bytes)) = slot {
+            let unsealed = unseal_received(
+                &account,
+                *placement,
+                account.storage_recipient_public(),
+                sealed_bytes,
+            )
+            .expect("owner unseal must succeed");
+            assert_eq!(
+                Sha256::digest(unsealed.as_slice())[..],
+                manifest.shard_hashes[idx][..]
+            );
+            retrieved[idx] = Some(backdit::vault::Shard {
+                chunk_index: 0,
+                shard_index: idx as u8,
+                data: unsealed.as_slice().to_vec(),
+            });
+            fetched += 1;
+            if fetched == 8 {
+                break;
+            }
+        }
+    }
+    assert_eq!(fetched, 8);
+
+    let reconstructed = reconstruct_chunk(&retrieved, &manifest, &key, &nonce, &ctx)
+        .expect("8-of-14 remote P2P reconstruction must succeed without local source");
+    assert_eq!(reconstructed, original_data);
+
+    // 5. Re-encode missing shards from reconstructed plaintext and verify exact manifest parity.
+    let (repaired_manifest, repaired_shards) =
+        process_chunk(&reconstructed, &key, &nonce, &ctx).unwrap();
+    assert_eq!(repaired_manifest.shard_hashes, manifest.shard_hashes);
+    for missing_idx in [0usize, 3, 7, 12] {
+        assert_eq!(
+            Sha256::digest(&repaired_shards[missing_idx].data)[..],
+            manifest.shard_hashes[missing_idx][..]
+        );
+    }
+}

@@ -117,10 +117,14 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
                                 placement,
                                 length,
                                 digest,
+                                sealed_length,
+                                sealed_root,
                             } => {
                                 let placement = *placement;
                                 let length = *length;
                                 let digest = *digest;
+                                let sealed_length = *sealed_length;
+                                let sealed_root = *sealed_root;
                                 let res: Result<(ResponseOperation, Vec<u8>), String> = (|| {
                                     let permit = host
                                         .admission
@@ -130,8 +134,7 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
                                         .payload
                                         .take()
                                         .ok_or_else(|| "missing store payload".to_string())?;
-                                    let source_size = payload.len() as u64;
-                                    if source_size != length {
+                                    if payload.len() as u64 != sealed_length {
                                         return Err("length mismatch".into());
                                     }
                                     let store_fingerprint =
@@ -139,18 +142,26 @@ async fn test_publish_recovery_capsule_bounded_to_24_replicas_with_200_peers() {
                                             placement,
                                             permit.owner(),
                                             permit.recipient(),
-                                            source_size,
+                                            length,
                                             digest,
                                         );
                                     let obj = host
                                         .admission
-                                        .seal(&permit, owner_peer, placement, payload, ts)
+                                        .admit_sealed(
+                                            &permit,
+                                            owner_peer,
+                                            placement,
+                                            length,
+                                            sealed_root,
+                                            payload,
+                                            ts,
+                                        )
                                         .map_err(|e| e.to_string())?;
                                     let binding = crate::metadata::ReceiptBinding {
                                         placement_id: obj.placement_id(),
                                         owner_account_id: obj.owner(),
                                         storage_recipient_public_key: *obj.storage_recipient(),
-                                        source_size,
+                                        source_size: length,
                                         sealed_size: obj.sealed_bytes().len() as u64,
                                         sealed_root: obj.sealed_root(),
                                         sealed_audit_root: obj.sealed_audit_root(),
@@ -877,12 +888,22 @@ async fn recovery_publish_filters_uneligible_peers_fails_over_past_24_and_report
                         placement,
                         length,
                         digest,
+                        sealed_root,
+                        ..
                     } => {
                         let payload = request.payload.unwrap();
                         let permit = host.admission.admit(&request.control, ts).unwrap();
                         let obj = host
                             .admission
-                            .seal(&permit, owner_peer, *placement, payload, ts)
+                            .admit_sealed(
+                                &permit,
+                                owner_peer,
+                                *placement,
+                                *length,
+                                *sealed_root,
+                                payload,
+                                ts,
+                            )
                             .unwrap();
                         let receipt = StorageReceipt::sign(
                             ReceiptBinding {

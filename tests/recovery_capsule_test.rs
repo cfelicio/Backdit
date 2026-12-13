@@ -248,7 +248,7 @@ async fn test_disaster_recovery_end_to_end_with_stale_and_offline_replicas() {
 
         // Fast Header Query
         if let Some(header) = host_stores[host_idx]
-            .get_capsule_header(&clean_locator)
+            .get_capsule_header(recovered_account.account_id(), &clean_locator)
             .await
             .unwrap()
         {
@@ -279,7 +279,7 @@ async fn test_disaster_recovery_end_to_end_with_stale_and_offline_replicas() {
     // 4. Ciphertext Retrieval & Fast-Header BLAKE3 Authentication (Constraint 4)
     // =========================================================================
     let fetched_capsule = host_stores[winner_host_idx]
-        .get_capsule(&clean_locator)
+        .get_capsule(recovered_account.account_id(), &clean_locator)
         .await
         .unwrap()
         .expect("Winner host must provide full capsule");
@@ -365,7 +365,7 @@ async fn test_disaster_recovery_end_to_end_with_stale_and_offline_replicas() {
         .expect("Host with seq 5 must accept superseding seq > 10");
 
     let updated_h4 = host_stores[3]
-        .get_capsule_header(&locator)
+        .get_capsule_header(recovered_account.account_id(), &locator)
         .await
         .unwrap()
         .unwrap();

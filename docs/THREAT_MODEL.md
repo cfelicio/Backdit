@@ -91,3 +91,14 @@ Why does Backdit combine client-side encryption with host-side RFC 9180 HPKE?
 | **Browser XSS / CSRF / DNS rebinding against `:9011`** | `127.0.0.1` bind, 256-bit Bearer token, same-origin CORS, `script-src 'self'` CSP, `X-Frame-Options: DENY`. | Anyone with local filesystem read access to `api_token` can control the daemon. |
 | **Relay bandwidth amplification** | Signaling-only Circuit Relay v2 (`128 KiB` / `60s` per circuit, `64` concurrent circuits) + direct-only storage streams. | Relay operators still serve signaling metadata and small handshakes. |
 | **Oversized or malformed P2P frames / DB blobs** | `MAX_FRAME_BYTES = 262,144`, `postcard` pre-decode length bounds, trailing-byte rejection, no `.unwrap()`/`.panic!()` in prod. | Software is unaudited alpha; fuzzing coverage is in `tests/protocol_fuzzing_test.rs`. |
+
+## Metadata Visibility
+
+Backdit encrypts file contents, filenames, directory trees, and recovery capsule payloads client-side, but P2P networking and storage accounting expose non-content metadata to different observers:
+
+| Observer | Visible Metadata | Hidden / Protected |
+| --- | --- | --- |
+| **Storage Hosts** | Owner `AccountId`, device `PeerId`, `PlacementId`, sealed shard byte size, upload/audit/delete timestamps, and IP address. | File contents, filenames, directory paths, and cross-shard correlation beyond the placements they hold. Per-placement owner-side HPKE sealing prevents hosts from deduplicating or outsourcing shards. |
+| **Recovery Capsule Hosts** | Owner `AccountId`, deterministic capsule `locator`, sequence number, `created_at` timestamp, and encrypted capsule byte size. | Encrypted file catalog, placement map, filenames, and segment payloads. Hosted capsules are scoped by `(owner_account_id, locator)` so one account cannot squat another account's locator. |
+| **Kademlia DHT Peers** | Peer IDs, advertised multiaddrs, and opaque 32-byte capsule `locator` provider announcements (`StartProviding`). | Account-to-locator binding (until a host serves a capsule), file contents, and backup sizes. |
+| **Circuit Relay Nodes** | Source and destination `PeerId`s, IP addresses, and signaling/DCUtR connection timing (signaling-only, `128 KiB` / `60s` cap). | All bulk storage transfers (placement streams are direct-only) and encrypted payloads. |

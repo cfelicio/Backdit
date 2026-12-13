@@ -72,7 +72,11 @@ fn signed_replies_bind_transport_target_nonce_operation_receipt_owner_and_recipi
     let token = f.session();
     let request = f.store(token, b"stored source");
     let RequestOperation::Store {
-        placement, length, ..
+        placement,
+        length,
+        sealed_length,
+        sealed_root,
+        ..
     } = request.control.body
     else {
         panic!()
@@ -83,8 +87,8 @@ fn signed_replies_bind_transport_target_nonce_operation_receipt_owner_and_recipi
             owner_account_id: f.owner.account().account_id(),
             storage_recipient_public_key: f.owner.account().storage_recipient_public(),
             source_size: length,
-            sealed_size: length + 72,
-            sealed_root: [42; 32],
+            sealed_size: sealed_length,
+            sealed_root,
             sealed_audit_root: [43; 32],
             store_fingerprint: request
                 .control
@@ -187,7 +191,11 @@ fn historical_receipt_survives_host_device_replacement_and_checks_revocation_at_
     let token = f.session();
     let request = f.store(token, b"durable receipt");
     let RequestOperation::Store {
-        placement, length, ..
+        placement,
+        length,
+        sealed_length,
+        sealed_root,
+        ..
     } = request.control.body
     else {
         panic!()
@@ -198,8 +206,8 @@ fn historical_receipt_survives_host_device_replacement_and_checks_revocation_at_
             owner_account_id: f.owner.account().account_id(),
             storage_recipient_public_key: f.owner.account().storage_recipient_public(),
             source_size: length,
-            sealed_size: length + 72,
-            sealed_root: [42; 32],
+            sealed_size: sealed_length,
+            sealed_root,
             sealed_audit_root: [43; 32],
             store_fingerprint: request
                 .control
@@ -262,10 +270,16 @@ fn historical_receipt_survives_host_device_replacement_and_checks_revocation_at_
 
     // Same-peer Stored with stale stored_at (< now - REQUEST_TTL) must also be rejected.
     let stale_now = f.now + 200;
-    let mut stale_payload = UnsealedPayload::allocate(b"durable receipt".len()).unwrap();
+    let stale_sealed = crate::storage::sealing::seal_for_owner(
+        receipt.placement_id,
+        f.owner.account(),
+        b"durable receipt",
+    )
+    .unwrap();
+    let mut stale_payload = UnsealedPayload::allocate(stale_sealed.ciphertext.len()).unwrap();
     stale_payload
         .as_mut_slice()
-        .copy_from_slice(b"durable receipt");
+        .copy_from_slice(&stale_sealed.ciphertext);
     let stale_req = Request::signed(
         &f.owner,
         Some(f.host.account().account_id()),
@@ -274,6 +288,8 @@ fn historical_receipt_survives_host_device_replacement_and_checks_revocation_at_
             placement: receipt.placement_id,
             length: receipt.source_size,
             digest: Sha256::digest(b"durable receipt").into(),
+            sealed_length: stale_sealed.sealed_size,
+            sealed_root: stale_sealed.sealed_root,
         },
         Some(stale_payload),
         stale_now,

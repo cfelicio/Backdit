@@ -225,17 +225,28 @@ where
 }
 
 /// Returns the executable's parent directory when Backdit should run in Portable Mode.
+///
+/// The filesystem writability probe for the executable directory is cached once per process
+/// so repeated path lookups never touch disk, while dynamic CLI/env overrides remain live.
 pub fn portable_root_dir() -> Option<PathBuf> {
+    static CACHED_PORTABLE_EXE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     let env_cfg = override_dir("BACKDIT_CONFIG_DIR").ok().flatten();
-    resolve_portable_exe_dir_with(
-        CLI_CONFIG_DIR.get().map(PathBuf::as_path),
-        env_cfg,
-        crate::autostart::is_container_env(),
-        || std::env::current_exe().ok(),
-        is_system_install_dir,
-        is_dir_writable,
-        (),
-    )
+    if CLI_CONFIG_DIR.get().is_some() || env_cfg.is_some() || crate::autostart::is_container_env() {
+        return None;
+    }
+    CACHED_PORTABLE_EXE_DIR
+        .get_or_init(|| {
+            resolve_portable_exe_dir_with(
+                None,
+                None,
+                false,
+                || std::env::current_exe().ok(),
+                is_system_install_dir,
+                is_dir_writable,
+                (),
+            )
+        })
+        .clone()
 }
 
 /// Returns true when Backdit resolves configuration and logs using Portable Mode (`<exe_dir>/config`, `<exe_dir>/logs`).

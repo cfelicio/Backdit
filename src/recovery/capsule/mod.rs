@@ -296,6 +296,11 @@ impl RecoveryCapsuleHeader {
         };
         let ciphertext_len = crate::common::bytes::read_u64_be(bytes, 157)
             .ok_or_else(|| RecoveryError::InvalidBackup("Truncated capsule header".into()))?;
+        if ciphertext_len < 16 {
+            return Err(RecoveryError::InvalidBackup(
+                "Capsule ciphertext must include AEAD authentication tag (>= 16 bytes)".into(),
+            ));
+        }
         if ciphertext_len > MAX_CAPSULE_CIPHERTEXT_BYTES as u64 {
             return Err(RecoveryError::InvalidBackup(
                 "Capsule ciphertext exceeds 1 MiB ceiling".into(),

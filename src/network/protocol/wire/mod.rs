@@ -6,7 +6,8 @@ use crate::{
     identity::IdentityBundle,
     metadata::{PlacementId, StorageReceipt},
     storage::sealing::{
-        MAX_REMOTE_BYTES, ProofChallenge, ProofResponse, StorageConnection, UnsealedPayload,
+        MAX_REMOTE_BYTES, ProofChallenge, ProofResponse, SEALED_OVERHEAD, StorageConnection,
+        UnsealedPayload,
     },
     workers::PlacementCpu,
 };
@@ -18,7 +19,7 @@ use std::{io, sync::Arc};
 
 /// Length-delimited exchanges on a reusable stream.
 pub const STREAM_PROTOCOL: libp2p::StreamProtocol =
-    libp2p::StreamProtocol::new("/backdit/placement-stream/1.2.0");
+    libp2p::StreamProtocol::new("/backdit/placement-stream/1.3.0");
 pub const WIRE_VERSION: u16 = 1;
 pub const MAX_CONTROL_BYTES: usize = 16 * 1024;
 const MAX_SEALED_BYTES: usize = 64 * 1024 * 1024;
@@ -177,6 +178,8 @@ pub enum RequestOperation {
         placement: PlacementId,
         length: u64,
         digest: [u8; 32],
+        sealed_length: u64,
+        sealed_root: [u8; 32],
     },
     Get {
         placement: PlacementId,
@@ -206,11 +209,18 @@ pub enum RequestOperation {
 impl RequestOperation {
     fn payload_length(&self) -> io::Result<usize> {
         match self {
-            Self::Store { length, .. } => {
-                if *length == 0 || *length > MAX_REMOTE_BYTES as u64 {
+            Self::Store {
+                length,
+                sealed_length,
+                ..
+            } => {
+                if *length == 0
+                    || *length > MAX_REMOTE_BYTES as u64
+                    || *sealed_length != *length + SEALED_OVERHEAD as u64
+                {
                     return Err(invalid());
                 }
-                Ok(*length as usize)
+                Ok(*sealed_length as usize)
             }
             Self::StoreCapsule { length, .. } => {
                 if *length == 0
@@ -231,6 +241,7 @@ impl RequestOperation {
             placement,
             length,
             digest,
+            ..
         } = self
         else {
             return Err(invalid());

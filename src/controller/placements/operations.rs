@@ -339,12 +339,13 @@ impl OwnerTransfers {
     ) -> Result<(), ControllerError> {
         self.validate_owner(row)?;
         receipt.validate()?;
-        let fingerprint = RequestOperation::Store {
-            placement: row.id,
-            length: row.source_size,
-            digest: row.source_hash,
-        }
-        .store_fingerprint(row.owner_account_id, row.storage_recipient_public_key)?;
+        let fingerprint = crate::metadata::placement_store_fingerprint(
+            row.id,
+            row.owner_account_id,
+            row.storage_recipient_public_key,
+            row.source_size,
+            row.source_hash,
+        );
         if receipt.placement_id != row.id
             || receipt.owner_account_id != row.owner_account_id
             || receipt.storage_recipient_public_key != row.storage_recipient_public_key

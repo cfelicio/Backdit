@@ -229,10 +229,23 @@ impl Controller {
                 let c = claim.clone();
                 let cg = admission.clone();
                 let remote_failure = is_remote_repair_failure(err);
+                let insufficient_credit = matches!(
+                    err,
+                    ControllerError::Network(NetworkError::PlacementRejected(
+                        RemoteError::InsufficientCredit
+                    ))
+                );
                 let fail_now = crate::common::time::unix_timestamp().unwrap_or(now);
                 let _ = self
                     .metadata_work(move |db| {
-                        db.retry_repair_claim(&c, &cg, fail_now, remote_failure, &policy)
+                        db.retry_repair_claim_with_credit_backoff(
+                            &c,
+                            &cg,
+                            fail_now,
+                            remote_failure,
+                            insufficient_credit,
+                            &policy,
+                        )
                     })
                     .await;
             }
@@ -497,7 +510,7 @@ impl Controller {
         let mut repair_pool = Vec::new();
         let enforce_distinct =
             backup.policy == BackupPolicy::IndependentHosts || is_open_alpha_rebalance;
-        let candidate_hosts = self
+        let mut candidate_hosts = self
             .select_candidate_hosts_with_subnets(
                 backup.owner_account_id,
                 &current_host_accounts,
@@ -509,7 +522,21 @@ impl Controller {
             )
             .await?;
 
+        // Pre-flight credit check (#4): skip local disk read & 64 MiB RS encoding when every
+        // candidate host is already known to reject us with InsufficientCredit.
+        let credit_banned = self.owner_transfers.clients().insufficient_credit_peers();
+        let had_candidates = !candidate_hosts.is_empty();
+        candidate_hosts.retain(|ep| !credit_banned.contains(&ep.peer));
         if candidate_hosts.is_empty() {
+            if had_candidates {
+                tracing::debug!(
+                    ?key,
+                    "Skipping stripe repair read/RS-encode: all candidate hosts are in InsufficientCredit cooldown"
+                );
+                return Err(ControllerError::Network(NetworkError::PlacementRejected(
+                    RemoteError::InsufficientCredit,
+                )));
+            }
             if is_open_alpha_rebalance {
                 return Ok(RepairOutcome::AlreadyHealthy);
             }
@@ -1150,6 +1177,11 @@ impl Controller {
         }
 
         if published_count > 0 {
+            tracing::info!(
+                ?key,
+                repaired_shards = published_count,
+                "Repaired stripe after remote placement and metadata commit"
+            );
             Ok(RepairOutcome::Repaired(published_count))
         } else {
             Ok(RepairOutcome::AlreadyHealthy)

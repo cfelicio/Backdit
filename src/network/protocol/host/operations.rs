@@ -65,7 +65,11 @@ impl HostService {
         }
         match body {
             RequestOperation::Store {
-                placement, length, ..
+                placement,
+                length,
+                sealed_length,
+                sealed_root,
+                ..
             } => {
                 let full_cfg = self.objects.config().active();
                 if full_cfg.storage.is_zero_storage(full_cfg.network.profile) {
@@ -85,6 +89,8 @@ impl HostService {
                         || record.receipt.host_account_id != self.host_account()
                         || record.receipt.storage_recipient_public_key != recipient
                         || record.receipt.source_size != length
+                        || record.receipt.sealed_size != sealed_length
+                        || record.receipt.sealed_root != sealed_root
                         || record.receipt.store_fingerprint != fingerprint
                     {
                         return Err(conflict());
@@ -313,7 +319,17 @@ impl HostService {
                 let admission = self.admission.clone();
                 let object = self
                     .cpu
-                    .run(move || admission.seal(&permit, peer, placement, payload, current_time()?))
+                    .run(move || {
+                        admission.admit_sealed(
+                            &permit,
+                            peer,
+                            placement,
+                            length,
+                            sealed_root,
+                            payload,
+                            current_time()?,
+                        )
+                    })
                     .await??;
                 let receipt = StorageReceipt::sign(
                     ReceiptBinding {
@@ -619,14 +635,23 @@ impl HostService {
                     .usage_and_capsules()
                     .await
                     .map_err(object_error)?;
-                let old_size = match capsules.get(&locator) {
-                    Some(&(existing_owner, existing_len)) => {
-                        if existing_owner != owner {
-                            return Err(conflict());
+                const MAX_CAPSULES_PER_ACCOUNT: usize = 16;
+                let old_size = match capsules.get(&(owner, locator)) {
+                    Some(&existing_len) => existing_len,
+                    None => {
+                        let owner_capsule_count =
+                            capsules.keys().filter(|(acct, _)| *acct == owner).count();
+                        if !is_trusted && owner_capsule_count >= MAX_CAPSULES_PER_ACCOUNT {
+                            return Ok((
+                                session,
+                                ResponseOperation::Error {
+                                    code: RemoteError::QuotaExceeded,
+                                },
+                                vec![],
+                            ));
                         }
-                        existing_len
+                        0
                     }
-                    None => 0,
                 };
                 let capsule_subnet = match observed_subnet {
                     Some(subnet @ (SubnetPrefix::V4(_) | SubnetPrefix::V6(_)))
@@ -647,7 +672,7 @@ impl HostService {
                     Vec::new()
                 };
                 let mut accounts_to_check: std::collections::HashSet<crate::account::AccountId> =
-                    capsules.values().map(|(acct, _)| *acct).collect();
+                    capsules.keys().map(|(acct, _)| *acct).collect();
                 accounts_to_check.extend(subnet_capsule_accounts.iter().copied());
                 let db = self.metadata.clone();
                 let (total_debt, ledger, reciprocating_accounts) = self
@@ -701,12 +726,12 @@ impl HostService {
                 }
                 let current_unbacked_without_target: u64 = capsules
                     .iter()
-                    .filter(|(loc, (acct, _))| {
-                        **loc != locator
+                    .filter(|((acct, loc), _)| {
+                        !(*acct == owner && *loc == locator)
                             && economy_cfg.trusted_quota(acct).is_none()
                             && !reciprocating_accounts.contains(acct)
                     })
-                    .fold(0u64, |acc, (_, (_, sz))| acc.saturating_add(*sz));
+                    .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
                 let net_incoming_bytes = length.saturating_sub(old_size);
                 let snapshot = crate::storage::StorageHeadroomSnapshot::compute_for_profile(
                     &storage_cfg,
@@ -765,7 +790,7 @@ impl HostService {
             RequestOperation::GetCapsuleHeader { locator } => {
                 let header = self
                     .objects
-                    .get_capsule_header(&locator)
+                    .get_capsule_header(owner, &locator)
                     .await
                     .map_err(object_error)?
                     .ok_or_else(not_found)?;
@@ -783,7 +808,7 @@ impl HostService {
             RequestOperation::GetCapsule { locator } => {
                 let capsule = self
                     .objects
-                    .get_capsule(&locator)
+                    .get_capsule(owner, &locator)
                     .await
                     .map_err(object_error)?
                     .ok_or_else(not_found)?;

@@ -91,7 +91,7 @@ test('formatDiscoveredCapsuleBanner formats sequence, UTC date, and confirming h
       capsule_published_unix: 1700000000,
       confirming_hosts: 1,
     }),
-    'Discovered Recovery Capsule #1 · Published 2023-11-14 22:13:20 UTC · Confirmed across 1 host'
+    'Discovered Recovery Capsule #1 · Published 2023-11-14 22:13:20 UTC · Confirmed across 1 host · Low quorum (< 3 hosts — verify with offline checkpoint if available)'
   );
   assert.equal(
     formatDiscoveredCapsuleBanner({

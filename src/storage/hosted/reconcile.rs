@@ -210,6 +210,12 @@ pub(super) fn reconcile(
         for entry in fs::read_dir(&capsules_dir)? {
             let entry = entry?;
             if entry.file_type()?.is_file() {
+                if let Some(file_name) = entry.file_name().to_str()
+                    && (file_name.starts_with(".tmp-") || file_name.ends_with(".tmp"))
+                {
+                    let _ = fs::remove_file(entry.path());
+                    continue;
+                }
                 let meta = entry.metadata()?;
                 inventory.bytes = inventory
                     .bytes
@@ -217,17 +223,20 @@ pub(super) fn reconcile(
                     .ok_or(HostedStorageError::QuotaExceeded)?;
                 let mut header_buf = [0u8; HEADER_SIZE];
                 if let Some(file_name) = entry.file_name().to_str()
-                    && let Some(hex_str) = file_name.strip_suffix(".capsule")
-                    && hex_str.len() == 64
-                    && let Ok(bytes) = hex::decode(hex_str)
-                    && let Ok(locator) = <[u8; 32]>::try_from(bytes)
+                    && let Some(stem) = file_name.strip_suffix(".capsule")
+                    && let Some((owner_hex, locator_hex)) = stem.split_once('_')
+                    && owner_hex.len() == 64
+                    && locator_hex.len() == 64
+                    && let Ok(loc_bytes) = hex::decode(locator_hex)
+                    && let Ok(locator) = <[u8; 32]>::try_from(loc_bytes)
                     && let Ok(mut file) = File::open(entry.path())
                     && file.read_exact(&mut header_buf).is_ok()
                     && let Ok(header) = RecoveryCapsuleHeader::decode(&header_buf)
+                    && hex::encode(header.owner_account_id.as_bytes()) == owner_hex
                 {
                     inventory
                         .capsules
-                        .insert(locator, (header.owner_account_id, meta.len()));
+                        .insert((header.owner_account_id, locator), meta.len());
                 }
             }
         }

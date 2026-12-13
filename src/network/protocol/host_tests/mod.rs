@@ -192,16 +192,20 @@ pub(super) fn store_request(
     placement: crate::metadata::PlacementId,
     bytes: &[u8],
 ) -> Request {
-    let mut payload = UnsealedPayload::allocate(bytes.len()).unwrap();
-    payload.as_mut_slice().copy_from_slice(bytes);
+    let sealed =
+        crate::storage::sealing::seal_for_owner(placement, owner.account(), bytes).unwrap();
+    let mut payload = UnsealedPayload::allocate(sealed.ciphertext.len()).unwrap();
+    payload.as_mut_slice().copy_from_slice(&sealed.ciphertext);
     Request::signed(
         owner,
         Some(service.host_account()),
         token,
         RequestOperation::Store {
             placement,
-            length: bytes.len() as u64,
+            length: sealed.source_size,
             digest: Sha256::digest(bytes).into(),
+            sealed_length: sealed.sealed_size,
+            sealed_root: sealed.sealed_root,
         },
         Some(payload),
         current_time().unwrap(),
@@ -412,7 +416,12 @@ async fn host_retry_after_prepare_or_publication_reconciles_reopened_disk_and_re
         if point == Checkpoint::Published {
             assert_eq!(receipt, prepared.receipt);
         } else {
-            assert_ne!(receipt.sealed_root, prepared.receipt.sealed_root);
+            // Deterministic owner-side sealing produces the identical sealed_root on retry.
+            assert_eq!(receipt.sealed_root, prepared.receipt.sealed_root);
+            assert_eq!(
+                receipt.sealed_audit_root,
+                prepared.receipt.sealed_audit_root
+            );
         }
         assert_eq!(f.service.objects.usage().await.unwrap().object_count, 1);
         assert_eq!(

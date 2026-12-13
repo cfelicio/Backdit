@@ -59,12 +59,33 @@ impl Fixture {
         let r = answer_challenge(&self.owner, &self.device, &c, self.recipient_context()).unwrap();
         self.sealer.complete(self.auth(), r).unwrap()
     }
+    fn sealed_input(
+        &self,
+        placement: PlacementId,
+        data: &[u8],
+    ) -> (OwnerSealedPayload, UnsealedPayload) {
+        let sealed = seal_for_owner(placement, &self.owner, data).unwrap();
+        let mut input = UnsealedPayload::allocate(sealed.ciphertext.len()).unwrap();
+        input.as_mut_slice().copy_from_slice(&sealed.ciphertext);
+        (sealed, input)
+    }
     fn object(&self, session: &StorageSession, data: &[u8]) -> SealedHostedObject {
-        let mut input = UnsealedPayload::allocate(data.len()).unwrap();
-        input.as_mut_slice().copy_from_slice(data);
-        self.sealer
-            .seal(session, self.auth(), PlacementId::random(), input)
-            .unwrap()
+        let placement = PlacementId::random();
+        let (sealed, input) = self.sealed_input(placement, data);
+        let obj = self
+            .sealer
+            .admit_sealed(
+                session,
+                self.auth(),
+                placement,
+                sealed.source_size,
+                sealed.sealed_root,
+                input,
+            )
+            .unwrap();
+        assert_eq!(obj.sealed_root(), sealed.sealed_root);
+        assert_eq!(obj.sealed_audit_root(), sealed.sealed_audit_root);
+        obj
     }
 }
 
@@ -195,10 +216,17 @@ fn proof_requires_key_device_connection_and_single_use() {
     let second = f.object(&session, b"deliberately unencrypted incoming bytes");
     assert_ne!(object.sealed_root(), second.sealed_root());
     let other_sealer = HostSealer::new(f.host.account_id()).unwrap();
-    let mut input = UnsealedPayload::allocate(1).unwrap();
-    input.as_mut_slice()[0] = 7;
+    let p = PlacementId::random();
+    let (sealed, input) = f.sealed_input(p, &[7]);
     assert!(matches!(
-        other_sealer.seal(&session, f.auth(), PlacementId::random(), input),
+        other_sealer.admit_sealed(
+            &session,
+            f.auth(),
+            p,
+            sealed.source_size,
+            sealed.sealed_root,
+            input,
+        ),
         Err(SealingError::Unauthorized)
     ));
 }
@@ -234,65 +262,82 @@ fn failed_or_expired_proof_and_revoked_or_changed_session_cannot_seal() {
     let mut session = f.session();
     let revocation = DeviceRevocation::issue(&f.owner, f.connection.peer, f.now).unwrap();
     let revoke = [revocation];
-    let input = || UnsealedPayload::allocate(1).unwrap();
+    let make_input = || {
+        let p = PlacementId::random();
+        let (s, i) = f.sealed_input(p, &[1]);
+        (p, s, i)
+    };
+    let (p, s, i) = make_input();
     assert!(
         f.sealer
-            .seal(
+            .admit_sealed(
                 &session,
                 StorageAuthorization {
                     revocations: &revoke,
                     ..f.auth()
                 },
-                PlacementId::random(),
-                input()
+                p,
+                s.source_size,
+                s.sealed_root,
+                i,
             )
             .is_err()
     );
     let mut changed = f.connection.clone();
     changed.session[1] ^= 1;
+    let (p, s, i) = make_input();
     assert!(
         f.sealer
-            .seal(
+            .admit_sealed(
                 &session,
                 StorageAuthorization {
                     connection: &changed,
                     ..f.auth()
                 },
-                PlacementId::random(),
-                input()
+                p,
+                s.source_size,
+                s.sealed_root,
+                i,
             )
             .is_err()
     );
+    let (p, s, i) = make_input();
     assert!(
         f.sealer
-            .seal(
+            .admit_sealed(
                 &session,
                 StorageAuthorization {
                     now: f.now - 1,
                     ..f.auth()
                 },
-                PlacementId::random(),
-                input()
+                p,
+                s.source_size,
+                s.sealed_root,
+                i,
             )
             .is_err()
     );
+    let (p, s, i) = make_input();
     assert!(
         f.sealer
-            .seal(
+            .admit_sealed(
                 &session,
                 StorageAuthorization {
                     now: session.expires_at,
                     ..f.auth()
                 },
-                PlacementId::random(),
-                input()
+                p,
+                s.source_size,
+                s.sealed_root,
+                i,
             )
             .is_err()
     );
     session.deadline = Instant::now() - Duration::from_secs(1);
+    let (p, s, i) = make_input();
     assert!(
         f.sealer
-            .seal(&session, f.auth(), PlacementId::random(), input())
+            .admit_sealed(&session, f.auth(), p, s.source_size, s.sealed_root, i)
             .is_err()
     );
 }
@@ -336,7 +381,7 @@ fn every_object_binding_and_exact_frame_is_authenticated() {
     bad.ciphertext[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
     assert!(unseal(&f.owner, &bad).is_err());
     assert!(UnsealedPayload::allocate(0).is_err());
-    assert!(UnsealedPayload::allocate(MAX_REMOTE_BYTES + 1).is_err());
+    assert!(UnsealedPayload::allocate(MAX_SEALED_WIRE_BYTES + 1).is_err());
     let mut locked = LockedBuffer::new(1).unwrap();
     assert!(matches!(
         encrypt_in_place([0; 32], OBJECT_INFO, b"binding", &mut locked),
@@ -541,5 +586,55 @@ fn answer_challenge_tolerates_small_host_future_clock_skew_and_rejects_excessive
     assert!(matches!(
         answer_challenge(&f.owner, &f.device, &challenge2, excessive_skew),
         Err(SealingError::Unauthorized)
+    ));
+}
+
+#[test]
+fn adversarial_host_fake_sealed_root_and_unsealed_payload_are_rejected() {
+    let f = Fixture::new();
+    let session = f.session();
+    let placement = PlacementId::random();
+
+    // 1. Host must reject raw unsealed bytes lacking BKDTSEAL framing.
+    let raw = b"raw unsealed shard bytes";
+    let mut raw_input = UnsealedPayload::allocate(raw.len()).unwrap();
+    raw_input.as_mut_slice().copy_from_slice(raw);
+    assert!(matches!(
+        f.sealer.admit_sealed(
+            &session,
+            f.auth(),
+            placement,
+            raw.len() as u64,
+            Sha256::digest(raw).into(),
+            raw_input,
+        ),
+        Err(SealingError::InvalidObject)
+    ));
+
+    // 2. Owner seals genuine shard and computes expected sealed_root & sealed_audit_root.
+    let genuine = seal_for_owner(placement, &f.owner, b"genuine erasure-coded shard data").unwrap();
+
+    // Malicious host seals garbage of identical length to forge a self-consistent root.
+    let forged = seal_for_owner(placement, &f.owner, b"GARBAGE_FORGED_SHARD_REPLACEMENT").unwrap();
+    assert_eq!(genuine.source_size, forged.source_size);
+    assert_eq!(genuine.sealed_size, forged.sealed_size);
+    assert_ne!(genuine.sealed_root, forged.sealed_root);
+    assert_ne!(genuine.sealed_audit_root, forged.sealed_audit_root);
+
+    // Admitting forged bytes against the owner's expected_sealed_root must fail immediately.
+    let mut forged_input = UnsealedPayload::allocate(forged.ciphertext.len()).unwrap();
+    forged_input
+        .as_mut_slice()
+        .copy_from_slice(&forged.ciphertext);
+    assert!(matches!(
+        f.sealer.admit_sealed(
+            &session,
+            f.auth(),
+            placement,
+            genuine.source_size,
+            genuine.sealed_root,
+            forged_input,
+        ),
+        Err(SealingError::InvalidObject)
     ));
 }

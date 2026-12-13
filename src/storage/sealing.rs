@@ -33,7 +33,9 @@ const KDF_ID: u16 = 1;
 const AEAD_ID: u16 = 3;
 const HEADER: usize = 8 + 2 + 2 + 2 + 2 + 8 + 32;
 const TAG: usize = 16;
-pub const MAX_REMOTE_BYTES: usize = MAX_SEALED_BYTES - HEADER - TAG;
+pub const SEALED_OVERHEAD: usize = HEADER + TAG;
+pub const MAX_REMOTE_BYTES: usize = MAX_SEALED_BYTES - SEALED_OVERHEAD;
+pub const MAX_SEALED_WIRE_BYTES: usize = MAX_SEALED_BYTES;
 const OBJECT_INFO: &[u8] = b"backdit/hosted-object/hpke";
 const PROOF_INFO: &[u8] = b"backdit/storage-key-proof/hpke";
 const CHALLENGE_TTL: u64 = 120;
@@ -61,17 +63,17 @@ pub enum SealingError {
     Randomness,
 }
 
-/// Bounded input received directly into anonymous locked memory. No Clone/Debug.
+/// Bounded wire payload received directly into anonymous locked memory. No Clone/Debug.
 pub struct UnsealedPayload(LockedBuffer);
 impl UnsealedPayload {
     pub fn allocate(len: usize) -> Result<Self, SealingError> {
-        if len == 0 || len > MAX_REMOTE_BYTES {
+        if len == 0 || len > MAX_SEALED_WIRE_BYTES {
             return Err(SealingError::InvalidObject);
         }
         Ok(Self(LockedBuffer::new(len).map_err(SealingError::Memory)?))
     }
     pub fn allocate_inbound(len: usize) -> Result<Self, SealingError> {
-        if len == 0 || len > MAX_REMOTE_BYTES {
+        if len == 0 || len > MAX_SEALED_WIRE_BYTES {
             return Err(SealingError::InvalidObject);
         }
         Ok(Self(
@@ -305,53 +307,114 @@ impl HostSealer {
         }
         authorize(&session.certificate, &auth)
     }
-    pub fn seal(
+    /// Validates and admits an owner-sealed `BKDTSEAL` object into hosted storage.
+    ///
+    /// The owner seals each placement with a fresh ephemeral HPKE keypair before upload and
+    /// commits to `expected_sealed_root` in the signed `Store` request. The host verifies the
+    /// container framing, inner source length, and `sealed_root` digest before signing the
+    /// `StorageReceipt` and computing the Merkle audit tree.
+    pub fn admit_sealed(
         &self,
         session: &StorageSession,
         auth: StorageAuthorization<'_>,
         placement: PlacementId,
-        mut payload: UnsealedPayload,
+        expected_source_size: u64,
+        expected_sealed_root: [u8; 32],
+        payload: UnsealedPayload,
     ) -> Result<SealedHostedObject, SealingError> {
         self.authorize_session(session, auth)?;
-        let len = payload.len();
-        let mut header = header(len as u64, &[0; 32]);
-        // Encapsulation is not known until setup; build final AAD after setup.
-        let public = <SuiteKem as Kem>::PublicKey::from_bytes(&session.recipient())
-            .map_err(|_| SealingError::Crypto)?;
-        let (enc, mut ctx) = std::panic::catch_unwind(|| {
-            hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, SuiteKem>(
-                &OpModeS::Base,
-                &public,
-                OBJECT_INFO,
-            )
-        })
-        .map_err(|_| SealingError::Randomness)?
-        .map_err(|_| SealingError::Crypto)?;
-        let encapsulation: [u8; 32] = enc
-            .to_bytes()
-            .as_slice()
-            .try_into()
-            .map_err(|_| SealingError::Crypto)?;
-        header[24..56].copy_from_slice(&encapsulation);
-        let aad = object_aad(placement, session.owner(), session.recipient(), &header);
-        let tag = ctx
-            .seal_inout_detached(payload.0.as_mut_slice().into(), &aad)
-            .map_err(|_| SealingError::Crypto)?;
-        drop(ctx); // Ephemeral encryption context cannot become persistent host state.
-        let mut ciphertext = Vec::with_capacity(HEADER + len + TAG);
-        ciphertext.extend_from_slice(&header);
-        ciphertext.extend_from_slice(payload.0.as_slice());
-        ciphertext.extend_from_slice(tag.to_bytes().as_slice());
+        let (source_len, _enc, _ct, _tag) = parse_container(payload.as_slice())?;
+        if source_len as u64 != expected_source_size {
+            return Err(SealingError::InvalidObject);
+        }
+        let ciphertext = payload.as_slice().to_vec();
+        let sealed_root: [u8; 32] = Sha256::digest(&ciphertext).into();
+        if sealed_root != expected_sealed_root {
+            return Err(SealingError::InvalidObject);
+        }
         Ok(SealedHostedObject {
             placement_id: placement,
             owner: session.owner(),
             recipient: session.recipient(),
-            sealed_root: Sha256::digest(&ciphertext).into(),
+            sealed_root,
             sealed_audit_tree: crate::storage::audit::SealedAuditTree::new(&ciphertext)
                 .map_err(|_| SealingError::InvalidObject)?,
             ciphertext,
         })
     }
+}
+
+/// Owner-sealed per-placement `BKDTSEAL` payload plus pre-computed roots for receipt/audit checks.
+pub struct OwnerSealedPayload {
+    pub ciphertext: std::sync::Arc<[u8]>,
+    pub source_size: u64,
+    pub sealed_size: u64,
+    pub sealed_root: [u8; 32],
+    pub sealed_audit_root: [u8; 32],
+}
+
+/// Seals a shard on the owner side into a per-placement `BKDTSEAL` HPKE container so the owner
+/// knows the exact `sealed_root` and `sealed_audit_root` prior to upload.
+///
+/// The ephemeral HPKE key is derived deterministically from `(storage_recipient_secret, placement,
+/// Sha256(source))`, so distinct placements never share ciphertext (preventing host deduplication
+/// or outsourcing), while idempotent `Store` retries of the same placement produce identical roots.
+pub fn seal_for_owner(
+    placement: PlacementId,
+    account: &AccountKeys,
+    source: &[u8],
+) -> Result<OwnerSealedPayload, SealingError> {
+    if source.is_empty() || source.len() > MAX_REMOTE_BYTES {
+        return Err(SealingError::InvalidObject);
+    }
+    let owner = account.account_id();
+    let recipient = account.storage_recipient_public();
+    let len = source.len();
+    let mut header = header(len as u64, &[0; 32]);
+    let public =
+        <SuiteKem as Kem>::PublicKey::from_bytes(&recipient).map_err(|_| SealingError::Crypto)?;
+    let source_hash: [u8; 32] = Sha256::digest(source).into();
+    let mut seed_hasher = blake3::Hasher::new_keyed(&account.storage_recipient_secret());
+    seed_hasher.update(b"backdit/owner-seal/ephemeral/v1");
+    seed_hasher.update(placement.as_bytes());
+    seed_hasher.update(&source_hash);
+    let seed: [u8; 32] = *seed_hasher.finalize().as_bytes();
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::from_seed(seed);
+    let (enc, mut ctx) = hpke::setup_sender_with_rng::<ChaCha20Poly1305, HkdfSha256, SuiteKem>(
+        &OpModeS::Base,
+        &public,
+        OBJECT_INFO,
+        &mut rng,
+    )
+    .map_err(|_| SealingError::Crypto)?;
+    let encapsulation: [u8; 32] = enc
+        .to_bytes()
+        .as_slice()
+        .try_into()
+        .map_err(|_| SealingError::Crypto)?;
+    header[24..56].copy_from_slice(&encapsulation);
+    let aad = object_aad(placement, owner, recipient, &header);
+    let mut body = source.to_vec();
+    let tag = ctx
+        .seal_inout_detached(body.as_mut_slice().into(), &aad)
+        .map_err(|_| SealingError::Crypto)?;
+    drop(ctx);
+    let mut ciphertext = Vec::with_capacity(HEADER + len + TAG);
+    ciphertext.extend_from_slice(&header);
+    ciphertext.extend_from_slice(&body);
+    ciphertext.extend_from_slice(tag.to_bytes().as_slice());
+    let sealed_size = ciphertext.len() as u64;
+    let sealed_root: [u8; 32] = Sha256::digest(&ciphertext).into();
+    let sealed_audit_root = crate::storage::audit::SealedAuditTree::new(&ciphertext)
+        .map_err(|_| SealingError::InvalidObject)?
+        .root();
+    Ok(OwnerSealedPayload {
+        ciphertext: std::sync::Arc::from(ciphertext),
+        source_size: len as u64,
+        sealed_size,
+        sealed_root,
+        sealed_audit_root,
+    })
 }
 
 /// Owner path, deliberately separate from HostedObjectStore retrieval.

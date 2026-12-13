@@ -56,6 +56,18 @@ pub enum RecoveryAction {
         #[arg(long)]
         data_dir: Option<PathBuf>,
 
+        /// Optional hosted chunks directory override written to generated config.toml
+        #[arg(long)]
+        chunks_dir: Option<PathBuf>,
+
+        /// Optional storage quota in GiB written to generated config.toml
+        #[arg(long)]
+        quota_gb: Option<u64>,
+
+        /// Optional P2P listen port written to generated config.toml (default: 9010)
+        #[arg(long)]
+        port: Option<u16>,
+
         /// Optional bootstrap peers to dial (multiaddr format)
         #[arg(long)]
         peer: Vec<String>,
@@ -90,6 +102,9 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
             mnemonic,
             mnemonic_file,
             data_dir,
+            chunks_dir,
+            quota_gb,
+            port,
             peer,
             checkpoint,
             min_sequence,
@@ -99,6 +114,9 @@ pub fn run_recovery(action: RecoveryAction) -> Result<()> {
             mnemonic,
             mnemonic_file,
             data_dir,
+            chunks_dir,
+            quota_gb,
+            port,
             peer,
             checkpoint,
             min_sequence,
@@ -320,6 +338,9 @@ fn run_restore(
     mnemonic: Option<String>,
     mnemonic_file: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    chunks_dir: Option<PathBuf>,
+    quota_gb: Option<u64>,
+    port: Option<u16>,
     peers: Vec<String>,
     checkpoint_str: Option<String>,
     min_sequence: Option<u64>,
@@ -351,8 +372,8 @@ fn run_restore(
         bail!("Mnemonic must be exactly 24 words (got {}).", words.len());
     }
 
-    let mnemonic_str = words.join(" ");
-    let parsed_mnemonic = bip39::Mnemonic::parse(&mnemonic_str)
+    let mnemonic_str = Zeroizing::new(words.join(" "));
+    let parsed_mnemonic = bip39::Mnemonic::parse(mnemonic_str.as_str())
         .map_err(|e| anyhow::anyhow!("Invalid BIP-39 mnemonic: {e}"))?;
 
     let resolved_data_dir = match data_dir {
@@ -363,11 +384,24 @@ fn run_restore(
 
     let config_path = BackditConfig::try_default_config_path()
         .unwrap_or_else(|_| resolved_data_dir.join("config.toml"));
-    let mut config = BackditConfig::load().unwrap_or_else(|_| {
+    let had_existing_config = config_path.exists();
+    let mut persisted_config = BackditConfig::load().unwrap_or_else(|_| {
         let mut cfg = BackditConfig::default();
         cfg.storage.data_dir = resolved_data_dir.clone();
         cfg.normalized_for(&config_path).unwrap_or(cfg)
     });
+    if let Some(ref cdir) = chunks_dir {
+        persisted_config.storage.chunks_dir = cdir.clone();
+    } else if !had_existing_config {
+        persisted_config.storage.chunks_dir = resolved_data_dir.join("chunks");
+    }
+    if let Some(q) = quota_gb {
+        persisted_config.storage.max_capacity_gb = q;
+    }
+    if let Some(p) = port {
+        persisted_config.network.port = p;
+    }
+    let mut config = persisted_config.clone();
     // Use an ephemeral listen port for one-shot recovery restore so port is not held in TIME_WAIT
     config.network.port = 0;
     apply_recovery_peers(&mut config, peers);
@@ -471,6 +505,17 @@ fn run_restore(
             "Discovered Recovery Capsule #{} · Published {} · Confirmed across {} hosts",
             summary.capsule_sequence, summary.capsule_published_unix, summary.confirming_hosts
         );
+        if parsed_checkpoint.is_none() && combined_min_floor.is_none() {
+            eprintln!(
+                "WARNING: Clean-machine restore ran without an offline checkpoint (--checkpoint) or sequence floor; cannot cryptographically rule out DHT rollback."
+            );
+        }
+        if summary.confirming_hosts < 3 {
+            eprintln!(
+                "WARNING: Top Recovery Capsule confirmed by only {} independent host account(s) (< 3).",
+                summary.confirming_hosts
+            );
+        }
         if summary.equivocation_detected {
             eprintln!(
                 "WARNING: Capsule equivocation detected — multiple valid signed capsules share sequence #{} (timestamp {}).",
@@ -479,15 +524,24 @@ fn run_restore(
         }
     }
 
-    // Ensure the restored identity bundle is persisted in the config dir
+    // Ensure the restored identity bundle, storage dirs, and default config.toml are persisted
+    // so `backdit daemon` boots initialized immediately without manual setup (#2).
     if let Ok(bundle_path) = paths::try_identity_bundle_path()
         && !bundle_path.exists()
     {
         if let Some(parent) = bundle_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        let _ = identity.save(&bundle_path);
+        identity
+            .save(&bundle_path)
+            .context("Failed to persist restored identity bundle")?;
     }
+    persist_restored_config_and_dirs(
+        &config_path,
+        &mut persisted_config,
+        &resolved_data_dir,
+        had_existing_config,
+    )?;
 
     tracing::info!(
         sequence = header.sequence,
@@ -514,6 +568,31 @@ fn run_restore(
 
 fn apply_recovery_peers(config: &mut BackditConfig, peers: Vec<String>) {
     config.network.bootnodes.extend(peers);
+}
+
+fn persist_restored_config_and_dirs(
+    config_path: &std::path::Path,
+    persisted_config: &mut BackditConfig,
+    resolved_data_dir: &std::path::Path,
+    had_existing_config: bool,
+) -> Result<()> {
+    std::fs::create_dir_all(&persisted_config.storage.data_dir)
+        .context("Failed to create restored data directory")?;
+    std::fs::create_dir_all(&persisted_config.storage.chunks_dir)
+        .context("Failed to create restored chunks directory")?;
+    if !had_existing_config {
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        persisted_config.storage.data_dir = resolved_data_dir.to_path_buf();
+        persisted_config.save_to(config_path).with_context(|| {
+            format!(
+                "Failed to write restored config at {}",
+                config_path.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn replace_file_atomically(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
@@ -561,5 +640,38 @@ mod tests {
         replace_file_atomically(&staging2, &dst).unwrap();
         assert!(!staging2.exists());
         assert_eq!(std::fs::read(&dst).unwrap(), b"hydrated-db-v2");
+    }
+
+    #[test]
+    fn restore_writes_default_config_and_creates_storage_dirs_for_headless_daemon_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("cfg");
+        let data_dir = dir.path().join("data");
+        let chunks_dir = data_dir.join("chunks");
+        let config_path = config_dir.join("config.toml");
+
+        let mut cfg = BackditConfig::default();
+        cfg.storage.data_dir = data_dir.clone();
+        cfg.storage.chunks_dir = chunks_dir.clone();
+        cfg.storage.max_capacity_gb = 25;
+        cfg.network.port = 9022;
+
+        persist_restored_config_and_dirs(&config_path, &mut cfg, &data_dir, false).unwrap();
+
+        assert!(config_path.exists());
+        assert!(data_dir.is_dir());
+        assert!(chunks_dir.is_dir());
+
+        let loaded = BackditConfig::load_from(&config_path).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&loaded.storage.data_dir).unwrap(),
+            std::fs::canonicalize(&data_dir).unwrap()
+        );
+        assert_eq!(
+            std::fs::canonicalize(&loaded.storage.chunks_dir).unwrap(),
+            std::fs::canonicalize(&chunks_dir).unwrap()
+        );
+        assert_eq!(loaded.storage.max_capacity_gb, 25);
+        assert_eq!(loaded.network.port, 9022);
     }
 }

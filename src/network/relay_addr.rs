@@ -537,6 +537,8 @@ impl DirectDialBackoff {
         if self.by_addr.len() >= Self::MAX_ENTRIES && !self.by_addr.contains_key(&normalized) {
             self.by_addr
                 .retain(|_, e| e.next_allowed_at.is_some_and(|t| t > now));
+            self.addr_to_peer
+                .retain(|a, _| self.by_addr.contains_key(a));
         }
         if self.by_addr.len() < Self::MAX_ENTRIES || self.by_addr.contains_key(&normalized) {
             self.by_addr.insert(normalized.clone(), entry);
@@ -546,12 +548,20 @@ impl DirectDialBackoff {
             if self.by_peer.len() >= Self::MAX_ENTRIES && !self.by_peer.contains_key(&peer_id) {
                 self.by_peer
                     .retain(|_, e| e.next_allowed_at.is_some_and(|t| t > now));
+                self.peer_to_addrs
+                    .retain(|p, _| self.by_peer.contains_key(p));
+                self.addr_to_peer
+                    .retain(|_, p| self.by_peer.contains_key(p));
             }
             if self.by_peer.len() < Self::MAX_ENTRIES || self.by_peer.contains_key(&peer_id) {
                 self.by_peer.insert(peer_id, entry);
-                let addrs = self.peer_to_addrs.entry(peer_id).or_default();
-                if addrs.len() < 16 {
-                    addrs.insert(normalized.clone());
+                if self.peer_to_addrs.len() < Self::MAX_ENTRIES
+                    || self.peer_to_addrs.contains_key(&peer_id)
+                {
+                    let addrs = self.peer_to_addrs.entry(peer_id).or_default();
+                    if addrs.len() < 16 {
+                        addrs.insert(normalized.clone());
+                    }
                 }
                 if self.addr_to_peer.len() < Self::MAX_ENTRIES
                     || self.addr_to_peer.contains_key(&normalized)
@@ -647,6 +657,8 @@ pub struct DialPolicy {
     peer_direct_families: std::sync::Mutex<HashMap<PeerId, [bool; 2]>>,
     /// Short per-relay cooldowns after `Connect(ResourceLimitExceeded)` to prevent circuit storms.
     relay_cooldowns: std::sync::Mutex<HashMap<PeerId, Instant>>,
+    /// Whether loopback dials (`127.0.0.0/8`, `::1`) are permitted (dev/test/Friends mode).
+    allow_local_network: std::sync::atomic::AtomicBool,
 }
 
 impl Default for DialPolicy {
@@ -658,6 +670,7 @@ impl Default for DialPolicy {
             direct_backoff: std::sync::Mutex::new(DirectDialBackoff::default()),
             peer_direct_families: std::sync::Mutex::new(HashMap::new()),
             relay_cooldowns: std::sync::Mutex::new(HashMap::new()),
+            allow_local_network: std::sync::atomic::AtomicBool::new(cfg!(test)),
         }
     }
 }
@@ -683,7 +696,13 @@ impl DialPolicy {
             direct_backoff: std::sync::Mutex::new(DirectDialBackoff::default()),
             peer_direct_families: std::sync::Mutex::new(HashMap::new()),
             relay_cooldowns: std::sync::Mutex::new(HashMap::new()),
+            allow_local_network: std::sync::atomic::AtomicBool::new(true),
         })
+    }
+
+    pub fn set_allow_local_network(&self, allow: bool) {
+        self.allow_local_network
+            .store(allow, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn local_peer(&self) -> Option<PeerId> {
@@ -880,6 +899,46 @@ impl DialPolicy {
         if let Some(local) = self.local_peer
             && is_self_relay_circuit(addr, &local)
         {
+            return true;
+        }
+        // Reject bare `/p2p/<PEER>` (no transport/IP/DNS/Memory prefix) and non-routable
+        // unspecified/link-local/multicast addresses unconditionally, plus loopback in Open mode.
+        let allow_local = self
+            .allow_local_network
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut has_transport_prefix = false;
+        for proto in addr.iter() {
+            match proto {
+                Protocol::Ip4(ip) => {
+                    has_transport_prefix = true;
+                    if ip.is_unspecified()
+                        || ip.is_link_local()
+                        || ip.is_multicast()
+                        || ip.is_broadcast()
+                        || (!allow_local && ip.is_loopback())
+                    {
+                        return true;
+                    }
+                }
+                Protocol::Ip6(ip) => {
+                    has_transport_prefix = true;
+                    if crate::network::address_hygiene::is_always_invalid_v6(ip)
+                        || (!allow_local && ip.is_loopback())
+                    {
+                        return true;
+                    }
+                }
+                Protocol::Dns(_)
+                | Protocol::Dns4(_)
+                | Protocol::Dns6(_)
+                | Protocol::Dnsaddr(_)
+                | Protocol::Memory(_) => {
+                    has_transport_prefix = true;
+                }
+                _ => {}
+            }
+        }
+        if !has_transport_prefix {
             return true;
         }
         if !self.gate.allows_addr(addr, now) {
@@ -1305,5 +1364,43 @@ mod tests {
 
         let policy = DialPolicy::with_local_peer(local_peer);
         assert!(policy.should_block_dial(&self_circuit, Instant::now()));
+    }
+
+    #[test]
+    fn non_routable_and_bare_p2p_addresses_blocked_in_open_mode() {
+        let gate = Box::leak(Box::new(IpFamilyGate::with_capabilities(true, true)));
+        let policy = DialPolicy::with_gate(gate);
+        policy.set_allow_local_network(false);
+        let now = Instant::now();
+        let peer = Keypair::generate_ed25519().public().to_peer_id();
+
+        for blocked in [
+            format!("/ip4/127.0.0.1/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip6/::1/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip4/0.0.0.0/tcp/9010/p2p/{peer}"),
+            format!("/ip6/::/tcp/9010/p2p/{peer}"),
+            format!("/ip4/169.254.1.2/tcp/9010/p2p/{peer}"),
+            format!("/ip6/fe80::1/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/p2p/{peer}"),
+        ] {
+            let ma: Multiaddr = blocked.parse().unwrap();
+            assert!(
+                policy.should_block_dial(&ma, now),
+                "expected {blocked} to be blocked in Open mode"
+            );
+        }
+
+        // Loopback is allowed when allow_local_network is enabled, while unspecified/link-local/bare remain blocked.
+        policy.set_allow_local_network(true);
+        let v4_lo: Multiaddr = format!("/ip4/127.0.0.1/udp/9010/quic-v1/p2p/{peer}")
+            .parse()
+            .unwrap();
+        let v6_lo: Multiaddr = format!("/ip6/::1/udp/9010/quic-v1/p2p/{peer}")
+            .parse()
+            .unwrap();
+        let bare: Multiaddr = format!("/p2p/{peer}").parse().unwrap();
+        assert!(!policy.should_block_dial(&v4_lo, now));
+        assert!(!policy.should_block_dial(&v6_lo, now));
+        assert!(policy.should_block_dial(&bare, now));
     }
 }

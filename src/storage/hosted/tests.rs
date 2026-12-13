@@ -461,11 +461,17 @@ async fn capsule_store_and_get_roundtrip() {
     store.store_capsule(locator, capsule.clone()).await.unwrap();
 
     // Fast header read
-    let header = store.get_capsule_header(&locator).await.unwrap();
+    let header = store
+        .get_capsule_header(account.account_id(), &locator)
+        .await
+        .unwrap();
     assert_eq!(header, Some(capsule.header.clone()));
 
     // Full capsule read
-    let retrieved = store.get_capsule(&locator).await.unwrap();
+    let retrieved = store
+        .get_capsule(account.account_id(), &locator)
+        .await
+        .unwrap();
     assert_eq!(retrieved, Some(capsule));
 }
 
@@ -530,9 +536,17 @@ async fn capsule_inplace_supersession_monotonicity() {
     .unwrap();
     store.store_capsule(locator, cap20.clone()).await.unwrap();
 
-    let header = store.get_capsule_header(&locator).await.unwrap().unwrap();
+    let header = store
+        .get_capsule_header(account.account_id(), &locator)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(header.sequence, 20);
-    let full = store.get_capsule(&locator).await.unwrap().unwrap();
+    let full = store
+        .get_capsule(account.account_id(), &locator)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(full, cap20);
 }
 
@@ -561,7 +575,7 @@ async fn capsule_tampered_signature_rejected() {
 }
 
 #[tokio::test]
-async fn capsule_owner_mismatch_rejected() {
+async fn capsule_cross_owner_locator_isolation_and_zero_ciphertext_rejection() {
     let (store, _, _dir) = store().await;
     let account_a = crate::account::AccountKeys::from_mnemonic(
         &bip39::Mnemonic::parse(
@@ -585,17 +599,39 @@ async fn capsule_owner_mismatch_rejected() {
         1,
     )
     .unwrap();
-    store.store_capsule(locator, cap_a).await.unwrap();
+    store.store_capsule(locator, cap_a.clone()).await.unwrap();
 
-    // Attempting to overwrite account A's locator with a capsule from account B must fail
+    // Account B storing a capsule at Account A's locator must stay isolated in B's namespace
+    // and never block or overwrite Account A's capsule (F-02).
     let cap_b = RecoveryCapsule::seal(
         &crate::recovery::capsule::RecoveryCapsulePayload::empty(),
         &account_b,
         2,
     )
     .unwrap();
-    let err = store.store_capsule(locator, cap_b).await.unwrap_err();
-    assert!(matches!(err, HostedStorageError::Conflict));
+    store.store_capsule(locator, cap_b.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .get_capsule(account_a.account_id(), &locator)
+            .await
+            .unwrap(),
+        Some(cap_a.clone())
+    );
+    assert_eq!(
+        store
+            .get_capsule(account_b.account_id(), &locator)
+            .await
+            .unwrap(),
+        Some(cap_b)
+    );
+
+    // Zero-ciphertext (header-only) capsule must be rejected at decode and storage ingestion.
+    let mut empty_cap = cap_a;
+    empty_cap.ciphertext.clear();
+    empty_cap.header.ciphertext_len = 0;
+    empty_cap.header.ciphertext_hash = *blake3::hash(&[]).as_bytes();
+    let err = store.store_capsule(locator, empty_cap).await.unwrap_err();
+    assert!(matches!(err, HostedStorageError::InvalidCapsule(_)));
 }
 
 #[tokio::test]

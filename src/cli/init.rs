@@ -46,31 +46,18 @@ This acknowledges that the generated recovery words are the ONLY way to recover 
     let resolved_port = port.unwrap_or(9010);
 
     // Use the shared domain logic so init stays consistent across CLI/API/GUI.
+    // `initialize_node` natively allows `quota_gb == 0` under `BACKDIT_NODE_PROFILE=bootstrap`.
     let rt = tokio::runtime::Runtime::new()?;
-    let init_quota = if is_bootstrap_env && resolved_quota == 0 {
-        1
-    } else {
-        resolved_quota
-    };
     let result = rt.block_on(async {
         backdit::init::initialize_node(backdit::init::InitParams {
             data_dir: resolved_data_dir.clone(),
             chunks_dir: resolved_chunks_dir.clone(),
-            quota_gb: init_quota,
+            quota_gb: resolved_quota,
             port: resolved_port,
             bootnodes: Vec::new(),
         })
         .await
     })?;
-    if is_bootstrap_env && resolved_quota == 0 {
-        let cfg_path = BackditConfig::try_default_config_path()?;
-        if let Ok(mut cfg) = BackditConfig::load_from(&cfg_path) {
-            cfg.network.profile = backdit::config::NetworkProfile::Bootstrap;
-            cfg.storage.max_capacity_gb = 0;
-            cfg.storage.offered_storage_gb = Some(0);
-            let _ = cfg.save_to(&cfg_path);
-        }
-    }
 
     // Persist recovery words to a well-known location in the config dir.
     // This is specifically for headless/container setups where there is no GUI wizard.

@@ -216,16 +216,22 @@ impl Fixture {
         token
     }
     fn store(&self, token: [u8; 32], bytes: &[u8]) -> Request {
-        let mut payload = UnsealedPayload::allocate(bytes.len()).unwrap();
-        payload.as_mut_slice().copy_from_slice(bytes);
+        let placement = PlacementId::random();
+        let sealed =
+            crate::storage::sealing::seal_for_owner(placement, self.owner.account(), bytes)
+                .unwrap();
+        let mut payload = UnsealedPayload::allocate(sealed.ciphertext.len()).unwrap();
+        payload.as_mut_slice().copy_from_slice(&sealed.ciphertext);
         Request::signed(
             &self.owner,
             Some(self.host.account().account_id()),
             token,
             RequestOperation::Store {
-                placement: PlacementId::random(),
-                length: bytes.len() as u64,
+                placement,
+                length: sealed.source_size,
                 digest: Sha256::digest(bytes).into(),
+                sealed_length: sealed.sealed_size,
+                sealed_root: sealed.sealed_root,
             },
             Some(payload),
             self.now,
@@ -268,14 +274,37 @@ async fn reusable_frames_preserve_boundaries_and_reject_wrong_peer_and_replay_be
         .read_stream_request(&mut input, f.peer())
         .await
         .unwrap();
-    assert_eq!(request.payload.unwrap().as_slice(), b"first protected body");
+    let RequestOperation::Store { placement, .. } = request.control.body else {
+        panic!()
+    };
+    assert_eq!(
+        crate::storage::sealing::unseal_received(
+            f.owner.account(),
+            placement,
+            f.owner.account().storage_recipient_public(),
+            request.payload.unwrap().as_slice(),
+        )
+        .unwrap()
+        .as_slice(),
+        b"first protected body"
+    );
     assert_eq!(input.position() as usize, first.len());
     let request = codec
         .read_stream_request(&mut input, f.peer())
         .await
         .unwrap();
+    let RequestOperation::Store { placement, .. } = request.control.body else {
+        panic!()
+    };
     assert_eq!(
-        request.payload.unwrap().as_slice(),
+        crate::storage::sealing::unseal_received(
+            f.owner.account(),
+            placement,
+            f.owner.account().storage_recipient_public(),
+            request.payload.unwrap().as_slice(),
+        )
+        .unwrap()
+        .as_slice(),
         b"second protected body"
     );
     assert_eq!(input.position() as usize, first.len() + second.len());
@@ -338,18 +367,25 @@ async fn proven_store_streams_into_protected_memory_and_receiver_only_ciphertext
             )
             .is_err()
     );
-    assert_eq!(request.payload.as_ref().unwrap().as_slice(), bytes);
     assert!(!format!("{request:?}").contains(std::str::from_utf8(marker).unwrap()));
-    let RequestOperation::Store { placement, .. } = request.control.body else {
+    let RequestOperation::Store {
+        placement,
+        length,
+        sealed_root,
+        ..
+    } = request.control.body
+    else {
         panic!()
     };
     let permit = request.permit.take().unwrap();
     let sealed = f
         .admission
-        .seal(
+        .admit_sealed(
             &permit,
             f.peer(),
             placement,
+            length,
+            sealed_root,
             request.payload.take().unwrap(),
             f.now,
         )

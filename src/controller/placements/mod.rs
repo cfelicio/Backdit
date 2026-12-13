@@ -9,7 +9,7 @@ use crate::{
         JournalEntry, JournalKind, JournalState, MetadataDb, MetadataError, PlacementHost,
         PlacementId, PlacementRecord, PlacementState,
     },
-    network::protocol::{HostEndpoint, PlacementClient, PlacementClientPool, RequestOperation},
+    network::protocol::{HostEndpoint, PlacementClient, PlacementClientPool},
     storage::memory::LockedBuffer,
     workers::WorkerSet,
 };

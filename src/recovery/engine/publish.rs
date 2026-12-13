@@ -837,6 +837,17 @@ pub(super) async fn publish_recovery_capsule_internal(
         debug!(?err, "Failed committing post-retirement recovery state");
     }
 
+    const RECOMMENDED_QUORUM_HOSTS: usize = 3;
+    if confirmed_accounts.len() < RECOMMENDED_QUORUM_HOSTS {
+        warn!(
+            sequence,
+            segments = local_state.active_segments.len(),
+            confirmed_accounts = confirmed_accounts.len(),
+            recommended_quorum = RECOMMENDED_QUORUM_HOSTS,
+            "RecoveryRootCapsule published with degraded/under-replicated host quorum (< {} distinct accounts); background replication will continue",
+            RECOMMENDED_QUORUM_HOSTS
+        );
+    }
     info!(
         "Published RecoveryRootCapsule seq {} ({} segment(s)) to {} distinct-account hosts ({} total replicas)",
         sequence,

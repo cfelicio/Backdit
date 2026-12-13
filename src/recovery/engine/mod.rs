@@ -90,7 +90,14 @@ pub async fn establish_client_session(
     identity: &IdentityBundle,
     peer: PeerId,
 ) -> Result<ClientSession, RecoveryError> {
-    let _ = network.connect_placement_peer(peer, vec![]).await;
+    match network.connect_placement_peer(peer, vec![]).await {
+        Ok(()) => {}
+        Err(err @ crate::network::NetworkError::Dial(_)) => return Err(err.into()),
+        Err(crate::network::NetworkError::PeerUnreachable(msg)) if msg.contains("DialPolicy") => {
+            return Err(crate::network::NetworkError::PeerUnreachable(msg).into());
+        }
+        Err(_) => {}
+    }
     let now = current_time().map_err(|e| RecoveryError::InvalidBackup(e.to_string()))?;
 
     let hello_req = Request::signed(identity, None, [0; 32], RequestOperation::Hello, None, now)

@@ -104,16 +104,24 @@ impl FuzzFixture {
     ) -> (Request, PlacementId) {
         let placement = PlacementId::random();
         let digest: [u8; 32] = Sha256::digest(payload_data).into();
-        let mut payload = UnsealedPayload::allocate(payload_data.len()).unwrap();
-        payload.as_mut_slice().copy_from_slice(payload_data);
+        let sealed = backdit::storage::sealing::seal_for_owner(
+            placement,
+            self.owner.account(),
+            payload_data,
+        )
+        .unwrap();
+        let mut payload = UnsealedPayload::allocate(sealed.ciphertext.len()).unwrap();
+        payload.as_mut_slice().copy_from_slice(&sealed.ciphertext);
         let req = Request::signed(
             &self.owner,
             Some(self.host.account().account_id()),
             session,
             RequestOperation::Store {
                 placement,
-                length: payload_data.len() as u64,
+                length: sealed.source_size,
                 digest,
+                sealed_length: sealed.sealed_size,
+                sealed_root: sealed.sealed_root,
             },
             Some(payload),
             now,

@@ -179,7 +179,8 @@ impl Controller {
                 });
             }
         }
-        let mut journals = Vec::with_capacity(shards.len());
+        let mut journals: Vec<(Option<Uuid>, Option<libp2p::PeerId>)> =
+            Vec::with_capacity(shards.len());
         let mut new_intents = Vec::new();
         let mut new_slots = Vec::new();
         let mut used_counts: std::collections::HashMap<AccountId, usize> =
@@ -222,7 +223,11 @@ impl Controller {
                         "Placement needs explicit reconciliation".into(),
                     ));
                 }
-                Some(journal.id)
+                let peer_id = row
+                    .host
+                    .as_ref()
+                    .and_then(|h| libp2p::PeerId::from_bytes(&h.device_peer_id).ok());
+                (Some(journal.id), peer_id)
             } else {
                 // Maximize distinct accounts & subnets first; in degraded policies
                 // (DegradedPrivate / DegradedAlpha), wrap round-robin across eligible hosts.
@@ -259,14 +264,14 @@ impl Controller {
                     },
                     kind: JournalKind::Upload,
                 });
-                None
+                (None, Some(host.peer))
             };
             journals.push(journal);
         }
         if !new_intents.is_empty() {
             let prepared = self.owner_transfers.prepare_stores(new_intents).await?;
             for (slot, id) in new_slots.into_iter().zip(prepared) {
-                journals[slot] = Some(id);
+                journals[slot].0 = Some(id);
             }
         }
         // Four admitted operations per wave. Join every admitted sibling before
@@ -280,13 +285,13 @@ impl Controller {
         let mut stripe_excluded_peers: HashSet<libp2p::PeerId> = HashSet::new();
         let cpu = PlacementCpu::with_workers(self.workers.clone());
         let mut pending_items = Vec::with_capacity(shards.len());
-        for (shard, id) in shards.into_iter().zip(journals) {
+        for (shard, (id, target_peer)) in shards.into_iter().zip(journals) {
             let idx = shard.shard_index as usize;
             let hash = *manifest
                 .shard_hashes
                 .get(idx)
                 .ok_or_else(|| ControllerError::Internal("Invalid shard index".into()))?;
-            pending_items.push((shard, hash, id));
+            pending_items.push((shard, hash, id, target_peer));
         }
         const MAX_CONCURRENT_SHARDS: usize = 4;
         let mut pending = pending_items.into_iter();
@@ -340,7 +345,7 @@ impl Controller {
                         .run(move || {
                             let converted: Result<Vec<_>, ControllerError> = fresh_raw
                                 .into_iter()
-                                .map(|(shard, hash, id)| {
+                                .map(|(shard, hash, id, target_peer)| {
                                     let jid = id.ok_or_else(|| {
                                         ControllerError::Internal(
                                             "Missing prepared Store journal".into(),
@@ -351,14 +356,61 @@ impl Controller {
                                         hash,
                                         Arc::<[u8]>::from(shard.data),
                                         jid,
+                                        target_peer,
                                     ))
                                 })
                                 .collect();
                             (converted, lease)
                         })
                         .await?;
-                    for item in converted? {
-                        in_flight.push(spawn_shard(item));
+                    for (shard_idx, hash, source, jid, target_peer) in converted? {
+                        if target_peer.is_some_and(|p| stripe_excluded_peers.contains(&p)) {
+                            // Peer was already excluded by an earlier shard in this stripe (#9);
+                            // abort and reassign locally without sending a doomed WAN request.
+                            let _ = self.owner_transfers.abort_prepared_store(jid).await;
+                            let host = match self
+                                .next_backup_host_for_stripe(
+                                    backup,
+                                    &mut hosts,
+                                    &mut used,
+                                    &stripe_excluded_peers,
+                                    1,
+                                    verified_pool,
+                                )
+                                .await
+                            {
+                                Ok(h) => h,
+                                Err(err) => {
+                                    fatal_error = Some(err);
+                                    break;
+                                }
+                            };
+                            used.insert(host.account);
+                            let addresses = self.network.placement_addresses(host.peer).await?;
+                            let new_jid = self
+                                .owner_transfers
+                                .prepare_store(OwnerPlacementIntent {
+                                    file_id: file,
+                                    file_version_id: version,
+                                    chunk_index: chunk as u64,
+                                    shard_index: shard_idx,
+                                    source_size: source.len() as u64,
+                                    source_hash: hash,
+                                    host: PlacementHost {
+                                        account_id: host.account,
+                                        device_peer_id: host.peer.to_bytes(),
+                                        addresses,
+                                    },
+                                    kind: JournalKind::Upload,
+                                })
+                                .await?;
+                            in_flight.push(spawn_shard((shard_idx, hash, source, new_jid)));
+                        } else {
+                            in_flight.push(spawn_shard((shard_idx, hash, source, jid)));
+                        }
+                    }
+                    if fatal_error.is_some() {
+                        break;
                     }
                 }
             }

@@ -118,6 +118,9 @@ function formatDiscoveredCapsuleBanner(summary) {
   if (summary.equivocation_detected) {
     return `${base} · Warning: conflicting signed capsules detected at this sequence`;
   }
+  if (hosts > 0 && hosts < 3) {
+    return `${base} · Low quorum (< 3 hosts — verify with offline checkpoint if available)`;
+  }
   return base;
 }
 

@@ -453,16 +453,20 @@ async fn manual_session(owner: &Node, host: &Node) -> [u8; 32] {
     token
 }
 fn raw_store(owner: &Node, host: &Node, token: [u8; 32], id: PlacementId, bytes: &[u8]) -> Request {
-    let mut payload = UnsealedPayload::allocate(bytes.len()).unwrap();
-    payload.as_mut_slice().copy_from_slice(bytes);
+    let sealed =
+        crate::storage::sealing::seal_for_owner(id, owner.disk.identity.account(), bytes).unwrap();
+    let mut payload = UnsealedPayload::allocate(sealed.ciphertext.len()).unwrap();
+    payload.as_mut_slice().copy_from_slice(&sealed.ciphertext);
     Request::signed(
         &owner.disk.identity,
         Some(host.endpoint().account),
         token,
         RequestOperation::Store {
             placement: id,
-            length: bytes.len() as u64,
+            length: sealed.source_size,
             digest: Sha256::digest(bytes).into(),
+            sealed_length: sealed.sealed_size,
+            sealed_root: sealed.sealed_root,
         },
         Some(payload),
         crate::network::protocol::wire::current_time().unwrap(),

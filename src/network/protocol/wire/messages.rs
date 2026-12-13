@@ -79,9 +79,9 @@ impl Request {
     }
     pub fn validate(&self, now: u64) -> io::Result<()> {
         self.validate_shape(now)?;
-        if let RequestOperation::Store { digest, .. } = &self.control.body
+        if let RequestOperation::Store { sealed_root, .. } = &self.control.body
             && Sha256::digest(self.payload.as_ref().ok_or_else(invalid)?.as_slice())[..]
-                != digest[..]
+                != sealed_root[..]
         {
             return Err(invalid());
         }
@@ -213,12 +213,18 @@ impl Response {
             }
             (
                 RequestOperation::Store {
-                    placement, length, ..
+                    placement,
+                    length,
+                    sealed_length,
+                    sealed_root,
+                    ..
                 },
                 ResponseOperation::Stored { receipt },
             ) => {
                 receipt.placement_id == *placement
                     && receipt.source_size == *length
+                    && receipt.sealed_size == *sealed_length
+                    && receipt.sealed_root == *sealed_root
                     && receipt.store_fingerprint
                         == request.body.store_fingerprint(
                             request.auth.certificate.account_id,

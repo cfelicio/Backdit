@@ -82,7 +82,15 @@ pub struct HostedUsage {
 pub(super) struct Inventory {
     pub(super) bytes: u64,
     pub(super) count: u64,
-    pub(super) capsules: std::collections::HashMap<[u8; 32], (AccountId, u64)>,
+    pub(super) capsules: std::collections::HashMap<(AccountId, [u8; 32]), u64>,
+}
+
+pub(super) fn capsule_filename(owner: AccountId, locator: &[u8; 32]) -> String {
+    format!(
+        "{}_{}.capsule",
+        hex::encode(owner.as_bytes()),
+        hex::encode(locator)
+    )
 }
 pub(super) struct Inner {
     pub(super) root: PathBuf,
@@ -181,13 +189,13 @@ impl HostedObjectStore {
             })
             .await?
     }
-    /// Returns current storage usage alongside a snapshot of persisted capsules (`locator -> (owner, size)`).
+    /// Returns current storage usage alongside a snapshot of persisted capsules (`(owner, locator) -> size`).
     pub async fn usage_and_capsules(
         &self,
     ) -> Result<
         (
             HostedUsage,
-            std::collections::HashMap<[u8; 32], (AccountId, u64)>,
+            std::collections::HashMap<(AccountId, [u8; 32]), u64>,
         ),
         HostedStorageError,
     > {
@@ -402,6 +410,11 @@ impl HostedObjectStore {
             .verify_signature()
             .map_err(|e| HostedStorageError::InvalidCapsule(e.to_string()))?;
 
+        if capsule.ciphertext.len() < 16 {
+            return Err(HostedStorageError::InvalidCapsule(
+                "Capsule ciphertext must be at least 16 bytes".into(),
+            ));
+        }
         let actual_hash = *blake3::hash(&capsule.ciphertext).as_bytes();
         if actual_hash != capsule.header.ciphertext_hash {
             return Err(HostedStorageError::InvalidCapsule(
@@ -412,7 +425,8 @@ impl HostedObjectStore {
         let encoded = capsule.encode();
         let encoded_len = encoded.len() as u64;
         let inner = self.inner.clone();
-        let locator_hex = hex::encode(locator);
+        let owner = capsule.header.owner_account_id;
+        let filename = capsule_filename(owner, &locator);
 
         self.workers
             .spawn_blocking(move || {
@@ -421,7 +435,7 @@ impl HostedObjectStore {
 
                 let capsules_dir = inner.root.join("capsules");
                 fs::create_dir_all(&capsules_dir)?;
-                let path = capsules_dir.join(format!("{locator_hex}.capsule"));
+                let path = capsules_dir.join(&filename);
 
                 let mut old_size = 0u64;
                 if path.exists() {
@@ -430,7 +444,7 @@ impl HostedObjectStore {
                     if file.read_exact(&mut header_buf).is_ok()
                         && let Ok(existing_header) = RecoveryCapsuleHeader::decode(&header_buf)
                     {
-                        if existing_header.owner_account_id != capsule.header.owner_account_id {
+                        if existing_header.owner_account_id != owner {
                             return Err(HostedStorageError::Conflict);
                         }
                         if capsule.header.sequence <= existing_header.sequence {
@@ -455,9 +469,7 @@ impl HostedObjectStore {
                     .bytes
                     .saturating_sub(old_size)
                     .saturating_add(encoded_len);
-                inventory
-                    .capsules
-                    .insert(locator, (capsule.header.owner_account_id, encoded_len));
+                inventory.capsules.insert((owner, locator), encoded_len);
                 // Recovery capsules live under capsules/ and are excluded from object_count in
                 // reconcile(); keep object_count strictly equal to committed .hosted shards.
                 sync_directory(&capsules_dir)?;
@@ -467,19 +479,17 @@ impl HostedObjectStore {
             .await?
     }
 
-    /// Fast sub-188-byte read of an authenticated Recovery Capsule header.
+    /// Fast 261-byte read of an authenticated Recovery Capsule header scoped by `(owner, locator)`.
     pub async fn get_capsule_header(
         &self,
+        owner: AccountId,
         locator: &[u8; 32],
     ) -> Result<Option<RecoveryCapsuleHeader>, HostedStorageError> {
         let inner = self.inner.clone();
-        let locator_hex = hex::encode(locator);
+        let filename = capsule_filename(owner, locator);
         self.workers
             .spawn_blocking(move || {
-                let path = inner
-                    .root
-                    .join("capsules")
-                    .join(format!("{locator_hex}.capsule"));
+                let path = inner.root.join("capsules").join(&filename);
                 if !path.exists() {
                     return Ok(None);
                 }
@@ -493,19 +503,17 @@ impl HostedObjectStore {
             .await?
     }
 
-    /// Reads and deserializes a complete Recovery Capsule by its deterministic locator.
+    /// Reads and deserializes a complete Recovery Capsule scoped by `(owner, locator)`.
     pub async fn get_capsule(
         &self,
+        owner: AccountId,
         locator: &[u8; 32],
     ) -> Result<Option<RecoveryCapsule>, HostedStorageError> {
         let inner = self.inner.clone();
-        let locator_hex = hex::encode(locator);
+        let filename = capsule_filename(owner, locator);
         self.workers
             .spawn_blocking(move || {
-                let path = inner
-                    .root
-                    .join("capsules")
-                    .join(format!("{locator_hex}.capsule"));
+                let path = inner.root.join("capsules").join(&filename);
                 if !path.exists() {
                     return Ok(None);
                 }
@@ -517,29 +525,16 @@ impl HostedObjectStore {
             .await?
     }
 
-    /// Lists deterministic locator keys for all persisted Recovery Capsules on disk.
+    /// Lists distinct deterministic locator keys for all persisted Recovery Capsules on disk.
     pub async fn list_capsule_locators(&self) -> Result<Vec<[u8; 32]>, HostedStorageError> {
         let inner = self.inner.clone();
         self.workers
             .spawn_blocking(move || {
-                let capsules_dir = inner.root.join("capsules");
-                if !capsules_dir.is_dir() {
-                    return Ok(Vec::new());
-                }
-                let mut locators = Vec::new();
-                for entry in fs::read_dir(&capsules_dir)? {
-                    let entry = entry?;
-                    let path = entry.path();
-                    if path.is_file()
-                        && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
-                        && let Some(hex_str) = file_name.strip_suffix(".capsule")
-                        && hex_str.len() == 64
-                        && let Ok(bytes) = hex::decode(hex_str)
-                        && let Ok(locator) = bytes.try_into()
-                    {
-                        locators.push(locator);
-                    }
-                }
+                let inventory = inner.inventory.lock().unwrap_or_else(|e| e.into_inner());
+                let mut locators: Vec<[u8; 32]> =
+                    inventory.capsules.keys().map(|&(_, loc)| loc).collect();
+                locators.sort_unstable();
+                locators.dedup();
                 Ok(locators)
             })
             .await?

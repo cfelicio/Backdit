@@ -502,12 +502,34 @@ impl MetadataDb {
         remote_failure: bool,
         policy: &RepairPolicy,
     ) -> Result<PersistedRepairJob, MetadataError> {
+        self.retry_repair_claim_with_credit_backoff(
+            expected,
+            admission,
+            now,
+            remote_failure,
+            false,
+            policy,
+        )
+    }
+
+    /// Variant of `retry_repair_claim` that applies exponential credit backoff
+    /// (`10m -> 30m -> 1h -> 4h -> 6h`) for non-emergency repairs hitting `InsufficientCredit`.
+    pub(crate) fn retry_repair_claim_with_credit_backoff(
+        &self,
+        expected: &RepairClaim,
+        admission: &crate::repair_runtime::RepairAdmission,
+        now: u64,
+        remote_failure: bool,
+        insufficient_credit: bool,
+        policy: &RepairPolicy,
+    ) -> Result<PersistedRepairJob, MetadataError> {
+        const CREDIT_BACKOFF_STEPS: [u64; 5] = [600, 1800, 3600, 14400, 21600];
         policy.validate().map_err(state_error)?;
         let mut tx = self.begin_write_critical()?;
         tx.set_durability(Durability::Immediate)?;
         check_claim(self, &tx, expected, admission, now)?;
         let mut state = load_state(&tx, expected.key, now)?;
-        if remote_failure {
+        if remote_failure || insufficient_credit {
             state
                 .attempt_finished(now, false, policy)
                 .map_err(state_error)?;
@@ -529,8 +551,21 @@ impl MetadataDb {
         }
         due.remove(due_key(&job).as_slice())?;
         job.advance(now)?;
+        let is_emergency = matches!(
+            job.condition,
+            crate::metadata::repair_policy::RepairCondition::Urgent
+                | crate::metadata::repair_policy::RepairCondition::Critical
+        );
+        let credit_delay = if insufficient_credit && !is_emergency {
+            let idx = (state.failed_attempts.saturating_sub(1) as usize)
+                .min(CREDIT_BACKOFF_STEPS.len() - 1);
+            CREDIT_BACKOFF_STEPS[idx]
+        } else {
+            0
+        };
+        let min_delay = policy.retry_base_secs.max(credit_delay);
         job.due_at = state.retry_at.max(state.cooldown_until).max(
-            now.checked_add(policy.retry_base_secs)
+            now.checked_add(min_delay)
                 .ok_or_else(|| invalid("repair retry clock overflow"))?,
         );
         jobs.insert(bytes.as_slice(), serialize(&job)?.as_slice())?;

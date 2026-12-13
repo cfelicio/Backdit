@@ -22,10 +22,57 @@ use tokio_util::sync::CancellationToken;
 const MAX_OUTBOUND: usize = 256;
 const MAX_INBOUND: usize = 64;
 const MAX_INBOUND_PER_PEER: usize = 2;
+const MAX_INBOUND_PER_ACCOUNT: usize = 8;
 const MAX_EXCHANGES: u16 = 256;
 const MAX_LIFETIME: Duration = Duration::from_secs(300);
 const IDLE_LIFETIME: Duration = Duration::from_secs(30);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
+const PRE_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct InboundAccountLimiter {
+    counts: std::sync::Mutex<HashMap<crate::account::AccountId, usize>>,
+}
+
+struct AccountStreamGuard {
+    limiter: Arc<InboundAccountLimiter>,
+    account: crate::account::AccountId,
+}
+
+impl Drop for AccountStreamGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.account) {
+            if *count <= 1 {
+                counts.remove(&self.account);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl InboundAccountLimiter {
+    fn try_acquire(
+        self: &Arc<Self>,
+        account: crate::account::AccountId,
+    ) -> Option<AccountStreamGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = counts.entry(account).or_insert(0);
+        if *entry >= MAX_INBOUND_PER_ACCOUNT {
+            return None;
+        }
+        *entry += 1;
+        Some(AccountStreamGuard {
+            limiter: Arc::clone(self),
+            account,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlacementTransportStats {
@@ -91,6 +138,7 @@ pub(super) struct PlacementStreams {
     jobs: FuturesUnordered<BoxFuture<'static, Completion>>,
     outbound: HashMap<PeerId, CancellationToken>,
     inbound: HashMap<PeerId, HashMap<u64, CancellationToken>>,
+    inbound_accounts: Arc<InboundAccountLimiter>,
     idle: HashMap<PeerId, ReusableStream>,
     next_inbound: u64,
     counters: Arc<Counters>,
@@ -114,6 +162,7 @@ impl PlacementStreams {
             jobs: FuturesUnordered::new(),
             outbound: HashMap::new(),
             inbound: HashMap::new(),
+            inbound_accounts: Arc::new(InboundAccountLimiter::default()),
             idle: HashMap::new(),
             next_inbound: 0,
             counters: Arc::new(Counters::default()),
@@ -268,9 +317,10 @@ impl PlacementStreams {
             .or_default()
             .insert(id, cancel.clone());
         let counters = self.counters.clone();
+        let inbound_accounts = Arc::clone(&self.inbound_accounts);
         counters.inbound_streams.fetch_add(1, Ordering::Relaxed);
         self.jobs.push(Box::pin(async move {
-            let serve = serve(peer, stream, host, counters, remote_addr);
+            let serve = serve(peer, stream, host, counters, inbound_accounts, remote_addr);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {},
@@ -354,16 +404,39 @@ async fn serve(
     mut stream: Stream,
     host: Arc<HostService>,
     counters: Arc<Counters>,
+    inbound_accounts: Arc<InboundAccountLimiter>,
     remote_addr: Option<Multiaddr>,
 ) {
     let mut codec = PlacementCodec::with_admission(host.admission())
         .with_cpu(host.cpu())
         .with_reject_inbound_payloads(host.is_zero_storage());
     let lifetime = tokio::time::Instant::now() + MAX_LIFETIME;
-    for _ in 0..MAX_EXCHANGES {
-        let deadline = lifetime.min(tokio::time::Instant::now() + EXCHANGE_TIMEOUT);
+    let mut account_guard: Option<AccountStreamGuard> = None;
+    for exchange_idx in 0..MAX_EXCHANGES {
+        let exchange_budget = if exchange_idx == 0 {
+            PRE_AUTH_READ_TIMEOUT
+        } else {
+            EXCHANGE_TIMEOUT
+        };
+        let deadline = lifetime.min(tokio::time::Instant::now() + exchange_budget);
         let operation = async {
             let request = codec.read_stream_request(&mut stream, peer).await?;
+            if account_guard.is_none() {
+                let account = request.control.auth.certificate.account_id;
+                let Some(guard) = inbound_accounts.try_acquire(account) else {
+                    tracing::debug!(
+                        peer = %peer,
+                        account = %account,
+                        cap = MAX_INBOUND_PER_ACCOUNT,
+                        "Rejecting inbound placement stream exceeding per-AccountId cap"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "per-account inbound stream cap exceeded",
+                    ));
+                };
+                account_guard = Some(guard);
+            }
             // The independently bounded host owns the mutation through disk/DB
             // reconciliation. Dropping this waiter cannot abort publication.
             let response = host
@@ -463,5 +536,40 @@ mod tests {
         for receiver in receivers {
             assert!(receiver.await.is_err());
         }
+    }
+
+    #[test]
+    fn inbound_account_limiter_caps_concurrent_streams_across_multiple_devices() {
+        let limiter = Arc::new(InboundAccountLimiter::default());
+        let account_a = crate::account::AccountKeys::from_mnemonic(
+            &bip39::Mnemonic::parse(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .account_id();
+        let account_b = crate::account::AccountKeys::from_mnemonic(
+            &bip39::Mnemonic::parse(
+                "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .account_id();
+
+        let mut guards_a = Vec::new();
+        for _ in 0..MAX_INBOUND_PER_ACCOUNT {
+            guards_a.push(limiter.try_acquire(account_a).expect("within cap"));
+        }
+        // Further streams from account A (even via distinct PeerIds) must be rejected.
+        assert!(limiter.try_acquire(account_a).is_none());
+        // Another honest account B can still acquire slots independently.
+        let guard_b = limiter.try_acquire(account_b);
+        assert!(guard_b.is_some());
+
+        // Dropping one guard frees a slot for account A.
+        guards_a.pop();
+        assert!(limiter.try_acquire(account_a).is_some());
     }
 }
