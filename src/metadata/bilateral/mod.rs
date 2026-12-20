@@ -240,7 +240,10 @@ impl BilateralAccountLedger {
         if copy.balance_byte_seconds <= 0 {
             return Some(0);
         }
-        Some((copy.balance_byte_seconds as u128 / copy.bytes_stored_by_peer as u128) as u64)
+        Some(
+            u64::try_from(copy.balance_byte_seconds as u128 / copy.bytes_stored_by_peer as u128)
+                .unwrap_or(u64::MAX),
+        )
     }
 }
 
@@ -366,7 +369,7 @@ impl MetadataDb {
 
     /// Periodic accrual tick: integrates storage-time and flushes queued per-peer traffic.
     pub fn tick_bilateral_accrual(&self, now: u64) -> Result<(), MetadataError> {
-        let mut drained_traffic = {
+        let drained_traffic = {
             let mut pending = self
                 .pending_ledger_traffic
                 .lock()
@@ -405,13 +408,15 @@ impl MetadataDb {
             let mut table = txn.open_table(TABLE_BILATERAL_LEDGER)?;
 
             let mut entries = Vec::new();
+            let mut matched_accounts = std::collections::HashSet::new();
             for row in table.iter()? {
                 let (key, val) = row?;
                 let mut ledger: BilateralAccountLedger = deserialize(val.value())?;
                 let old_vals = super::summary_counters::LedgerCounterValues::from_ledger(&ledger);
                 let partner_unreachable = unreachable_accounts.contains(&ledger.remote_account);
                 ledger.accrue_with_reachability(now, partner_unreachable);
-                if let Some((served, received)) = drained_traffic.remove(&ledger.remote_account) {
+                if let Some(&(served, received)) = drained_traffic.get(&ledger.remote_account) {
+                    matched_accounts.insert(ledger.remote_account);
                     ledger.total_bytes_served = ledger.total_bytes_served.saturating_add(served);
                     ledger.total_bytes_received =
                         ledger.total_bytes_received.saturating_add(received);
@@ -428,7 +433,7 @@ impl MetadataDb {
                 table.insert(key.as_slice(), serialize(&ledger)?.as_slice())?;
             }
             for (&account, &(served, received)) in &drained_traffic {
-                if served == 0 && received == 0 {
+                if matched_accounts.contains(&account) || (served == 0 && received == 0) {
                     continue;
                 }
                 let mut ledger = BilateralAccountLedger::new(account, now);
@@ -821,7 +826,7 @@ where
 
     // 3. Post-mutation debt recomputation & timestamping
     ledger.recompute_bootstrap_debt();
-    ledger.updated_at = now;
+    ledger.updated_at = ledger.updated_at.max(now);
 
     // 4. Save to database
     table.insert(key, serialize(&ledger)?.as_slice())?;

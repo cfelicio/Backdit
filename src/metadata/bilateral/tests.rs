@@ -360,3 +360,62 @@ fn test_bilateral_traffic_accumulates_and_flushes_on_accrual() {
     assert_eq!(b_saved.total_bytes_served, 512);
     assert_eq!(b_saved.total_bytes_received, 1_024);
 }
+
+#[test]
+fn test_tick_bilateral_accrual_preserves_drained_traffic_on_write_error() {
+    let temp_dir = TempDir::new().unwrap();
+    let db = MetadataDb::open(
+        &temp_dir.path().join("rollback.redb"),
+        &MetadataConfig::default(),
+    )
+    .unwrap();
+    let acct_a = test_account(0x01);
+    let acct_new = test_account(0x02);
+
+    db.update_bilateral_ledger(acct_a, 1_000, |l| l.bytes_hosted_for_peer = 1024)
+        .unwrap();
+    // Corrupt row sorting strictly after acct_a forces deserialize failure after acct_a is read.
+    {
+        let txn = db.begin_write_critical().unwrap();
+        {
+            let mut table = txn.open_table(TABLE_BILATERAL_LEDGER).unwrap();
+            table
+                .insert([0xFFu8; 32].as_slice(), [0xFFu8; 3].as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    db.record_bilateral_traffic(acct_a, 111, 222);
+    db.record_bilateral_traffic(acct_new, 333, 444);
+
+    assert!(db.tick_bilateral_accrual(1_100).is_err());
+
+    let pending = db.pending_ledger_traffic.lock().unwrap();
+    assert_eq!(pending.get(&acct_a), Some(&(111, 222)));
+    assert_eq!(pending.get(&acct_new), Some(&(333, 444)));
+}
+
+#[test]
+fn test_retention_estimate_saturates_and_delta_updated_at_is_monotonic() {
+    let acct = test_account(0x42);
+    let mut ledger = BilateralAccountLedger::new(acct, 5_000);
+    ledger.bytes_stored_by_peer = 1;
+    ledger.balance_byte_seconds = (u64::MAX as i128) * 10;
+    assert_eq!(ledger.retention_estimate_seconds(5_000), Some(u64::MAX));
+
+    let temp_dir = TempDir::new().unwrap();
+    let db = MetadataDb::open(
+        &temp_dir.path().join("mono.redb"),
+        &MetadataConfig::default(),
+    )
+    .unwrap();
+    db.update_bilateral_ledger(acct, 5_000, |l| l.bytes_hosted_for_peer = 100)
+        .unwrap();
+    db.update_bilateral_ledger(acct, 4_000, |l| l.bytes_hosted_for_peer = 200)
+        .unwrap();
+    assert_eq!(
+        db.get_bilateral_ledger(acct).unwrap().unwrap().updated_at,
+        5_000
+    );
+}
