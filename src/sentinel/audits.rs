@@ -255,9 +255,12 @@ impl Sentinel {
                     }
 
                     let risk = stats.risk_level();
+                    let peer_label = PeerId::from_bytes(&peer_id)
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|_| hex::encode(&peer_id));
                     debug!(
-                        "Risk-based audit: peer {:?} risk={:?} checking {} placement(s)",
-                        hex::encode(&peer_id),
+                        "Risk-based audit: peer {} risk={:?} checking {} placement(s)",
+                        peer_label,
                         risk,
                         sampled.len()
                     );

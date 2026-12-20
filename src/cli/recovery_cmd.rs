@@ -540,6 +540,7 @@ fn run_restore(
         &config_path,
         &mut persisted_config,
         &resolved_data_dir,
+        identity.account().account_id(),
         had_existing_config,
     )?;
 
@@ -574,12 +575,23 @@ fn persist_restored_config_and_dirs(
     config_path: &std::path::Path,
     persisted_config: &mut BackditConfig,
     resolved_data_dir: &std::path::Path,
+    account_id: backdit::account::AccountId,
     had_existing_config: bool,
 ) -> Result<()> {
+    std::fs::create_dir_all(resolved_data_dir)
+        .context("Failed to create restored data directory")?;
     std::fs::create_dir_all(&persisted_config.storage.data_dir)
         .context("Failed to create restored data directory")?;
     std::fs::create_dir_all(&persisted_config.storage.chunks_dir)
         .context("Failed to create restored chunks directory")?;
+    backdit::init::write_storage_account_marker(resolved_data_dir, account_id).with_context(
+        || {
+            format!(
+                "Failed to write restored account ownership marker in {}",
+                resolved_data_dir.display()
+            )
+        },
+    )?;
     if !had_existing_config {
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -643,12 +655,19 @@ mod tests {
     }
 
     #[test]
-    fn restore_writes_default_config_and_creates_storage_dirs_for_headless_daemon_boot() {
+    fn restore_writes_default_config_account_marker_and_dirs_for_headless_daemon_boot() {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("cfg");
         let data_dir = dir.path().join("data");
         let chunks_dir = data_dir.join("chunks");
         let config_path = config_dir.join("config.toml");
+        let bundle_path = config_dir.join("identity.bundle");
+
+        let mnemonic = backdit::identity::generate_mnemonic().unwrap();
+        let now = backdit::common::time::unix_timestamp().unwrap();
+        let identity = IdentityBundle::from_mnemonic(&mnemonic, now).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        identity.save(&bundle_path).unwrap();
 
         let mut cfg = BackditConfig::default();
         cfg.storage.data_dir = data_dir.clone();
@@ -656,11 +675,23 @@ mod tests {
         cfg.storage.max_capacity_gb = 25;
         cfg.network.port = 9022;
 
-        persist_restored_config_and_dirs(&config_path, &mut cfg, &data_dir, false).unwrap();
+        persist_restored_config_and_dirs(
+            &config_path,
+            &mut cfg,
+            &data_dir,
+            identity.account().account_id(),
+            false,
+        )
+        .unwrap();
 
         assert!(config_path.exists());
         assert!(data_dir.is_dir());
         assert!(chunks_dir.is_dir());
+        let marker_path = data_dir.join("account.id");
+        assert!(marker_path.exists());
+        let marker_contents = std::fs::read_to_string(&marker_path).unwrap();
+        assert_eq!(marker_contents.len(), 64);
+        assert_eq!(marker_contents, identity.account().account_id().to_string());
 
         let loaded = BackditConfig::load_from(&config_path).unwrap();
         assert_eq!(
@@ -673,5 +704,9 @@ mod tests {
         );
         assert_eq!(loaded.storage.max_capacity_gb, 25);
         assert_eq!(loaded.network.port, 9022);
+
+        // Headless daemon boot validates runtime identity with zero manual file copies.
+        let loaded_bundle = IdentityBundle::load(&bundle_path).unwrap();
+        backdit::init::validate_runtime_identity(&loaded, &loaded_bundle).unwrap();
     }
 }

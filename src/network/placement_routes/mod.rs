@@ -504,12 +504,13 @@ impl PlacementRoutes {
                 let is_relayed = remote_addr
                     .iter()
                     .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit);
-                // Any established connection clears direct-dial backoff (both PeerId and addr keys);
-                // only a *direct* connection clears CircuitDialBackoff so relayed connections never
-                // reset exponential circuit backoff.
-                self.dial_policy.clear_direct_backoff_peer(peer_id);
-                self.dial_policy.clear_direct_backoff_addr(remote_addr);
+                // Only a *direct* (non-relayed) connection proves direct reachability and clears
+                // DirectDialBackoff and CircuitDialBackoff. Relayed connections must never reset
+                // either backoff so inbound/outbound relay chatter does not wipe backoff for
+                // unreachable NAT peers.
                 if !is_relayed {
+                    self.dial_policy.clear_direct_backoff_peer(peer_id);
+                    self.dial_policy.clear_direct_backoff_addr(remote_addr);
                     self.dial_policy.clear_circuit_backoff(peer_id);
                 }
                 if let ConnectedPoint::Dialer { address, .. } = endpoint {
@@ -585,11 +586,12 @@ impl PlacementRoutes {
                         })
                         .map(super::address_hygiene::strip_trailing_p2p)
                         .collect();
-                    let had_new_global_direct = {
+                    let had_new_routable_global_direct = {
                         let prev = self.advertised_global_direct.get(peer_id);
-                        incoming_global_direct
-                            .iter()
-                            .any(|addr| prev.is_none_or(|seen| !seen.contains(addr)))
+                        incoming_global_direct.iter().any(|addr| {
+                            ip_gate.allows_addr(addr, now)
+                                && prev.is_none_or(|seen| !seen.contains(addr))
+                        })
                     };
                     if incoming_global_direct.is_empty() {
                         self.advertised_global_direct.remove(peer_id);
@@ -599,8 +601,11 @@ impl PlacementRoutes {
                         self.advertised_global_direct
                             .insert(*peer_id, incoming_global_direct);
                     }
-                    if had_new_global_direct {
-                        self.dial_policy.clear_peer(peer_id);
+                    // A genuinely new routable global direct address warrants trying a direct dial,
+                    // so clear DirectDialBackoff only. CircuitDialBackoff is cleared ONLY once a
+                    // direct connection actually establishes, never from Identify refreshes.
+                    if had_new_routable_global_direct {
+                        self.dial_policy.clear_direct_backoff_peer(peer_id);
                     }
 
                     // Prune previously cached global direct or circuit addresses that disappeared

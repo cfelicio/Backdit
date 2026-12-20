@@ -712,20 +712,21 @@ pub(super) fn handle_autonat_event(
         }) => {
             let now = std::time::Instant::now();
             ctx.nat_hysteresis.note_inbound_autonat_probe(peer, now);
-            let policy = ctx.nat_hysteresis.dial_policy();
-            policy.clear_direct_backoff_peer(&peer);
-            for addr in &addresses {
-                policy.clear_direct_backoff_addr(addr);
-            }
+            ctx.nat_hysteresis
+                .dial_policy()
+                .allow_autonat_probe(peer, &addresses, now);
             trace!(
                 peer = %peer,
                 addrs = addresses.len(),
-                "Cleared DirectDialBackoff for peer requesting AutoNAT dial-back probe"
+                "Granted short AutoNAT dial-back probe bypass without resetting DirectDialBackoff"
             );
         }
         autonat::Event::InboundProbe(autonat::InboundProbeEvent::Error { peer, error, .. }) => {
             ctx.nat_hysteresis
                 .note_inbound_autonat_probe(peer, std::time::Instant::now());
+            ctx.nat_hysteresis
+                .dial_policy()
+                .clear_autonat_probe_bypass(&peer, &[]);
             trace!(
                 peer = %peer,
                 error = ?error,

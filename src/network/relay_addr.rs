@@ -657,7 +657,12 @@ pub struct DialPolicy {
     peer_direct_families: std::sync::Mutex<HashMap<PeerId, [bool; 2]>>,
     /// Short per-relay cooldowns after `Connect(ResourceLimitExceeded)` to prevent circuit storms.
     relay_cooldowns: std::sync::Mutex<HashMap<PeerId, Instant>>,
-    /// Whether loopback dials (`127.0.0.0/8`, `::1`) are permitted (dev/test/Friends mode).
+    /// Short-lived AutoNAT server dial-back bypasses (`15s`) so an inbound AutoNAT probe can
+    /// verify a peer that just opened port forwarding without permanently wiping `DirectDialBackoff`
+    /// for unreachable NAT peers that probe every ~80-100s.
+    autonat_probe_peers: std::sync::Mutex<HashMap<PeerId, Instant>>,
+    autonat_probe_addrs: std::sync::Mutex<HashMap<Multiaddr, Instant>>,
+    /// Whether loopback/private/ULA dials are permitted (dev/test/Friends mode).
     allow_local_network: std::sync::atomic::AtomicBool,
 }
 
@@ -670,6 +675,8 @@ impl Default for DialPolicy {
             direct_backoff: std::sync::Mutex::new(DirectDialBackoff::default()),
             peer_direct_families: std::sync::Mutex::new(HashMap::new()),
             relay_cooldowns: std::sync::Mutex::new(HashMap::new()),
+            autonat_probe_peers: std::sync::Mutex::new(HashMap::new()),
+            autonat_probe_addrs: std::sync::Mutex::new(HashMap::new()),
             allow_local_network: std::sync::atomic::AtomicBool::new(cfg!(test)),
         }
     }
@@ -696,6 +703,8 @@ impl DialPolicy {
             direct_backoff: std::sync::Mutex::new(DirectDialBackoff::default()),
             peer_direct_families: std::sync::Mutex::new(HashMap::new()),
             relay_cooldowns: std::sync::Mutex::new(HashMap::new()),
+            autonat_probe_peers: std::sync::Mutex::new(HashMap::new()),
+            autonat_probe_addrs: std::sync::Mutex::new(HashMap::new()),
             allow_local_network: std::sync::atomic::AtomicBool::new(true),
         })
     }
@@ -740,13 +749,93 @@ impl DialPolicy {
             .record_failure(peer, addr, now)
     }
 
-    /// Returns `true` if direct dials to `peer` or `addr` are currently backed off.
+    /// Grants a short-lived (`15s`) `DirectDialBackoff` bypass for an inbound AutoNAT dial-back
+    /// probe so a peer that just opened port forwarding can be verified without permanently wiping
+    /// `DirectDialBackoff` for unreachable NAT peers that probe every ~80-100s.
+    pub fn allow_autonat_probe(&self, peer: PeerId, addrs: &[Multiaddr], now: Instant) {
+        const AUTONAT_PROBE_BYPASS_TTL: Duration = Duration::from_secs(15);
+        const MAX_BYPASS_ENTRIES: usize = 256;
+        let until = now + AUTONAT_PROBE_BYPASS_TTL;
+        {
+            let mut peers = self
+                .autonat_probe_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if peers.len() >= MAX_BYPASS_ENTRIES && !peers.contains_key(&peer) {
+                peers.retain(|_, exp| *exp > now);
+            }
+            if peers.len() < MAX_BYPASS_ENTRIES || peers.contains_key(&peer) {
+                peers.insert(peer, until);
+            }
+        }
+        let mut addr_map = self
+            .autonat_probe_addrs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for addr in addrs {
+            if is_relayed(addr) {
+                continue;
+            }
+            let normalized = strip_p2p_suffix(addr.clone());
+            if addr_map.len() >= MAX_BYPASS_ENTRIES && !addr_map.contains_key(&normalized) {
+                addr_map.retain(|_, exp| *exp > now);
+            }
+            if addr_map.len() < MAX_BYPASS_ENTRIES || addr_map.contains_key(&normalized) {
+                addr_map.insert(normalized, until);
+            }
+        }
+    }
+
+    /// Ends any active AutoNAT probe bypass for `peer` once its inbound probe completes or fails.
+    pub fn clear_autonat_probe_bypass(&self, peer: &PeerId, addrs: &[Multiaddr]) {
+        self.autonat_probe_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+        if !addrs.is_empty() {
+            let mut addr_map = self
+                .autonat_probe_addrs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for addr in addrs {
+                let normalized = strip_p2p_suffix(addr.clone());
+                addr_map.remove(&normalized);
+            }
+        }
+    }
+
+    /// Returns `true` if direct dials to `peer` or `addr` are currently backed off (and not
+    /// covered by an active short-lived AutoNAT server dial-back probe window).
     pub fn is_direct_dial_blocked(
         &self,
         peer: Option<&PeerId>,
         addr: Option<&Multiaddr>,
         now: Instant,
     ) -> bool {
+        if let Some(p) = peer
+            && self
+                .autonat_probe_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(p)
+                .is_some_and(|until| *until > now)
+        {
+            return false;
+        }
+        if let Some(a) = addr
+            && !is_relayed(a)
+        {
+            let normalized = strip_p2p_suffix(a.clone());
+            if self
+                .autonat_probe_addrs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&normalized)
+                .is_some_and(|until| *until > now)
+            {
+                return false;
+            }
+        }
         self.direct_backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -902,7 +991,8 @@ impl DialPolicy {
             return true;
         }
         // Reject bare `/p2p/<PEER>` (no transport/IP/DNS/Memory prefix) and non-routable
-        // unspecified/link-local/multicast addresses unconditionally, plus loopback in Open mode.
+        // unspecified/link-local/multicast addresses unconditionally, plus all non-global
+        // addresses (loopback, RFC 1918, CGNAT, IPv6 ULA) in Open mode (`!allow_local_network`).
         let allow_local = self
             .allow_local_network
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -915,7 +1005,10 @@ impl DialPolicy {
                         || ip.is_link_local()
                         || ip.is_multicast()
                         || ip.is_broadcast()
-                        || (!allow_local && ip.is_loopback())
+                        || (!allow_local
+                            && !crate::network::address_hygiene::is_global_unicast_ip(
+                                std::net::IpAddr::V4(ip),
+                            ))
                     {
                         return true;
                     }
@@ -923,7 +1016,10 @@ impl DialPolicy {
                 Protocol::Ip6(ip) => {
                     has_transport_prefix = true;
                     if crate::network::address_hygiene::is_always_invalid_v6(ip)
-                        || (!allow_local && ip.is_loopback())
+                        || (!allow_local
+                            && !crate::network::address_hygiene::is_global_unicast_ip(
+                                std::net::IpAddr::V6(ip),
+                            ))
                     {
                         return true;
                     }
@@ -1381,6 +1477,15 @@ mod tests {
             format!("/ip6/::/tcp/9010/p2p/{peer}"),
             format!("/ip4/169.254.1.2/tcp/9010/p2p/{peer}"),
             format!("/ip6/fe80::1/udp/9010/quic-v1/p2p/{peer}"),
+            // RFC 1918 private LAN/VPC ranges
+            format!("/ip4/10.10.0.2/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip4/172.16.0.5/tcp/9010/p2p/{peer}"),
+            format!("/ip4/192.168.1.42/udp/9010/quic-v1/p2p/{peer}"),
+            // CGNAT (100.64.0.0/10)
+            format!("/ip4/100.64.12.34/udp/9010/quic-v1/p2p/{peer}"),
+            // IPv6 ULA (fc00::/7)
+            format!("/ip6/fc00::1/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip6/fd12:3456:789a::1/tcp/9010/p2p/{peer}"),
             format!("/p2p/{peer}"),
         ] {
             let ma: Multiaddr = blocked.parse().unwrap();
@@ -1390,17 +1495,38 @@ mod tests {
             );
         }
 
-        // Loopback is allowed when allow_local_network is enabled, while unspecified/link-local/bare remain blocked.
+        // Global unicast addresses remain allowed in Open mode.
+        for allowed in [
+            format!("/ip4/34.4.210.149/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip6/2600:1900::1/udp/9010/quic-v1/p2p/{peer}"),
+        ] {
+            let ma: Multiaddr = allowed.parse().unwrap();
+            assert!(
+                !policy.should_block_dial(&ma, now),
+                "expected global {allowed} to be allowed in Open mode"
+            );
+        }
+
+        // Loopback, RFC 1918, CGNAT, and IPv6 ULA are allowed when allow_local_network is enabled,
+        // while unspecified/link-local/bare remain blocked.
         policy.set_allow_local_network(true);
-        let v4_lo: Multiaddr = format!("/ip4/127.0.0.1/udp/9010/quic-v1/p2p/{peer}")
-            .parse()
-            .unwrap();
-        let v6_lo: Multiaddr = format!("/ip6/::1/udp/9010/quic-v1/p2p/{peer}")
-            .parse()
-            .unwrap();
+        for local_allowed in [
+            format!("/ip4/127.0.0.1/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip6/::1/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip4/10.10.0.2/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip4/172.16.0.5/tcp/9010/p2p/{peer}"),
+            format!("/ip4/192.168.1.42/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip4/100.64.12.34/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip6/fc00::1/udp/9010/quic-v1/p2p/{peer}"),
+            format!("/ip6/fd12:3456:789a::1/tcp/9010/p2p/{peer}"),
+        ] {
+            let ma: Multiaddr = local_allowed.parse().unwrap();
+            assert!(
+                !policy.should_block_dial(&ma, now),
+                "expected {local_allowed} to be allowed when allow_local_network=true"
+            );
+        }
         let bare: Multiaddr = format!("/p2p/{peer}").parse().unwrap();
-        assert!(!policy.should_block_dial(&v4_lo, now));
-        assert!(!policy.should_block_dial(&v6_lo, now));
         assert!(policy.should_block_dial(&bare, now));
     }
 }

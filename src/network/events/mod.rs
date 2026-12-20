@@ -1834,10 +1834,15 @@ mod tests {
             "PUBLIC peer advertised direct address must be cached"
         );
 
-        // 3. Relayed connection + Identify with LAN/circuit addrs must NOT reset CircuitDialBackoff.
+        // 3. Relayed connection + Identify must NOT reset CircuitDialBackoff OR DirectDialBackoff.
         let t0 = std::time::Instant::now();
         let d1 = routes.record_dcutr_failure(private_peer, t0);
         assert!(d1 >= std::time::Duration::from_secs(5 * 60));
+
+        let stale_direct: Multiaddr = "/ip4/50.68.114.30/udp/9010/quic-v1".parse().unwrap();
+        policy.record_direct_dial_failure(Some(private_peer), &stale_direct, t0);
+        policy.record_direct_dial_failure(Some(private_peer), &stale_direct, t0);
+        assert!(policy.is_direct_dial_blocked(Some(&private_peer), Some(&stale_direct), t0));
 
         routes.event(
             &mut swarm,
@@ -1854,6 +1859,14 @@ mod tests {
             },
             |_| true,
         );
+        assert!(
+            policy.is_direct_dial_blocked(
+                Some(&private_peer),
+                Some(&stale_direct),
+                t0 + std::time::Duration::from_secs(10)
+            ),
+            "relayed ConnectionEstablished must NOT clear DirectDialBackoff"
+        );
         routes.event(
             &mut swarm,
             &SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(identify::Event::Received {
@@ -1861,9 +1874,9 @@ mod tests {
                 peer_id: private_peer,
                 info: identify::Info {
                     public_key: private_kp.public(),
-                    protocol_version: "/backdit/1.2.0".into(),
+                    protocol_version: "/backdit/1.3.0".into(),
                     agent_version: "test".into(),
-                    listen_addrs: vec![circuit_addr, lan_addr],
+                    listen_addrs: vec![circuit_addr.clone(), lan_addr],
                     protocols: vec![],
                     observed_addr: "/ip4/127.0.0.1/tcp/9010".parse().unwrap(),
                     signed_peer_record: None,
@@ -1874,6 +1887,46 @@ mod tests {
         assert!(
             policy.is_circuit_blocked(&private_peer, t0 + std::time::Duration::from_secs(10)),
             "relayed connection and LAN-only Identify must NOT clear CircuitDialBackoff"
+        );
+        assert!(
+            policy.is_direct_dial_blocked(
+                Some(&private_peer),
+                Some(&stale_direct),
+                t0 + std::time::Duration::from_secs(10)
+            ),
+            "LAN-only Identify must NOT clear DirectDialBackoff"
+        );
+        // Even if Identify advertises a new global direct address, CircuitDialBackoff must
+        // persist until an actual direct connection establishes (only DirectDialBackoff clears).
+        let new_direct: Multiaddr = "/ip4/198.51.100.77/udp/9010/quic-v1".parse().unwrap();
+        routes.event(
+            &mut swarm,
+            &SwarmEvent::Behaviour(BackditBehaviourEvent::Identify(identify::Event::Received {
+                connection_id: ConnectionId::new_unchecked(13),
+                peer_id: private_peer,
+                info: identify::Info {
+                    public_key: private_kp.public(),
+                    protocol_version: "/backdit/1.3.0".into(),
+                    agent_version: "test".into(),
+                    listen_addrs: vec![circuit_addr, new_direct],
+                    protocols: vec![],
+                    observed_addr: "/ip4/127.0.0.1/tcp/9010".parse().unwrap(),
+                    signed_peer_record: None,
+                },
+            })),
+            |_| true,
+        );
+        assert!(
+            policy.is_circuit_blocked(&private_peer, t0 + std::time::Duration::from_secs(10)),
+            "Identify refresh with new global direct addr must NOT clear CircuitDialBackoff"
+        );
+        assert!(
+            !policy.is_direct_dial_blocked(
+                Some(&private_peer),
+                Some(&stale_direct),
+                t0 + std::time::Duration::from_secs(10)
+            ),
+            "Identify refresh with genuinely new routable direct addr clears DirectDialBackoff"
         );
         let d2 = routes.record_dcutr_failure(private_peer, t0 + d1);
         assert!(
@@ -1919,30 +1972,49 @@ mod tests {
     }
 
     #[test]
-    fn inbound_autonat_probe_clears_direct_backoff_and_tracks_exemption_window() {
+    fn inbound_autonat_probe_grants_temporary_bypass_without_wiping_direct_backoff() {
         let mut h = NatHysteresis::new(NetworkProfile::Desktop, false);
         let peer = PeerId::random();
         let addr: Multiaddr = "/ip4/50.68.114.30/udp/9010/quic-v1".parse().unwrap();
         let t0 = std::time::Instant::now();
 
-        // Engage DirectDialBackoff (2 consecutive failures).
+        // Engage DirectDialBackoff (3 consecutive failures -> tier 2 >= 2m).
         h.dial_policy()
             .record_direct_dial_failure(Some(peer), &addr, t0);
         h.dial_policy()
             .record_direct_dial_failure(Some(peer), &addr, t0);
+        let d2 = h
+            .dial_policy()
+            .record_direct_dial_failure(Some(peer), &addr, t0)
+            .expect("3rd failure must engage 2m tier");
+        assert!(d2 >= std::time::Duration::from_secs(120));
         assert!(
             h.dial_policy()
                 .is_direct_dial_blocked(Some(&peer), Some(&addr), t0)
         );
 
-        // Inbound AutoNAT probe marks peer exempt and clears backoff.
+        // Inbound AutoNAT probe grants a temporary 15s bypass so the dial-back can run,
+        // without permanently erasing DirectDialBackoff.
         h.note_inbound_autonat_probe(peer, t0);
-        h.dial_policy().clear_direct_backoff_peer(&peer);
-        h.dial_policy().clear_direct_backoff_addr(&addr);
+        h.dial_policy()
+            .allow_autonat_probe(peer, std::slice::from_ref(&addr), t0);
         assert!(h.is_recent_inbound_autonat_probe(&peer, t0 + std::time::Duration::from_secs(10)));
         assert!(
-            !h.dial_policy()
-                .is_direct_dial_blocked(Some(&peer), Some(&addr), t0)
+            !h.dial_policy().is_direct_dial_blocked(
+                Some(&peer),
+                Some(&addr),
+                t0 + std::time::Duration::from_secs(5)
+            ),
+            "AutoNAT dial-back must be allowed during the short 15s probe window"
+        );
+        // Once the 15s probe window expires, DirectDialBackoff is STILL intact!
+        assert!(
+            h.dial_policy().is_direct_dial_blocked(
+                Some(&peer),
+                Some(&addr),
+                t0 + std::time::Duration::from_secs(16)
+            ),
+            "DirectDialBackoff must persist after the AutoNAT probe bypass expires"
         );
         assert!(!h.is_recent_inbound_autonat_probe(&peer, t0 + std::time::Duration::from_secs(61)));
     }

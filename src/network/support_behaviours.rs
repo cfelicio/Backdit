@@ -67,16 +67,22 @@ fn addr_matches_listen_port(addr: &Multiaddr, listen_port: u16) -> bool {
 /// candidates from `NewExternalAddrCandidate`. Behind a Cone NAT that remaps the source port
 /// (e.g. `1024`), the translated `:9010` candidate is useless for hole punching, so the raw
 /// NAT-mapped observed address is queued here and re-published to every behaviour.
+///
+/// Because `libp2p-dcutr` retains every `NewExternalAddrCandidate` in an internal 20-entry LRU
+/// without expiring old entries, `push_ephemeral` emits at most **1** ephemeral NAT-mapped UDP
+/// port per observed global IP (and at most 2 distinct IPs total, e.g. IPv4 + IPv6). Cone NATs
+/// report the same port across all peers so 1 per IP is exact; Symmetric NATs randomize ports per
+/// peer and cannot hole-punch to stale ports anyway, so suppressing subsequent ports for the
+/// same IP prevents 5+ port accumulation and multi-port dial storms.
 #[derive(Default)]
 pub struct CandidateInjector {
     queue: VecDeque<Multiaddr>,
-    /// Strictly bounded history of recent ephemeral NAT-mapped UDP endpoints (max 2) so
-    /// Identify exchanges do not re-emit or accumulate unbounded ephemeral NAT ports.
-    recent_ephemeral: VecDeque<Multiaddr>,
+    /// Emitted ephemeral NAT-mapped UDP endpoint per global IP (max 1 per IP, max 2 IPs total).
+    ephemeral_by_ip: VecDeque<(std::net::IpAddr, Multiaddr)>,
     waker: Option<Waker>,
 }
 
-const MAX_EPHEMERAL_CANDIDATES: usize = 2;
+const MAX_EPHEMERAL_IPS: usize = 2;
 
 impl CandidateInjector {
     pub fn push(&mut self, addr: Multiaddr) {
@@ -93,19 +99,30 @@ impl CandidateInjector {
         }
     }
 
-    /// Queues an ephemeral NAT-mapped UDP endpoint for DCUtR hole-punching, strictly bounded to
-    /// the latest 2 distinct endpoints so stale NAT ports never accumulate.
+    /// Queues an ephemeral NAT-mapped UDP endpoint for DCUtR hole-punching, emitting at most
+    /// **1** ephemeral port per observed global IP (and at most 2 distinct IPs total) so
+    /// Symmetric/port-randomizing NATs never accumulate 5+ stale UDP ports in `libp2p-dcutr`.
     pub fn push_ephemeral(&mut self, addr: Multiaddr) {
+        let Some(ip) = super::address_hygiene::extract_global_ip(&addr) else {
+            return;
+        };
         if !is_direct_routable_external_addr(&addr) {
             return;
         }
-        if self.recent_ephemeral.contains(&addr) {
+        if self
+            .ephemeral_by_ip
+            .iter()
+            .any(|(existing_ip, _)| *existing_ip == ip)
+        {
+            // Already emitted an ephemeral port for this IP: either duplicate (Cone NAT) or a
+            // different per-peer port (Symmetric NAT, where accumulating more ports only amplifies
+            // unreachable dials).
             return;
         }
-        if self.recent_ephemeral.len() >= MAX_EPHEMERAL_CANDIDATES {
-            self.recent_ephemeral.pop_front();
+        if self.ephemeral_by_ip.len() >= MAX_EPHEMERAL_IPS {
+            self.ephemeral_by_ip.pop_front();
         }
-        self.recent_ephemeral.push_back(addr.clone());
+        self.ephemeral_by_ip.push_back((ip, addr.clone()));
         self.push(addr);
     }
 }
@@ -1313,18 +1330,24 @@ mod tests {
         assert!(!filtered.allows_external_candidate(&ephemeral_1024));
         assert!(!filtered.allows_external_candidate(&ephemeral_52914));
 
-        // CandidateInjector bounds ephemeral NAT ports to the latest 2 distinct endpoints.
+        // CandidateInjector emits at most 1 ephemeral NAT UDP port per global IP (preventing
+        // Symmetric NAT port accumulation in libp2p-dcutr's 20-entry LRU) and at most 2 IPs total.
         let mut injector = CandidateInjector::default();
-        let e1: Multiaddr = "/ip4/34.4.210.149/udp/1024/quic-v1".parse().unwrap();
-        let e2: Multiaddr = "/ip4/34.4.210.149/udp/1025/quic-v1".parse().unwrap();
-        let e3: Multiaddr = "/ip4/34.4.210.149/udp/52914/quic-v1".parse().unwrap();
+        let e1: Multiaddr = "/ip4/50.68.114.30/udp/40640/quic-v1".parse().unwrap();
+        let e2: Multiaddr = "/ip4/50.68.114.30/udp/35811/quic-v1".parse().unwrap();
+        let e3: Multiaddr = "/ip4/50.68.114.30/udp/12190/quic-v1".parse().unwrap();
+        let e4: Multiaddr = "/ip4/50.68.114.30/udp/61687/quic-v1".parse().unwrap();
+        let e_v6: Multiaddr = "/ip6/2001:db8::42/udp/52914/quic-v1".parse().unwrap();
         injector.push_ephemeral(e1.clone());
-        injector.push_ephemeral(e1); // duplicate ignored
-        injector.push_ephemeral(e2.clone());
-        injector.push_ephemeral(e3.clone());
-        assert_eq!(injector.recent_ephemeral.len(), 2);
-        assert_eq!(injector.recent_ephemeral[0], e2);
-        assert_eq!(injector.recent_ephemeral[1], e3);
+        injector.push_ephemeral(e1.clone()); // duplicate ignored
+        injector.push_ephemeral(e2); // same IP, different port -> suppressed (Symmetric NAT)
+        injector.push_ephemeral(e3); // same IP, different port -> suppressed (Symmetric NAT)
+        injector.push_ephemeral(e4); // same IP, different port -> suppressed (Symmetric NAT)
+        injector.push_ephemeral(e_v6.clone()); // distinct IPv6 -> allowed (1 per IP)
+        assert_eq!(injector.ephemeral_by_ip.len(), 2);
+        assert_eq!(injector.queue.len(), 2);
+        assert_eq!(injector.queue[0], e1);
+        assert_eq!(injector.queue[1], e_v6);
     }
 
     #[test]

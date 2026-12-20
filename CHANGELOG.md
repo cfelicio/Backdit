@@ -4,6 +4,20 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.22] - 2026-12-19
+
+### Compatibility
+- **Strictly non-breaking patch release:** `/backdit/1.3.0`, `/backdit/placement-stream/1.3.0`, `METADATA_SCHEMA_VERSION = 5`, and the `261`-byte `RecoveryCapsuleHeader` are unchanged. Nodes upgrading from `v0.1.21` do **not** need to wipe `metadata.redb` or hosted capsules.
+
+### Fixed
+- **Headless CLI cold-restore `<data_dir>/account.id` marker & explicit `InitError` reporting (`src/cli/recovery_cmd.rs`, `src/init.rs`, `#12`):** `backdit recovery restore` now atomically writes the 64-byte hex `<data_dir>/account.id` ownership marker (via shared `write_storage_account_marker`) alongside `metadata.redb` so `backdit daemon` boots cleanly with zero manual file copies; replaced the blanket `#[from] std::io::Error` on `InitError::DirectoryCreation` with explicit `InitError::Io { path, source }` mapping so missing or unreadable `account.id` markers report the exact file path and OS error instead of `"Failed to create directory"`.
+- **Private/RFC 1918, CGNAT, and IPv6 ULA filtering in `DialPolicy` Open mode (`src/network/relay_addr.rs`, `#13`):** Updated `DialPolicy::should_block_dial` to block all `!is_global_unicast_ip(ip)` addresses (RFC 1918 `10/8`, `172.16/12`, `192.168/16`, CGNAT `100.64/10`, and IPv6 ULA `fc00::/7`, in addition to loopback, unspecified, link-local, multicast, and broadcast) when `!allow_local_network`, preventing cross-region VPC IPv4 dial timeouts (including on IPv6-only nodes) while preserving private/LAN/loopback dialing when `allow_local_network = true`.
+- **Ephemeral NAT UDP port accumulation & direct/circuit dial backoff persistence (`src/network/support_behaviours.rs`, `src/network/relay_addr.rs`, `src/network/placement_routes/mod.rs`, `src/network/events/handlers.rs`, `#14`):**
+  - Bounded `CandidateInjector::push_ephemeral` to emit at most **1** ephemeral NAT-mapped UDP port per observed global IP (max `2` distinct IPs total) so Symmetric/port-randomizing NATs never accumulate 5+ stale UDP ports inside `libp2p-dcutr`'s 20-entry LRU.
+  - Restricted `DirectDialBackoff` clearing on `ConnectionEstablished` strictly to direct (`!is_relayed`) connections so inbound/outbound `/p2p-circuit` chatter never wipes direct-dial backoff for unreachable NAT peers; kept `CircuitDialBackoff` intact across `Identify` refreshes (clearing only `DirectDialBackoff` on newly advertised routable global direct addresses, and clearing `CircuitDialBackoff` only once a direct connection actually establishes).
+  - Replaced permanent `DirectDialBackoff` clearing on inbound AutoNAT v1 `InboundProbeEvent::Request` with a short-lived (`15s`) per-peer/per-address AutoNAT probe bypass (`DialPolicy::allow_autonat_probe`, cleared immediately on probe error) so newly port-forwarded peers are still verified while unreachable NAT peers probing every ~80–100s retain their escalated `DirectDialBackoff`.
+- **Sentinel risk-audit PeerId formatting (`src/sentinel/audits.rs`, `#15`):** Formatted `peer_id` as base58 `PeerId` (falling back to hex only if `PeerId::from_bytes` fails) in the `"Risk-based audit"` debug log line to match the rest of Sentinel logging.
+
 ## [0.1.21] - 2026-12-13
 
 ### Breaking (Pre-Launch Alpha Wire Protocol Update — `/backdit/1.3.0`)

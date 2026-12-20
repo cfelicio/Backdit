@@ -37,7 +37,10 @@ fn absolutize_path(path: PathBuf) -> Result<PathBuf, InitError> {
         return Ok(path);
     }
 
-    let cwd = std::env::current_dir()?;
+    let cwd = std::env::current_dir().map_err(|source| InitError::Io {
+        path: PathBuf::from("."),
+        source,
+    })?;
     Ok(cwd.join(path))
 }
 
@@ -112,13 +115,23 @@ async fn prepare_layout(
     };
 
     // Create directories
-    tokio::fs::create_dir_all(&data_dir).await?;
-    tokio::fs::create_dir_all(&chunks_dir).await?;
+    tokio::fs::create_dir_all(&data_dir)
+        .await
+        .map_err(InitError::DirectoryCreation)?;
+    tokio::fs::create_dir_all(&chunks_dir)
+        .await
+        .map_err(InitError::DirectoryCreation)?;
 
     // Canonicalize after creation so the paths persisted to config are stable.
     // (Also normalizes Windows drive casing / symlinks.)
-    let data_dir = std::fs::canonicalize(&data_dir)?;
-    let chunks_dir = std::fs::canonicalize(&chunks_dir)?;
+    let data_dir = std::fs::canonicalize(&data_dir).map_err(|source| InitError::Io {
+        path: data_dir.clone(),
+        source,
+    })?;
+    let chunks_dir = std::fs::canonicalize(&chunks_dir).map_err(|source| InitError::Io {
+        path: chunks_dir.clone(),
+        source,
+    })?;
 
     if data_dir == chunks_dir || data_dir.starts_with(&chunks_dir) {
         return Err(InitError::Validation(
@@ -143,7 +156,14 @@ pub enum InitError {
     Validation(String),
 
     #[error("Failed to create directory: {0}")]
-    DirectoryCreation(#[from] std::io::Error),
+    DirectoryCreation(#[source] std::io::Error),
+
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 
     #[error("Identity error: {0}")]
     Identity(#[from] IdentityError),
@@ -278,13 +298,18 @@ async fn initialize_with_mnemonic_in(
             "Quota and port must be nonzero".into(),
         ));
     }
-    std::fs::create_dir_all(&config_dir)?;
+    std::fs::create_dir_all(&config_dir).map_err(InitError::DirectoryCreation)?;
+    let lock_path = config_dir.join("initialization.lock");
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(config_dir.join("initialization.lock"))?;
+        .open(&lock_path)
+        .map_err(|source| InitError::Io {
+            path: lock_path,
+            source,
+        })?;
     lock.try_lock_exclusive()
         .map_err(|_| InitError::AlreadyInitialized)?;
     let config_path = config_dir.join("config.toml");
@@ -305,12 +330,17 @@ async fn initialize_with_mnemonic_in(
     let canonical_config_dir =
         std::fs::canonicalize(&config_dir).unwrap_or_else(|_| config_dir.clone());
     let _data_lock = if layout.data_dir != canonical_config_dir {
+        let data_lock_path = layout.data_dir.join("initialization.lock");
         let data_lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(layout.data_dir.join("initialization.lock"))?;
+            .open(&data_lock_path)
+            .map_err(|source| InitError::Io {
+                path: data_lock_path,
+                source,
+            })?;
         data_lock
             .try_lock_exclusive()
             .map_err(|_| InitError::AlreadyInitialized)?;
@@ -367,20 +397,30 @@ async fn initialize_with_mnemonic_in(
     let account_id = bundle.account().account_id().to_string();
     // Main credential is durable before setup completes. Setup never rotates it;
     // the native proxy switches from the one-use token to this existing value.
-    crate::api::ApiToken::load_or_create_at(&config_dir.join("api_token"))?;
+    let api_token_path = config_dir.join("api_token");
+    crate::api::ApiToken::load_or_create_at(&api_token_path).map_err(|source| InitError::Io {
+        path: api_token_path,
+        source,
+    })?;
     let recovery_marker = layout.data_dir.join(".needs_cloud_header_sync");
-    let account_marker = layout.data_dir.join("account.id");
     if recovered {
-        crate::common::fs::atomic_write(&recovery_marker, b"", None)?;
+        crate::common::fs::atomic_write(&recovery_marker, b"", None).map_err(|source| {
+            InitError::Io {
+                path: recovery_marker.clone(),
+                source,
+            }
+        })?;
     }
-    if let Err(error) =
-        crate::common::fs::atomic_write(&account_marker, account_id.as_bytes(), None)
-    {
-        if recovered {
-            let _ = std::fs::remove_file(&recovery_marker);
-        }
-        return Err(error.into());
-    }
+    let account_marker =
+        match write_storage_account_marker(&layout.data_dir, bundle.account().account_id()) {
+            Ok(path) => path,
+            Err(error) => {
+                if recovered {
+                    let _ = std::fs::remove_file(&recovery_marker);
+                }
+                return Err(error);
+            }
+        };
     let commit = bundle
         .save(&bundle_path)
         .map_err(InitError::from)
@@ -443,18 +483,51 @@ pub(crate) async fn recover_node_in(
     })
 }
 
+/// Atomically write the 64-byte hex `<data_dir>/account.id` ownership marker.
+///
+/// Shared by node initialization and `backdit recovery restore` so both produce
+/// identical format and permissions.
+pub fn write_storage_account_marker(
+    data_dir: &Path,
+    account_id: crate::account::AccountId,
+) -> Result<PathBuf, InitError> {
+    let marker = data_dir.join("account.id");
+    let account_hex = account_id.to_string();
+    crate::common::fs::atomic_write(&marker, account_hex.as_bytes(), None).map_err(|source| {
+        InitError::Io {
+            path: marker.clone(),
+            source,
+        }
+    })?;
+    Ok(marker)
+}
+
 /// Refuse to open persisted storage with another account's encryption roots.
 pub fn validate_storage_account(
     config: &BackditConfig,
     bundle: &IdentityBundle,
 ) -> Result<(), InitError> {
     let marker = config.storage.data_dir.join("account.id");
-    if std::fs::metadata(&marker)?.len() != 64
-        || std::fs::read_to_string(marker)? != bundle.account().account_id().to_string()
-    {
-        return Err(InitError::Validation(
-            "Storage belongs to a different account or is not initialized cleanly".into(),
-        ));
+    let metadata = std::fs::metadata(&marker).map_err(|source| InitError::Io {
+        path: marker.clone(),
+        source,
+    })?;
+    if metadata.len() != 64 {
+        return Err(InitError::Validation(format!(
+            "Storage account marker at {} has invalid length {} (expected 64); storage is not initialized cleanly",
+            marker.display(),
+            metadata.len()
+        )));
+    }
+    let actual = std::fs::read_to_string(&marker).map_err(|source| InitError::Io {
+        path: marker.clone(),
+        source,
+    })?;
+    if actual != bundle.account().account_id().to_string() {
+        return Err(InitError::Validation(format!(
+            "Storage at {} belongs to a different account or is not initialized cleanly",
+            marker.display()
+        )));
     }
     Ok(())
 }
@@ -714,5 +787,40 @@ mod tests {
         .expect("recover should succeed when config_dir == data_dir");
         assert!(recover_root.join("config.toml").exists());
         assert!(recover_root.join("identity.bundle").exists());
+    }
+
+    #[tokio::test]
+    async fn validate_storage_account_reports_missing_marker_with_exact_path() {
+        let temp = TempDir::new().unwrap();
+        let data_dir = temp.path().join("data");
+        let config_dir = temp.path().join("config");
+        initialize_node_in(
+            InitParams {
+                data_dir: data_dir.clone(),
+                chunks_dir: None,
+                quota_gb: 10,
+                port: 9010,
+                bootnodes: Vec::new(),
+            },
+            config_dir.clone(),
+        )
+        .await
+        .unwrap();
+
+        let config = BackditConfig::load_from(&config_dir.join("config.toml")).unwrap();
+        let bundle = IdentityBundle::load(&config_dir.join("identity.bundle")).unwrap();
+        let marker = config.storage.data_dir.join("account.id");
+        std::fs::remove_file(&marker).unwrap();
+
+        let err = validate_runtime_identity(&config, &bundle).unwrap_err();
+        assert!(
+            matches!(&err, InitError::Io { path, source } if *path == marker && source.kind() == std::io::ErrorKind::NotFound),
+            "expected InitError::Io with exact account.id path, got: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("account.id") && !msg.contains("Failed to create directory"),
+            "error message should name account.id and not misreport DirectoryCreation: {msg}"
+        );
     }
 }
