@@ -107,6 +107,15 @@ secrets/
 chunks/
 shards/
 
+# Portable / Docker Compose runtime state & secrets
+# (do not blanket-ignore /data/ because data/ip2asn.bin.zst is tracked)
+/backdit-data/
+/config/
+/config.toml
+recovery_words.txt
+api_token
+init_token
+
 # Test data
 test_data/
 testdata/
