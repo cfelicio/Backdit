@@ -65,6 +65,8 @@ jobs:
         env:
           BACKDIT_CONFIG_DIR: ${{ runner.temp }}/backdit-ci-config
           BACKDIT_DATA_DIR: ${{ runner.temp }}/backdit-ci-data
+      - name: Run vendored libp2p-stream tests
+        run: cargo test --manifest-path vendor/libp2p-stream/Cargo.toml --locked
       - run: cargo build --release --locked
       - name: Run isolated embedded Web UI smoke test
         run: node scripts/web-smoke.mjs ./target/release/backdit
