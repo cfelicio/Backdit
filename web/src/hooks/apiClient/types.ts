@@ -79,7 +79,7 @@ export interface StatusResponse {
     weakest_chunk_shards?: number;
 
     /** Issue #44: Survival state for UI display */
-    survival_state?: 'healthy' | 'degraded' | 'critical' | 'online_only' | 'unknown';
+    survival_state?: 'healthy' | 'degraded' | 'critical' | 'unknown';
     durability?: DurabilitySummary;
 
     /** Issue #4: Hosting contribution (from hosted shard metadata) */
@@ -326,6 +326,7 @@ export interface InitResponse {
     success: boolean;
     mnemonic: string[];
     peer_id: string;
+    account_id?: string;
     api_token?: string;
     message: string;
 }
@@ -342,6 +343,7 @@ export interface RecoverRequest {
 export interface RecoverResponse {
     success: boolean;
     peer_id: string;
+    account_id?: string;
     api_token?: string;
     message: string;
 }
@@ -388,10 +390,8 @@ export interface ListPeersParams {
     filter?: string;
 }
 
-export interface BanPeerRequest {
-    mode?: string;
-    delete_shards?: boolean;
-}
+/** Empty payload; device bans always retain hosted account data. */
+export type BanPeerRequest = Record<string, never>;
 
 export interface BanPeerResponse {
     success: boolean;
@@ -575,6 +575,8 @@ export interface UpdateConfigRequest {
     banned_peers?: string[];
     build_hash_policy?: BuildHashPolicy;
     trusted_build_hashes?: string[];
+    attestation_quorum?: number;
+    attestation_window_secs?: number;
     network_mode?: NetworkMode;
     allow_degraded_backups?: boolean;
     allow_degraded_open_mesh?: boolean;

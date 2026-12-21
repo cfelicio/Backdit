@@ -470,7 +470,7 @@ pub async fn list_my_data_hosts(
 /// - disconnect them if connected
 /// - remove them from the config friends list
 /// - add them to the config banned_peers list
-/// - purge shards we are hosting for them from disk and metadata
+/// - retain hosted account data (device ban is not account deletion)
 pub async fn ban_peer(
     State(state): State<Arc<ApiState>>,
     Path(peer_id_str): Path<String>,

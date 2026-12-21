@@ -181,9 +181,7 @@ export function Nodes() {
         setBanActionNotice(null);
         setBanInFlightPeerId(peerId);
         try {
-            const res = await api.banHostedPeer(peerId, {
-                delete_shards: true,
-            });
+            const res = await api.banHostedPeer(peerId);
             if (res?.message) {
                 setBanActionNotice(res.message);
             }

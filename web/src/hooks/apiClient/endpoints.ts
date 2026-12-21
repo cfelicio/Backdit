@@ -62,7 +62,7 @@ export const api = {
         return apiFetch(`/files${queryString ? `?${queryString}` : ''}`);
     },
 
-    getFile: (id: string): Promise<FileInfo> => apiFetch(`/files/${id}`),
+    getFile: (id: string): Promise<FileInfo> => apiFetch(`/files/${encodeURIComponent(id)}`),
 
     uploadLocal: (request: LocalUploadRequest): Promise<LocalUploadResponse> =>
         apiFetch('/files/upload-local', {
@@ -77,20 +77,29 @@ export const api = {
         }),
 
     deleteFile: async (id: string): Promise<{ status: string; file_id: string }> =>
-        apiFetch(`/files/${id}`, { method: 'DELETE' }, LONG_TIMEOUT_MS),
+        apiFetch(`/files/${encodeURIComponent(id)}`, { method: 'DELETE' }, LONG_TIMEOUT_MS),
 
     auditFile: (id: string): Promise<AuditFileResult> =>
-        apiFetch(`/files/${id}/audit`, { method: 'POST' }, LONG_TIMEOUT_MS),
+        apiFetch(`/files/${encodeURIComponent(id)}/audit`, { method: 'POST' }, LONG_TIMEOUT_MS),
 
     repairFile: (id: string): Promise<RepairFileResult> =>
-        apiFetch(`/files/${id}/repair`, { method: 'POST' }, LONG_TIMEOUT_MS),
+        apiFetch(`/files/${encodeURIComponent(id)}/repair`, { method: 'POST' }, LONG_TIMEOUT_MS),
 
     publishRecovery: (): Promise<PublishRecoveryResponse> =>
         apiFetch('/recovery/publish', { method: 'POST' }, LONG_TIMEOUT_MS),
 
     getLedgers: (): Promise<BilateralAccountLedger[]> => apiFetch('/ledgers'),
 
-    updateQuota: async (quotaGB: number): Promise<{ success: boolean; message: string; quota_gb: number }> =>
+    updateQuota: async (
+        quotaGB: number
+    ): Promise<{
+        success: boolean;
+        message: string;
+        quota_gb: number;
+        restart_required?: boolean;
+        pending_fields?: string[];
+        revision?: number;
+    }> =>
         apiFetch('/config/quota', {
             method: 'POST',
             body: JSON.stringify({ quota_gb: quotaGB }),
@@ -155,15 +164,15 @@ export const api = {
     getTransfers: <T>(): Promise<T> => apiFetch('/transfers'),
 
     resumeTransfer: (id: string): Promise<UploadResponse & { file_ids: string[] }> =>
-        apiFetch(`/transfers/${id}/resume`, { method: 'POST' }, Infinity),
+        apiFetch(`/transfers/${encodeURIComponent(id)}/resume`, { method: 'POST' }, Infinity),
 
     deleteTransfer: (id: string): Promise<{ success: boolean; message: string }> =>
-        apiFetch(`/transfers/${id}`, { method: 'DELETE' }),
+        apiFetch(`/transfers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
     getHostedPeers: <T>(params?: ListPeersParams): Promise<T> =>
         apiFetch(`/peers/hosting${buildPeerQuery(params)}`),
 
-    banHostedPeer: (peerId: string, request: BanPeerRequest): Promise<BanPeerResponse> =>
+    banHostedPeer: (peerId: string, request: BanPeerRequest = {}): Promise<BanPeerResponse> =>
         apiFetch(`/peers/hosting/${encodeURIComponent(peerId)}/ban`, {
             method: 'POST',
             body: JSON.stringify(request),

@@ -358,16 +358,10 @@ pub struct ListPeersQuery {
     pub filter: Option<String>,
 }
 
-/// Manual ban controls for a peer.
-#[derive(Debug, Deserialize)]
-pub struct BanPeerRequest {
-    /// "soft" or "hard".
-    #[serde(default)]
-    pub mode: String,
-    /// If true, immediately delete all hosted shard files and metadata we attribute to this peer.
-    #[serde(default)]
-    pub delete_shards: bool,
-}
+/// Manual ban request payload for a peer (device ban retains hosted account data).
+/// Extra legacy JSON keys (such as `mode` or `delete_shards`) are harmlessly ignored.
+#[derive(Debug, Default, Deserialize)]
+pub struct BanPeerRequest {}
 
 /// Response for manual peer ban action.
 #[derive(Debug, Serialize)]

@@ -164,7 +164,7 @@ export function UploadZone({ onUploadComplete }: UploadZoneProps) {
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    {item.status === 'paused' && (
+                    {item.status === 'paused' && item.has_retained_source && (
                       <button
                         type="button"
                         onClick={() => void handleResumeUpload(item.id)}
@@ -173,6 +173,9 @@ export function UploadZone({ onUploadComplete }: UploadZoneProps) {
                       >
                         {resumingIds.has(item.id) ? 'Resuming…' : 'Resume'}
                       </button>
+                    )}
+                    {item.status === 'paused' && !item.has_retained_source && (
+                      <span className="text-[11px] text-[var(--text-muted)]">Source unavailable</span>
                     )}
                     {(item.status === 'paused' || item.status === 'in_progress') && (
                       <button
