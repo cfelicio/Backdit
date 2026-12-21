@@ -33,11 +33,8 @@ mod peer_ops;
 mod placement;
 mod profile;
 mod reliable_peers;
-#[allow(dead_code)]
 mod repair_ops;
-#[allow(dead_code)]
 pub(crate) mod repair_plans;
-#[allow(dead_code)]
 pub(crate) mod repair_policy;
 pub(crate) mod repair_records;
 pub(crate) mod summary_counters;
