@@ -28,6 +28,20 @@ interface StartupDiagnosticsProps {
   onNeedsAuth?: (reason?: string) => void;
 }
 
+const inFlightLaunchExchanges = new Map<string, Promise<void>>();
+
+function exchangeLaunchCodeOnce(code: string): Promise<void> {
+  const existing = inFlightLaunchExchanges.get(code);
+  if (existing) return existing;
+  const promise = exchangeLaunchCode(code)
+    .then(() => undefined)
+    .finally(() => {
+      inFlightLaunchExchanges.delete(code);
+    });
+  inFlightLaunchExchanges.set(code, promise);
+  return promise;
+}
+
 export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsProps) {
   const [currentStage, setCurrentStage] = useState<DiagnosticStage>('token');
   const [stageStatus, setStageStatus] = useState<
@@ -39,20 +53,27 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
   const [attempt, setAttempt] = useState(1);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const activeLaunchCodeRef = useRef<string | null>(null);
 
   const maxAttempts = 12;
 
   const runStartupSequence = useCallback(async () => {
     setFatalError(null);
 
-    const launchCode = extractLaunchCodeFromHash(window.location.hash);
+    const launchCode =
+      extractLaunchCodeFromHash(window.location.hash) ?? activeLaunchCodeRef.current;
     if (launchCode) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      activeLaunchCodeRef.current = launchCode;
+      if (window.location.hash) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
       setCurrentStage('token');
       setStageStatus((prev) => ({ ...prev, token: 'running' }));
       try {
-        await exchangeLaunchCode(launchCode);
+        await exchangeLaunchCodeOnce(launchCode);
+        activeLaunchCodeRef.current = null;
       } catch (err) {
+        activeLaunchCodeRef.current = null;
         if (!mountedRef.current) return;
         const norm = normalizeApiError(err);
         setStageStatus((prev) => ({ ...prev, token: 'failed' }));

@@ -40,7 +40,7 @@ export function Dashboard() {
     );
   }
 
-  if (error) {
+  if (error && !status) {
     return (
       <div className="card p-8 text-center space-y-3">
         <div className="text-4xl text-[var(--accent-warning)]">⚠</div>
@@ -141,9 +141,22 @@ export function Dashboard() {
     </Link>
   ) : null;
 
+  const staleBanner = error ? (
+    <div
+      role="alert"
+      className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg border border-[var(--accent-warning)]/35 bg-[var(--accent-warning)]/10 text-xs text-[var(--accent-warning)]"
+    >
+      <span>Status refresh failed (showing last known data): {error}</span>
+      <button type="button" onClick={() => void refetch()} className="btn btn-secondary px-2.5 py-1 text-xs shrink-0">
+        Retry
+      </button>
+    </div>
+  ) : null;
+
   if (!advancedMode) {
     return (
       <div className="space-y-6">
+        {staleBanner}
         {/* Simple Mode Header */}
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
@@ -328,6 +341,7 @@ export function Dashboard() {
 
   return (
     <div className="space-y-6">
+      {staleBanner}
       {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
