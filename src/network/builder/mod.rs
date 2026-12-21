@@ -217,13 +217,7 @@ pub async fn start_placement_network_runtime(
         Some(host.clone()),
     ));
     let handle = NetworkHandle { cmd_tx };
-    {
-        let host = host.clone();
-        let handle = handle.clone();
-        tokio::spawn(async move {
-            host.set_network_handle(handle).await;
-        });
-    }
+    host.set_network_handle(handle.clone()).await;
     Ok(NetworkRuntime {
         handle,
         host: Some(host),

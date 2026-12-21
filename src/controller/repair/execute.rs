@@ -1160,8 +1160,14 @@ impl Controller {
                     for orig in &r.original {
                         let orig_id = orig.id;
                         let this = self.clone();
-                        tokio::spawn(async move {
-                            let _ = this.delete_placement(orig_id).await;
+                        self.workers.spawn(async move {
+                            if let Err(err) = this.delete_placement(orig_id).await {
+                                tracing::warn!(
+                                    placement = %orig_id,
+                                    error = %err,
+                                    "Failed deleting superseded placement after repair"
+                                );
+                            }
                         });
                     }
                 }
