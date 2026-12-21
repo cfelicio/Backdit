@@ -394,7 +394,14 @@ impl GarbageCollector {
                             .hosted_store
                             .delete_for_owner(id, record.receipt.owner_account_id)
                             .await;
-                        let _ = self.hosted_store.confirm_absent_durable(id).await;
+                        if let Err(err) = self.hosted_store.confirm_absent_durable(id).await {
+                            warn!(
+                                placement = %id,
+                                error = %err,
+                                "GC leaving Prepared placement unfinished because object absence was not confirmed"
+                            );
+                            continue;
+                        }
                         self.db.delete_hosted_placement_record(id)?;
                         cleaned += 1;
                     }
@@ -406,7 +413,14 @@ impl GarbageCollector {
                         .hosted_store
                         .delete_for_owner(id, record.receipt.owner_account_id)
                         .await;
-                    let _ = self.hosted_store.confirm_absent_durable(id).await;
+                    if let Err(err) = self.hosted_store.confirm_absent_durable(id).await {
+                        warn!(
+                            placement = %id,
+                            error = %err,
+                            "GC leaving DeletePending placement unfinished because object absence was not confirmed"
+                        );
+                        continue;
+                    }
                     self.db.finish_hosted_delete(&record)?;
                     cleaned += 1;
                 }

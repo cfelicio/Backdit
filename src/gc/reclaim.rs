@@ -23,6 +23,33 @@ pub const FLAKY_PARTNER_MIN_PROBES: u8 = 5;
 pub const SURPLUS_DAILY_TRIM_BPS: u64 = 200;
 
 impl GarbageCollector {
+    /// Persist delete intent, remove the hosted file, and finalize metadata as `Evicted`
+    /// only after durable absence is confirmed on disk. Returns `Ok(None)` when the record
+    /// is missing/ineligible or disk deletion failed (leaving `DeletePending` for retry).
+    async fn try_evict_hosted_placement(
+        &self,
+        id: crate::metadata::PlacementId,
+        owner: crate::account::AccountId,
+        now: u64,
+    ) -> Result<Option<crate::metadata::HostedPlacementRecord>, GcError> {
+        let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
+            return Ok(None);
+        };
+        if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
+            warn!(placement = %id, error = %err, "GC delete_for_owner failed");
+        }
+        if let Err(err) = self.hosted_store.confirm_absent_durable(id).await {
+            warn!(
+                placement = %id,
+                error = %err,
+                "GC leaving DeletePending unfinished because object absence was not confirmed"
+            );
+            return Ok(None);
+        }
+        let evicted = self.db.finish_hosted_eviction(&pending, now)?;
+        Ok(Some(evicted))
+    }
+
     /// Unconditional cryptographic-ban eviction: immediately evicts hosted shards owned by
     /// cryptographically banned peers (`SoftBan` / `HardBan`), independent of starter-pool
     /// fullness, and marks their bilateral ledger `evicted_for_non_recip = true`.
@@ -55,14 +82,13 @@ impl GarbageCollector {
                 continue;
             }
             let id = record.receipt.placement_id;
-            let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
+            if self
+                .try_evict_hosted_placement(id, owner, now)
+                .await?
+                .is_none()
+            {
                 continue;
-            };
-            if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
-                warn!(placement = %id, error = %err, "GC delete_for_owner failed");
             }
-            let _ = self.hosted_store.confirm_absent_durable(id).await;
-            self.db.finish_hosted_eviction(&pending, now)?;
             reclaimed_shards += 1;
             evicted_owners.insert(owner);
         }
@@ -171,22 +197,17 @@ impl GarbageCollector {
         for (stored_at, record) in tier2_candidates {
             let id = record.receipt.placement_id;
             let owner = record.receipt.owner_account_id;
-            let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
+            let Some(evicted) = self.try_evict_hosted_placement(id, owner, now).await? else {
                 continue;
             };
-            if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
-                warn!(placement = %id, error = %err, "GC delete_for_owner failed");
-            }
-            let _ = self.hosted_store.confirm_absent_durable(id).await;
-            self.db.finish_hosted_eviction(&pending, now)?;
 
             reclaimed_shards += 1;
-            reclaimed_bytes = reclaimed_bytes.saturating_add(pending.receipt.sealed_size);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(evicted.receipt.sealed_size);
             reclaimed_owners.insert(owner);
             info!(
                 owner = %owner,
                 placement_id = %id,
-                sealed_size = pending.receipt.sealed_size,
+                sealed_size = evicted.receipt.sealed_size,
                 age_days = now.saturating_sub(stored_at) / SECONDS_PER_DAY,
                 "Unconditionally expired 60d zero-reciprocity starter placement"
             );
@@ -200,22 +221,17 @@ impl GarbageCollector {
                 }
                 let id = record.receipt.placement_id;
                 let owner = record.receipt.owner_account_id;
-                let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
+                let Some(evicted) = self.try_evict_hosted_placement(id, owner, now).await? else {
                     continue;
                 };
-                if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
-                    warn!(placement = %id, error = %err, "GC delete_for_owner failed");
-                }
-                let _ = self.hosted_store.confirm_absent_durable(id).await;
-                self.db.finish_hosted_eviction(&pending, now)?;
 
                 reclaimed_shards += 1;
-                reclaimed_bytes = reclaimed_bytes.saturating_add(pending.receipt.sealed_size);
+                reclaimed_bytes = reclaimed_bytes.saturating_add(evicted.receipt.sealed_size);
                 reclaimed_owners.insert(owner);
                 info!(
                     owner = %owner,
                     placement_id = %id,
-                    sealed_size = pending.receipt.sealed_size,
+                    sealed_size = evicted.receipt.sealed_size,
                     age_days = now.saturating_sub(stored_at) / SECONDS_PER_DAY,
                     "Reclaimed zero-reciprocity debtor placement after 30d without progress"
                 );
@@ -383,17 +399,12 @@ impl GarbageCollector {
                 }
                 let id = record.receipt.placement_id;
                 let owner = record.receipt.owner_account_id;
-                let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
+                let Some(evicted) = self.try_evict_hosted_placement(id, owner, now).await? else {
                     continue;
                 };
-                if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
-                    warn!(placement = %id, error = %err, "GC delete_for_owner failed");
-                }
-                let _ = self.hosted_store.confirm_absent_durable(id).await;
-                self.db.finish_hosted_eviction(&pending, now)?;
 
-                remaining_hosted = remaining_hosted.saturating_sub(pending.receipt.sealed_size);
-                trimmed_bytes = trimmed_bytes.saturating_add(pending.receipt.sealed_size);
+                remaining_hosted = remaining_hosted.saturating_sub(evicted.receipt.sealed_size);
+                trimmed_bytes = trimmed_bytes.saturating_add(evicted.receipt.sealed_size);
                 trimmed_shards += 1;
                 evicted_total += 1;
             }
@@ -526,34 +537,29 @@ impl GarbageCollector {
         let mut reclaimed_bytes = 0u64;
         let mut reclaimed_owners = std::collections::HashSet::new();
 
+        let disk_ceil_bytes = needed_disk_bytes.saturating_mul(2);
         for (owner_last_activity, record) in candidates {
             let current_usage = self.hosted_store.usage().await?;
             let quota_satisfied = !over_quota || current_usage.committed_bytes <= target_water;
             let disk_satisfied = !low_disk
-                || (reclaimed_bytes >= needed_disk_bytes
-                    && current_usage.physical_available_bytes >= emergency_disk_floor)
-                || reclaimed_bytes >= needed_disk_bytes;
+                || current_usage.physical_available_bytes >= emergency_disk_floor
+                || reclaimed_bytes >= disk_ceil_bytes;
             if quota_satisfied && disk_satisfied {
                 break;
             }
             let id = record.receipt.placement_id;
             let owner = record.receipt.owner_account_id;
-            let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
+            let Some(evicted) = self.try_evict_hosted_placement(id, owner, now).await? else {
                 continue;
             };
-            if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {
-                warn!(placement = %id, error = %err, "GC delete_for_owner failed");
-            }
-            let _ = self.hosted_store.confirm_absent_durable(id).await;
-            self.db.finish_hosted_eviction(&pending, now)?;
 
             reclaimed_shards += 1;
-            reclaimed_bytes = reclaimed_bytes.saturating_add(pending.receipt.sealed_size);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(evicted.receipt.sealed_size);
             reclaimed_owners.insert(owner);
             warn!(
                 owner = %owner,
                 placement_id = %id,
-                sealed_size = pending.receipt.sealed_size,
+                sealed_size = evicted.receipt.sealed_size,
                 inactive_days = now.saturating_sub(owner_last_activity) / SECONDS_PER_DAY,
                 "Disk-pressure valve evicted >=60d inactive partner placement"
             );
@@ -561,6 +567,19 @@ impl GarbageCollector {
 
         if reclaimed_shards > 0 {
             let usage_after = self.hosted_store.usage().await.ok();
+            if low_disk
+                && reclaimed_bytes >= disk_ceil_bytes
+                && usage_after
+                    .as_ref()
+                    .is_some_and(|u| u.physical_available_bytes < emergency_disk_floor)
+            {
+                warn!(
+                    reclaimed_bytes,
+                    disk_ceil_bytes,
+                    emergency_disk_floor,
+                    "Disk-pressure GC reached 2x per-pass ceiling while physical free space remained below emergency floor"
+                );
+            }
             info!(
                 reclaimed_shards,
                 reclaimed_bytes,
@@ -804,5 +823,70 @@ mod v013_reclaim_tests {
             ),
             Err(crate::storage::HeadroomError::StarterLoanIneligible { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn gc_does_not_finalize_eviction_when_object_absence_fails() {
+        let now = 1_750_000_000u64;
+        let (dir, db, _store, host, gc) = make_host_env(10, now).await;
+        let banned_owner = test_account(44);
+        let id = commit_hosted_shard(&db, &host, banned_owner, 4096, now - 10);
+
+        let mut stats = PeerStats::default();
+        stats.apply_hard_ban(now - 5);
+        db.put_peer(banned_owner.as_bytes(), &stats).unwrap();
+
+        // Place a blocking directory at object_path so delete_for_owner cannot unlink it
+        // and confirm_absent_durable fails with Conflict cross-platform.
+        let name = id.to_string();
+        let blocker = dir
+            .path()
+            .join("chunks")
+            .join(&name[..2])
+            .join(format!("{name}.hosted"));
+        std::fs::create_dir_all(&blocker).unwrap();
+
+        let reclaimed = gc.reclaim_banned_peers_at(now).await.unwrap();
+        assert_eq!(reclaimed, 0);
+        assert_eq!(
+            db.get_hosted_placement(id).unwrap().unwrap().state,
+            HostedPlacementState::DeletePending
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_pressure_gc_rechecks_floor_and_stops_at_2x_ceiling() {
+        let now = 1_750_000_000u64;
+        let (_dir, db, store, host, gc) = make_host_env(10, now).await;
+        let stale = test_account(55);
+        let shard_sz = 100 * 1024 * 1024u64;
+        // Offered 10 GiB -> usable 8 GiB -> emergency_margin 409.6 MiB.
+        // Setting physical_available 120 MiB below emergency_disk_floor gives needed_disk_bytes = 120 MiB
+        // and 2x ceiling = 240 MiB, so with free space stuck low GC evicts 3 shards (300 MiB), not all 5.
+        let usable = 8 * 1024 * 1024 * 1024u64;
+        let emergency_margin = (usable / 20).clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
+        let emergency_disk_floor = crate::storage::DISK_FLOOR + emergency_margin;
+        store.test_set_offered_bytes(Some(10 * 1024 * 1024 * 1024));
+        store.test_set_physical_available_bytes(Some(emergency_disk_floor - 120 * 1024 * 1024));
+
+        for i in 0..5 {
+            commit_hosted_shard(
+                &db,
+                &host,
+                stale,
+                shard_sz,
+                now - (90 + i) * SECONDS_PER_DAY,
+            );
+        }
+        db.update_bilateral_ledger(stale, now - 90 * SECONDS_PER_DAY, |l| {
+            l.balance_byte_seconds = 100;
+        })
+        .unwrap();
+
+        let reclaimed = gc
+            .reclaim_stale_partners_on_disk_pressure(now)
+            .await
+            .unwrap();
+        assert_eq!(reclaimed, 3);
     }
 }
