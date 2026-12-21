@@ -191,18 +191,63 @@ async fn web_ui_security_headers(req: Request<Body>, next: Next) -> axum::respon
     response
 }
 
+fn apply_common_security_headers(headers: &mut axum::http::HeaderMap) {
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| header::HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::HeaderName::from_static("referrer-policy"))
+        .or_insert_with(|| header::HeaderValue::from_static("no-referrer"));
+}
+
+async fn api_security_headers(request: Request<Body>, next: Next) -> Response {
+    let is_api_path = request.uri().path().starts_with("/api/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    apply_common_security_headers(headers);
+    if is_api_path {
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert_with(|| header::HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+async fn external_web_ui_cache_headers(request: Request<Body>, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let mut response = next.run(request).await;
+    let cache_control = if path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    response
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| header::HeaderValue::from_static(cache_control));
+    response
+}
+
+async fn public_prometheus_concurrency_limit(
+    sem: Arc<tokio::sync::Semaphore>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = sem.try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Prometheus metrics scrape concurrency limit reached",
+        )
+            .into_response();
+    };
+    next.run(request).await
+}
+
 fn apply_web_ui_security_headers(headers: &mut axum::http::HeaderMap) {
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
-    );
+    apply_common_security_headers(headers);
     headers.insert(
         header::X_FRAME_OPTIONS,
         header::HeaderValue::from_static("DENY"),
-    );
-    headers.insert(
-        header::HeaderName::from_static("referrer-policy"),
-        header::HeaderValue::from_static("no-referrer"),
     );
     headers.insert(
         header::HeaderName::from_static("content-security-policy"),
@@ -285,6 +330,7 @@ pub(crate) fn mount_web_ui(api_router: Router, source: &WebUiSource) -> Router {
                 .fallback(tower_http::services::ServeFile::new(index_path));
             let web_ui_router = Router::new()
                 .fallback_service(static_service)
+                .layer(middleware::from_fn(external_web_ui_cache_headers))
                 .layer(middleware::from_fn(web_ui_security_headers));
             api_router.merge(web_ui_router)
         }
@@ -377,8 +423,7 @@ pub(crate) fn create_router_with_launch_codes(
     let cors = CorsLayer::new()
         .allow_origin(allowed_origins)
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
-        .allow_credentials(true);
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::RANGE]);
 
     let concurrency = super::concurrency::RouteClassConcurrency::default();
 
@@ -448,8 +493,8 @@ pub(crate) fn create_router_with_launch_codes(
             token.clone(),
             auth_middleware,
         ))
-        // Allow large file uploads (up to 1GB, default is 2MB)
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1024))
+        // Tight JSON payload cap across authenticated /api/v1/* endpoints (no raw upload routes).
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
         // Global concurrency limit to prevent DoS
         .layer(middleware::from_fn(move |req, next| {
             super::concurrency::route_concurrency_middleware(concurrency.clone(), req, next)
@@ -470,9 +515,17 @@ pub(crate) fn create_router_with_launch_codes(
         .route("/healthz", get(healthz_handler))
         .merge(exchange_router);
     if public_prometheus {
-        combined = combined.route("/metrics/prometheus", get(prometheus_metrics_handler));
+        let prom_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let prom_router = Router::new()
+            .route("/metrics/prometheus", get(prometheus_metrics_handler))
+            .layer(middleware::from_fn(move |req, next| {
+                public_prometheus_concurrency_limit(prom_sem.clone(), req, next)
+            }));
+        combined = combined.merge(prom_router);
     }
-    let combined = combined.with_state(state);
+    let combined = combined
+        .layer(middleware::from_fn(api_security_headers))
+        .with_state(state);
 
     if !web_ui_active {
         let disabled_fallback = Router::new()

@@ -384,7 +384,34 @@ async fn test_fs_list_autostart_and_embedded_web_ui_security_headers() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path {path}");
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            resp.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
     }
+    // Authenticated POST exceeding 2 MiB JSON limit is rejected with 413 Payload Too Large.
+    let oversized_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/autostart")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token.as_str()))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(vec![b' '; 2 * 1024 * 1024 + 64]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let post_unauth = app
         .clone()
         .oneshot(

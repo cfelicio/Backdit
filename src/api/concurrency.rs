@@ -73,7 +73,9 @@ pub async fn route_concurrency_middleware(
     let path = req.uri().path().to_string();
     let semaphore = concurrency.classify_path(&path);
 
-    let Ok(_permit) = semaphore.acquire().await else {
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), semaphore.acquire()).await
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "Server concurrency limit saturated",
