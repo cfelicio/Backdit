@@ -457,7 +457,7 @@ fn test_capsule_hydration_restores_bilateral_ledger_committed_bytes() {
         updated_at: now - 100,
     };
 
-    let payload = RecoveryCapsulePayload::legacy(
+    let payload = RecoveryCapsulePayload::new(
         vec![],
         vec![],
         vec![p1, p2, p3, p4_superseded],

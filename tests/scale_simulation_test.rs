@@ -127,7 +127,7 @@ fn test_realistic_high_entropy_capsule_sizing_and_limits() {
     }
 
     // Measure compact serialization size of one high-entropy stripe (Gap 2 host deduplication)
-    let payload = backdit::recovery::capsule::RecoveryCapsulePayload::legacy(
+    let payload = backdit::recovery::capsule::RecoveryCapsulePayload::new(
         vec![],
         vec![],
         sample_placements,
