@@ -425,6 +425,7 @@ impl MetadataDb {
         Ok(Some(claim))
     }
 
+    #[cfg(test)]
     pub(crate) fn repair_claim(
         &self,
         key: RepairKey,
@@ -442,6 +443,7 @@ impl MetadataDb {
     }
 
     /// Renewal fences delayed callbacks without extending evidence freshness.
+    #[cfg(test)]
     pub(crate) fn renew_repair_claim(
         &self,
         expected: &RepairClaim,

@@ -346,6 +346,7 @@ impl MetadataDb {
         Ok(plan.clone())
     }
 
+    #[cfg(test)]
     pub(crate) fn repair_plan(&self, id: Uuid) -> Result<Option<RepairPlan>, MetadataError> {
         let tx = self.db.begin_read()?;
         let plans = tx.open_table(TABLE_REPAIR_PLANS)?;
@@ -385,6 +386,7 @@ impl MetadataDb {
     /// Active-only index bounds scanning even when completed history is large.
     /// Includes intentionally deleted sources for later outcome reconciliation;
     /// this query itself grants no Store, publication or Delete permission.
+    #[cfg(test)]
     pub(crate) fn unfinished_repair_plans(
         &self,
         after: Option<RepairKey>,
@@ -430,6 +432,7 @@ impl MetadataDb {
     /// 4. Updates the replacement outcome to Published.
     /// 5. If all replacements are finished, removes active plan, resets stripe repair state,
     ///    clears the job from queue, and releases the claim.
+    #[cfg(test)]
     pub(crate) fn commit_repair_replacement(
         &self,
         claim: &RepairClaim,
