@@ -38,15 +38,25 @@ async fn production_v2_reusable_streams_reconnect_multiple_disconnected_peers() 
             owner.network.handle.disconnect_peer(host.peer()).await;
         }
         tokio::time::timeout(Duration::from_secs(10), async {
-            while owner
-                .network
-                .handle
-                .get_connected_peers()
-                .await
-                .unwrap()
-                .iter()
-                .any(|peer| hosts.iter().any(|host| host.peer() == *peer))
-            {
+            let mut ticks = 0u32;
+            loop {
+                let connected = owner.network.handle.get_connected_peers().await.unwrap();
+                let remaining: Vec<_> = hosts
+                    .iter()
+                    .filter(|host| connected.contains(&host.peer()))
+                    .map(|host| host.peer())
+                    .collect();
+                if remaining.is_empty() {
+                    break;
+                }
+                // Re-issue disconnect periodically in case a sibling behaviour's
+                // in-flight dial completed right after the initial disconnect.
+                if ticks > 0 && ticks % 25 == 0 {
+                    for peer in remaining {
+                        owner.network.handle.disconnect_peer(peer).await;
+                    }
+                }
+                ticks += 1;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -309,6 +319,22 @@ async fn production_v2_rejects_foreign_delete_and_wrong_host_account_then_reauth
             Err(NetworkError::PlacementAuthenticationFailed)
         ));
         host.network.handle.disconnect_peer(owner.peer()).await;
+        // Wait for the owner side to observe the disconnect so the next request tests
+        // stream re-establishment instead of racing a half-closed channel.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while owner
+                .network
+                .handle
+                .get_connected_peers()
+                .await
+                .unwrap()
+                .contains(&host.peer())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(
             client
                 .get_verified(&receipt, hash)

@@ -930,23 +930,31 @@ async fn test_peer_rpc_rate_limiter_audit_get_burst_refill_and_host_rejection() 
 
     let mut get_passed = 0usize;
     let mut get_limited = false;
-    for _ in 0..110 {
-        let req = operation(
-            &f.service,
-            &f.owner,
-            sid,
-            RequestOperation::Get { placement: id },
-        )
+    // Run batches of 4 concurrent requests (< MAX_HOST_JOBS = 8) so CPU contention during
+    // parallel test runs cannot slow sequential calls below the 30/s token refill rate.
+    for _ in 0..40 {
+        let batch = futures::future::join_all((0..4).map(|_| {
+            operation(
+                &f.service,
+                &f.owner,
+                sid,
+                RequestOperation::Get { placement: id },
+            )
+        }))
         .await;
-        match req.control.body {
-            ResponseOperation::Found { .. } => get_passed += 1,
-            ResponseOperation::Error {
-                code: RemoteError::ResourceUnavailable,
-            } => {
-                get_limited = true;
-                break;
+        for req in batch {
+            match req.control.body {
+                ResponseOperation::Found { .. } => get_passed += 1,
+                ResponseOperation::Error {
+                    code: RemoteError::ResourceUnavailable,
+                } => {
+                    get_limited = true;
+                }
+                other => panic!("unexpected get response: {other:?}"),
             }
-            other => panic!("unexpected get response: {other:?}"),
+        }
+        if get_limited {
+            break;
         }
     }
     assert!(
