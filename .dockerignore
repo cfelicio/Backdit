@@ -4,7 +4,18 @@
 
 # Web UI / Node toolchains
 /web/node_modules
-/node-v24.12.0-win-x64
+/node-v*
+
+# Local runtime state, secrets, and agent tooling
+/backdit-data
+/config
+/config.toml
+recovery_words.txt
+api_token
+init_token
+*.key
+.agent
+web/.agent
 
 # Vite build outputs
 /web/dist
