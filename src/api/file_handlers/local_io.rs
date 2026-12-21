@@ -2,17 +2,28 @@ use super::*;
 
 const MAX_LOCAL_DIR_FILES: usize = 50_000;
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            upper.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+}
+
 fn validate_single_filename(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 255
         || trimmed == "."
         || trimmed == ".."
-        || trimmed.contains(['/', '\\', '\0'])
+        || trimmed.contains(['/', '\\', '\0', ':'])
+        || is_windows_reserved_device_name(trimmed)
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "Invalid filename; path separators and traversal segments are forbidden",
+            "Invalid filename; path separators, traversal segments, alternate streams, and reserved device names are forbidden",
         ));
     }
     let mut comps = std::path::Path::new(trimmed).components();
@@ -39,11 +50,46 @@ fn validate_no_parent_traversal(path: &std::path::Path) -> Result<(), ApiError> 
 }
 
 fn normalize_path_for_prefix_check(path: &std::path::Path) -> std::path::PathBuf {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(_) => {
+            // Canonicalize the nearest existing ancestor so missing paths under symlinked
+            // parents (e.g., /var/run -> /run) still match canonical protected roots.
+            let mut tail = Vec::new();
+            let mut cur = path;
+            let mut base = None;
+            while let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                if let Ok(canon) = std::fs::canonicalize(parent) {
+                    base = Some(canon);
+                    break;
+                }
+                cur = parent;
+            }
+            if let Some(mut rebuilt) = base {
+                for seg in tail.into_iter().rev() {
+                    rebuilt.push(seg);
+                }
+                rebuilt
+            } else {
+                path.to_path_buf()
+            }
+        }
+    };
     #[cfg(windows)]
     {
         let s = resolved.to_string_lossy();
-        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let stripped = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
         std::path::PathBuf::from(stripped.to_ascii_lowercase())
     }
     #[cfg(not(windows))]
@@ -492,4 +538,65 @@ pub async fn download_local(
             message: format!("Restoring file in background to {display_dest}"),
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_single_filename_rejects_ads_and_reserved_names() {
+        for bad in [
+            "foo.txt:stream",
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "nul.txt",
+            "CON .txt",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "LPT9",
+            "../secret",
+            "a/b",
+            r"a\b",
+        ] {
+            assert!(
+                validate_single_filename(bad).is_err(),
+                "expected filename to be rejected: {bad:?}"
+            );
+        }
+
+        for good in [
+            "report.txt",
+            "console.txt",
+            "com10.txt",
+            "lpt0.txt",
+            "notes",
+        ] {
+            assert_eq!(
+                validate_single_filename(good).unwrap(),
+                good,
+                "expected filename to be accepted: {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_path_for_prefix_check_resolves_missing_child_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_root = normalize_path_for_prefix_check(dir.path());
+        let missing_child = dir.path().join("missing-subdir").join("file.bin");
+        let normalized_child = normalize_path_for_prefix_check(&missing_child);
+        assert!(
+            normalized_child.starts_with(&canonical_root),
+            "expected {normalized_child:?} to start with {canonical_root:?}"
+        );
+        assert_eq!(
+            normalized_child,
+            canonical_root.join("missing-subdir").join("file.bin")
+        );
+    }
 }

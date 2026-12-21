@@ -399,11 +399,16 @@ pub async fn download_file(
         )
     })?;
 
-    // Get file manifest for the filename
+    // Get file manifest for the filename and reject internal/deleting records before staging.
     let manifest = state
         .db
         .get_file(&uuid)
         .map_err(|e| ApiError::from_source(StatusCode::NOT_FOUND, e, "file_handlers"))?;
+    if manifest.storage == crate::metadata::FileStorage::PackData
+        || state.db.is_backup_deleting(uuid).unwrap_or(false)
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "File not found"));
+    }
     let download_name = manifest.name;
 
     info!(file_id = %uuid, file_name = %download_name, "Preparing download");
