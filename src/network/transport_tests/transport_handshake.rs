@@ -51,7 +51,7 @@ async fn production_v2_reusable_streams_reconnect_multiple_disconnected_peers() 
                 }
                 // Re-issue disconnect periodically in case a sibling behaviour's
                 // in-flight dial completed right after the initial disconnect.
-                if ticks > 0 && ticks % 25 == 0 {
+                if ticks > 0 && ticks.is_multiple_of(25) {
                     for peer in remaining {
                         owner.network.handle.disconnect_peer(peer).await;
                     }
