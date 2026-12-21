@@ -90,7 +90,6 @@ export function InitWizard({ onComplete, onChangeToken }: InitWizardProps) {
     if (chunksDirAuto && dataDir) {
       setChunksDir(defaultChunksDirForDataDir(dataDir));
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dataDir]);
 
   useEffect(() => {

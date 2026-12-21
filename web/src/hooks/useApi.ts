@@ -122,31 +122,6 @@ export function useFiles(refreshInterval = 10000) {
 }
 
 /**
- * Hook for deleting files
- */
-export function useDeleteFile() {
-    const [deleting, setDeleting] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-
-    const deleteFile = useCallback(async (id: string): Promise<boolean> => {
-        setDeleting(true);
-        setError(null);
-
-        try {
-            await api.deleteFile(id);
-            return true;
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Delete failed');
-            return false;
-        } finally {
-            setDeleting(false);
-        }
-    }, []);
-
-    return { deleteFile, deleting, error };
-}
-
-/**
  * Hook for fetching integrity, repair queue, and recent auto-heal events
  */
 export function useIntegrity(refreshInterval = 10000) {

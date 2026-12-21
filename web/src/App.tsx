@@ -3,7 +3,6 @@ import { HashRouter, Routes, Route } from 'react-router-dom';
 import { ErrorsProvider } from './hooks/errors';
 import { TransferProvider } from './context/TransferContext';
 import { ThemeProvider } from './context/ThemeContext';
-import { ToastProvider } from './context/ToastContext';
 import { AdvancedModeProvider } from './context/AdvancedModeContext';
 import { shouldMountTransferProvider } from './utils/settingsState';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -57,8 +56,7 @@ function App() {
     <ErrorBoundary>
       <ThemeProvider>
         <AdvancedModeProvider>
-          <ToastProvider>
-            <ErrorsProvider>
+          <ErrorsProvider>
               {needsAuth ? (
                 <TokenLoginScreen
                   initialError={authReason}
@@ -92,7 +90,6 @@ function App() {
                 </TransferProvider>
               ) : null}
             </ErrorsProvider>
-          </ToastProvider>
         </AdvancedModeProvider>
       </ThemeProvider>
     </ErrorBoundary>

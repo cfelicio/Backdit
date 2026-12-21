@@ -8,11 +8,7 @@ import { LocalBackupCard } from './upload/LocalBackupCard';
 import { formatBytes } from '../utils/transferMath';
 import { formatSmoothedEta, formatTransferRate } from '../utils/transferSpeed';
 
-interface UploadZoneProps {
-  onUploadComplete?: () => void;
-}
-
-export function UploadZone({ onUploadComplete }: UploadZoneProps) {
+export function UploadZone() {
   const [localPath, setLocalPath] = useState('');
   const [localPickerOpen, setLocalPickerOpen] = useState(false);
   const [localSubmitting, setLocalSubmitting] = useState(false);
@@ -43,7 +39,6 @@ export function UploadZone({ onUploadComplete }: UploadZoneProps) {
       setLocalNotice(
         `${res.message} Progress updates below automatically even if you switch tabs or close this browser.`
       );
-      onUploadComplete?.();
     } catch (err) {
       const norm = normalizeApiError(err);
       setLocalError(norm.message);
@@ -58,7 +53,6 @@ export function UploadZone({ onUploadComplete }: UploadZoneProps) {
     setTransferActionErrors((prev) => ({ ...prev, [id]: '' }));
     try {
       await resumeTransfer(id);
-      onUploadComplete?.();
     } catch (err) {
       setTransferActionErrors((prev) => ({
         ...prev,

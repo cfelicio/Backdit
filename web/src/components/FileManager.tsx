@@ -508,16 +508,10 @@ export function FileManager() {
                 toggleSelected={toggleSelected}
                 openInspector={openInspector}
                 downloadJobs={downloadJobs}
-                auditingFileId={auditingFileId}
-                inspectedFileId={inspectedFile?.id ?? null}
-                repairBusy={repairBusy}
-                handleAuditFile={handleAuditFile}
                 preparingBatch={preparingBatch}
                 batchDownloading={batchDownloading}
                 openRestorePicker={openRestorePicker}
                 restoreBusy={restoreBusy}
-                isDownloading={isDownloading}
-                handleDownloadOne={handleDownloadOne}
                 requestDelete={(file) => setPendingDeleteFile(file)}
                 deleting={deleting}
                 deletingId={deletingId}

@@ -27,16 +27,10 @@ interface FileTableProps {
     toggleSelected: (file: DownloadTarget, checked: boolean) => void;
     openInspector: (file: FileInfo) => void;
     downloadJobs: Record<string, DownloadJob>;
-    auditingFileId: string | null;
-    inspectedFileId: string | null;
-    repairBusy: boolean;
-    handleAuditFile: (fileId: string, fileName?: string) => void;
     preparingBatch: boolean;
     batchDownloading: boolean;
     openRestorePicker: (file: DownloadTarget) => void;
     restoreBusy: boolean;
-    isDownloading: (fileId: string) => boolean;
-    handleDownloadOne: (file: DownloadTarget) => void;
     requestDelete: (file: FileInfo) => void;
     deleting: boolean;
     deletingId: string | null;
