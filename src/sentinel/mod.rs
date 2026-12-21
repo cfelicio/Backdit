@@ -426,7 +426,7 @@ impl Sentinel {
                 .await;
 
             // Retry any deferred remote shard deletions (`DeletePending`) and retire expired ones.
-            self.reap_pending_deletes(now).await;
+            self.reap_pending_deletes(now, cancel.clone()).await;
 
             // P1-4: Per-cycle dedup set to prevent queuing the same file multiple times
             let mut repairs_queued_this_cycle: HashSet<uuid::Uuid> = HashSet::new();

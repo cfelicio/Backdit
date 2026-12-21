@@ -547,7 +547,15 @@ impl Sentinel {
                                 }
                                 // Cryptographic-failure credit slash: clamp partner's banked
                                 // prepaid credit to 0 so cheaters cannot spend prior credit.
-                                let _ = db.slash_partner_prepaid_credit(host.account_id, now);
+                                if let Err(err) =
+                                    db.slash_partner_prepaid_credit(host.account_id, now)
+                                {
+                                    warn!(
+                                        account = %host.account_id,
+                                        error = %err,
+                                        "Failed slashing partner prepaid credit after audit failure"
+                                    );
+                                }
                                 out.failed_placements.insert(placement.id);
                                 out.audited_placements.push(placement.id);
                                 out.failed_stripes.insert((
@@ -560,7 +568,7 @@ impl Sentinel {
                         }
                     }
 
-                    let _ = db.record_outbound_audit_batch(
+                    if let Err(err) = db.record_outbound_audit_batch(
                         &peer_id,
                         merkle_pass,
                         merkle_fail,
@@ -568,7 +576,13 @@ impl Sentinel {
                         full_fetch_fail,
                         unreachable,
                         now,
-                    );
+                    ) {
+                        warn!(
+                            peer = %peer_label,
+                            error = %err,
+                            "Failed recording outbound audit batch"
+                        );
+                    }
                     let post_audit_risk = db
                         .get_peer(&peer_id)
                         .ok()
@@ -584,20 +598,24 @@ impl Sentinel {
                         && (audit_interval_secs < crate::metadata::AUDIT_INTERVAL_TENURED_SECS
                             || no_scored_events)
                     {
-                        let _ = db.set_peer_next_audit_due(
+                        if let Err(err) = db.set_peer_next_audit_due(
                             &peer_id,
                             now.saturating_add(audit_interval_secs),
-                        );
+                        ) {
+                            warn!(peer = %peer_label, error = %err, "Failed updating peer next audit due");
+                        }
                     } else if no_scored_events {
                         let fallback_secs = match post_audit_risk {
                             RiskLevel::Suspect => crate::metadata::AUDIT_INTERVAL_SUSPECT_SECS,
                             RiskLevel::Intern => crate::metadata::AUDIT_INTERVAL_INTERN_SECS,
                             RiskLevel::Tenured => audit_interval_secs,
                         };
-                        let _ = db.set_peer_next_audit_due(
+                        if let Err(err) = db.set_peer_next_audit_due(
                             &peer_id,
                             now.saturating_add(fallback_secs),
-                        );
+                        ) {
+                            warn!(peer = %peer_label, error = %err, "Failed updating peer fallback audit due");
+                        }
                     }
 
                     out

@@ -94,7 +94,9 @@ impl GarbageCollector {
         }
 
         for owner in &evicted_owners {
-            let _ = self.db.mark_ledger_evicted_for_non_recip(*owner, now);
+            if let Err(err) = self.db.mark_ledger_evicted_for_non_recip(*owner, now) {
+                warn!(owner = %owner, error = %err, "GC failed marking banned owner ledger evicted");
+            }
         }
 
         if reclaimed_shards > 0 {
@@ -239,7 +241,9 @@ impl GarbageCollector {
         }
 
         for owner in &reclaimed_owners {
-            let _ = self.db.mark_ledger_evicted_for_non_recip(*owner, now);
+            if let Err(err) = self.db.mark_ledger_evicted_for_non_recip(*owner, now) {
+                warn!(owner = %owner, error = %err, "GC failed marking debtor ledger evicted");
+            }
         }
 
         if reclaimed_shards > 0 {
@@ -432,9 +436,12 @@ impl GarbageCollector {
         &self,
         now: u64,
     ) -> Result<usize, GcError> {
-        let _ = self
+        if let Err(err) = self
             .db
-            .prune_expired_evicted_placements(now, 90 * SECONDS_PER_DAY);
+            .prune_expired_evicted_placements(now, 90 * SECONDS_PER_DAY)
+        {
+            warn!(error = %err, "GC failed pruning expired evicted placement tombstones");
+        }
         let active_cfg = self.hosted_store.config().active();
         let economy_cfg = &active_cfg.economy;
         let usage_before = self.hosted_store.usage().await?;

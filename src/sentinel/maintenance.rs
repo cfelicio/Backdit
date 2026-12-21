@@ -1,5 +1,20 @@
 use super::*;
 
+pub(super) fn select_pending_delete_journals(
+    entries: Vec<crate::metadata::JournalEntry>,
+    limit: usize,
+) -> Vec<crate::metadata::JournalEntry> {
+    let mut pending: Vec<_> = entries
+        .into_iter()
+        .filter(|e| e.kind == crate::metadata::JournalKind::Delete && !e.state.is_terminal())
+        .collect();
+    // Process least-recently-updated deletes first so 64 offline-host retries cannot
+    // starve newer deletes for reachable hosts.
+    pending.sort_by_key(|e| (e.updated_at, e.created_at, e.id));
+    pending.truncate(limit);
+    pending
+}
+
 impl Sentinel {
     /// Audits active Recovery Capsule segments and repairs any degraded shards (< 14 healthy).
     pub(super) async fn repair_recovery_capsule_segments(&self, now: u64) -> usize {
@@ -763,8 +778,12 @@ impl Sentinel {
 
     /// Retries deferred `JournalKind::Delete` placements (`DeletePending`) on returning hosts
     /// and retires stale delete journals locally once past `DELETE_JOURNAL_TTL_SECS` (60 days).
-    pub(super) async fn reap_pending_deletes(&self, now: u64) {
-        use crate::metadata::{JournalKind, JournalState, PlacementState};
+    pub(super) async fn reap_pending_deletes(
+        &self,
+        now: u64,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        use crate::metadata::{JournalState, PlacementState};
         use crate::network::protocol::PlacementClientPool;
         use futures::stream::{self, StreamExt};
 
@@ -772,11 +791,7 @@ impl Sentinel {
             return;
         };
         let pending = match self.db.unfinished_journals() {
-            Ok(entries) => entries
-                .into_iter()
-                .filter(|e| e.kind == JournalKind::Delete && !e.state.is_terminal())
-                .take(MAX_REAPED_DELETES_PER_CYCLE)
-                .collect::<Vec<_>>(),
+            Ok(entries) => select_pending_delete_journals(entries, MAX_REAPED_DELETES_PER_CYCLE),
             Err(err) => {
                 debug!(%err, "Failed listing unfinished delete journals");
                 return;
@@ -792,10 +807,10 @@ impl Sentinel {
             Arc::new(PlacementClientPool::new(
                 Arc::clone(&bundle),
                 self.network.clone(),
-                crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new()),
+                crate::workers::WorkerSet::new(cancel.clone()),
             ))
         };
-        let workers = crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new());
+        let workers = crate::workers::WorkerSet::new(cancel);
         let owner_account = bundle.account().account_id();
         let owner_recipient = bundle.account().storage_recipient_public();
 
@@ -817,8 +832,11 @@ impl Sentinel {
                 && row.state == PlacementState::Deleted
                 && entry.state != JournalState::Committed
             {
-                let _ = self.db.retire_delete_journal_locally(entry.id, now);
-                completed += 1;
+                if let Err(err) = self.db.retire_delete_journal_locally(entry.id, now) {
+                    warn!(journal_id = %entry.id, %err, "Failed retiring already-deleted journal locally");
+                } else {
+                    completed += 1;
+                }
                 continue;
             }
             to_retry.push(entry.id);

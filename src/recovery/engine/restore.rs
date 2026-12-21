@@ -332,8 +332,9 @@ pub async fn restore_clean_machine(
             Some(&root_body),
             Some(restored_capsule_hash),
         )?;
-        let _ = metadata.set_last_published_capsule_seq(winner_header.sequence);
-        let _ = metadata.set_capsule_dirty(false);
+        if let Err(err) = metadata.set_capsule_dirty(false) {
+            warn!(error = %err, "Failed clearing capsule dirty flag after hydration");
+        }
         Ok::<_, RecoveryError>(())
     })?;
     info!("Clean-machine disaster recovery successfully completed!");

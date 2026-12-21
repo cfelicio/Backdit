@@ -883,7 +883,9 @@ async fn delete_reaper_handles_not_found_and_60d_ttl_without_double_severance() 
     .with_placement_pool(clients)
     .with_durability_monitor(Arc::new(DurabilityMonitor::default()));
 
-    sentinel.reap_pending_deletes(now).await;
+    sentinel
+        .reap_pending_deletes(now, tokio_util::sync::CancellationToken::new())
+        .await;
 
     assert!(db.unfinished_journals().unwrap().is_empty());
     assert_eq!(
@@ -1684,4 +1686,41 @@ async fn banned_peer_with_non_repairable_files_settles_offline_repairs_queued() 
         updated.offline_repairs_queued,
         "non-repairable/deleting files must not prevent offline_repairs_queued from settling"
     );
+}
+
+#[test]
+fn select_pending_delete_journals_prioritizes_least_recently_updated() {
+    use crate::metadata::{JournalEntry, JournalKind, JournalState};
+    let mut entries = Vec::new();
+    let owner = crate::account::AccountKeys::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[1u8; 32]).unwrap(),
+    )
+    .unwrap()
+    .account_id();
+    for i in 0..70u64 {
+        entries.push(JournalEntry {
+            id: uuid::Uuid::from_u128((1000 + i) as u128),
+            owner_account_id: owner,
+            kind: JournalKind::Delete,
+            state: JournalState::Prepared,
+            revision: 1,
+            created_at: 100 + i,
+            updated_at: 1_000 + i,
+            placements: vec![],
+        });
+    }
+    let fresh = uuid::Uuid::from_u128(u128::MAX);
+    entries.push(JournalEntry {
+        id: fresh,
+        owner_account_id: owner,
+        kind: JournalKind::Delete,
+        state: JournalState::Prepared,
+        revision: 1,
+        created_at: 500,
+        updated_at: 1,
+        placements: vec![],
+    });
+    let selected = super::maintenance::select_pending_delete_journals(entries, 64);
+    assert_eq!(selected.len(), 64);
+    assert_eq!(selected[0].id, fresh);
 }
