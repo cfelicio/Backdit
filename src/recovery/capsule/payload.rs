@@ -29,17 +29,6 @@ impl RecoveryCapsulePayload {
         }
     }
 
-    /// Backwards-compatible constructor alias for tests and existing callers.
-    pub fn legacy(
-        files: Vec<CapsuleFileEntry>,
-        packs: Vec<PackRecord>,
-        placements: Vec<PlacementRecord>,
-        tombstones: Vec<CapsuleTombstone>,
-        revocations: Vec<DeviceRevocation>,
-    ) -> Self {
-        Self::new(files, packs, placements, tombstones, revocations)
-    }
-
     /// Converts this payload into a deduplicated, compact payload suitable for 1 TiB capsule scaling.
     pub fn to_compact(&self) -> CompactRecoveryPayload {
         use std::collections::HashMap;

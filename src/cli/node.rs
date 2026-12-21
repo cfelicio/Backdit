@@ -49,27 +49,6 @@ pub(super) async fn run_node_with_tray(
     .await
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-async fn run_owned_node(
-    runtime_config: Arc<RuntimeConfig>,
-    bundle: Arc<IdentityBundle>,
-    cancel: CancellationToken,
-    api_port: u16,
-    no_web_ui: bool,
-    open: bool,
-) -> anyhow::Result<()> {
-    run_owned_node_with_tray(
-        runtime_config,
-        bundle,
-        cancel,
-        api_port,
-        no_web_ui,
-        open,
-        None,
-    )
-    .await
-}
-
 async fn run_owned_node_with_tray(
     runtime_config: Arc<RuntimeConfig>,
     bundle: Arc<IdentityBundle>,
@@ -244,17 +223,12 @@ async fn run_owned_node_with_tray(
     let gc_cancel = cancel.clone();
     tasks.spawn(gc.run_with_cancellation(gc_cancel));
 
-    let sentinel = Sentinel::new(
-        db.clone(),
-        store.clone(),
-        handle.clone(),
-        runtime_config.clone(),
-    )
-    .with_identity_bundle(bundle.clone())
-    .with_placement_pool(controller.placement_clients())
-    .with_durability_monitor(controller.durability_monitor())
-    .with_capsule_publish_lock(controller.capsule_publish_lock())
-    .with_bandwidth_manager(bandwidth_manager.clone());
+    let sentinel = Sentinel::new(db.clone(), handle.clone(), runtime_config.clone())
+        .with_identity_bundle(bundle.clone())
+        .with_placement_pool(controller.placement_clients())
+        .with_durability_monitor(controller.durability_monitor())
+        .with_capsule_publish_lock(controller.capsule_publish_lock())
+        .with_bandwidth_manager(bandwidth_manager.clone());
     tasks.spawn(sentinel.run_with_cancellation(cancel.clone()));
     {
         let controller = controller.clone();
@@ -695,13 +669,14 @@ mod tests {
         drop(cached);
         drop((tcp, udp, api));
         let cancel = CancellationToken::new();
-        let node = tokio::spawn(run_owned_node(
+        let node = tokio::spawn(run_owned_node_with_tray(
             owner.clone(),
             bundle,
             cancel.clone(),
             api_port,
             true,
             false,
+            None,
         ));
         async fn exchange(
             port: u16,

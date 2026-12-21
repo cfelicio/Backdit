@@ -16,34 +16,24 @@ fn format_fs_path(path: &std::path::Path) -> String {
     raw.into_owned()
 }
 
+#[cfg(windows)]
 fn list_fs_roots() -> FsListResponse {
-    #[cfg(windows)]
-    {
-        let mut entries = Vec::new();
-        for letter in b'A'..=b'Z' {
-            let root = format!("{}:\\", letter as char);
-            if std::path::Path::new(&root).exists() {
-                entries.push(FsEntry {
-                    name: root.clone(),
-                    path: root,
-                    is_dir: true,
-                    size_bytes: None,
-                });
-            }
-        }
-        FsListResponse {
-            current_path: None,
-            parent_path: None,
-            entries,
+    let mut entries = Vec::new();
+    for letter in b'A'..=b'Z' {
+        let root = format!("{}:\\", letter as char);
+        if std::path::Path::new(&root).exists() {
+            entries.push(FsEntry {
+                name: root.clone(),
+                path: root,
+                is_dir: true,
+                size_bytes: None,
+            });
         }
     }
-    #[cfg(not(windows))]
-    {
-        list_fs_directory(std::path::Path::new("/"), false).unwrap_or(FsListResponse {
-            current_path: Some("/".to_string()),
-            parent_path: None,
-            entries: Vec::new(),
-        })
+    FsListResponse {
+        current_path: None,
+        parent_path: None,
+        entries,
     }
 }
 
@@ -123,7 +113,6 @@ pub async fn list_fs(
             }
             #[cfg(not(windows))]
             {
-                let _ = list_fs_roots;
                 list_fs_directory(std::path::Path::new("/"), include_files)
             }
         }

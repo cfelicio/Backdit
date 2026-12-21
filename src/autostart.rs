@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[allow(dead_code)]
+#[cfg(target_os = "windows")]
 const APP_NAME: &str = "Backdit";
 
 /// Return true when running inside a container environment where OS login autostart

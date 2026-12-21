@@ -93,17 +93,8 @@ async fn sentinel_risk_audits_populate_stats_hosts_health_and_audit_coverage() {
         let pre_metrics = file_api_get(&app, &token, "/api/v1/metrics").await;
         assert_eq!(pre_metrics["percent_recently_audited"], 0.0);
 
-        let owned_store = Arc::new(
-            crate::storage::OwnedShardStore::open(
-                owner.disk.temp.path().join("sentinel-owned"),
-                owner.workers.clone(),
-            )
-            .await
-            .unwrap(),
-        );
         let sentinel = crate::sentinel::Sentinel::new(
             owner.db.clone(),
-            owned_store,
             owner.network.handle.clone(),
             owner.disk.config.clone(),
         )
@@ -198,17 +189,8 @@ async fn sentinel_risk_audits_penalize_and_enqueue_repair_on_missing_or_corrupt_
             .await
             .unwrap();
 
-        let owned_store = Arc::new(
-            crate::storage::OwnedShardStore::open(
-                owner.disk.temp.path().join("sentinel-fail-owned"),
-                owner.workers.clone(),
-            )
-            .await
-            .unwrap(),
-        );
         let sentinel = crate::sentinel::Sentinel::new(
             owner.db.clone(),
-            owned_store,
             owner.network.handle.clone(),
             owner.disk.config.clone(),
         )
@@ -705,17 +687,8 @@ async fn sentinel_detects_on_disk_bitrot_no_flicker_hedged_download_and_heals() 
         raw[flip_idx] ^= 0xFF;
         tokio::fs::write(&hosted_path, &raw).await.unwrap();
 
-        let owned_store = Arc::new(
-            crate::storage::OwnedShardStore::open(
-                owner.disk.temp.path().join("bitrot-owned"),
-                owner.workers.clone(),
-            )
-            .await
-            .unwrap(),
-        );
         let sentinel = crate::sentinel::Sentinel::new(
             owner.db.clone(),
-            owned_store,
             owner.network.handle.clone(),
             owner.disk.config.clone(),
         )
@@ -912,17 +885,8 @@ async fn sentinel_detects_reframed_inner_payload_bitrot_and_heals() {
         raw[CHECKSUM_OFFSET..HEADER_BYTES].copy_from_slice(&new_checksum);
         tokio::fs::write(&hosted_path, &raw).await.unwrap();
 
-        let owned_store = Arc::new(
-            crate::storage::OwnedShardStore::open(
-                owner.disk.temp.path().join("inner-bitrot-owned"),
-                owner.workers.clone(),
-            )
-            .await
-            .unwrap(),
-        );
         let sentinel = crate::sentinel::Sentinel::new(
             owner.db.clone(),
-            owned_store,
             owner.network.handle.clone(),
             owner.disk.config.clone(),
         )

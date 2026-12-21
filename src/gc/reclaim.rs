@@ -320,16 +320,7 @@ impl GarbageCollector {
                 continue;
             }
 
-            let credit_backed_bytes: u64 = if accrued.balance_byte_seconds < 0 {
-                (accrued.balance_byte_seconds.unsigned_abs()
-                    / crate::metadata::bilateral::SPEND_HORIZON_SECS)
-                    .min(u64::MAX as u128) as u64
-            } else {
-                0
-            };
-            let protected_bytes = accrued
-                .bytes_stored_by_peer
-                .saturating_add(credit_backed_bytes);
+            let protected_bytes = accrued.bytes_stored_by_peer;
             if accrued.bytes_hosted_for_peer <= protected_bytes {
                 continue;
             }

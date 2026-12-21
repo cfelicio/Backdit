@@ -253,7 +253,6 @@ pub fn build_relay_server_config() -> relay::Config {
     }
 }
 
-/// Build the libp2p swarm with all behaviours.
 #[allow(dead_code)]
 #[cfg(test)]
 #[path = "../transport_tests/mod.rs"]

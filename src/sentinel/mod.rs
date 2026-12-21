@@ -14,9 +14,6 @@ use crate::metadata::{MetadataDb, MetadataError};
 use crate::metrics;
 use crate::network::NetworkHandle;
 use crate::runtime_config::RuntimeConfig;
-use crate::storage::OwnedShardStore;
-#[allow(unused_imports)]
-use crate::vault; // Used when full Merkle proof verification is implemented
 
 use rand::RngExt;
 use std::collections::HashSet;
@@ -163,9 +160,6 @@ pub enum SentinelError {
 pub struct Sentinel {
     /// Handle to the metadata database.
     db: Arc<MetadataDb>,
-    /// File-based shard storage.
-    #[allow(dead_code)]
-    shard_store: Arc<OwnedShardStore>,
     /// Handle to the network for sending audit challenges.
     network: NetworkHandle,
     /// Identity fixed to this runtime; never reload account keys from mutable paths.
@@ -231,47 +225,12 @@ impl Sentinel {
     }
 
     /// Create a new Sentinel with default audit interval.
-    pub fn new(
-        db: Arc<MetadataDb>,
-        shard_store: Arc<OwnedShardStore>,
-        network: NetworkHandle,
-        config: Arc<RuntimeConfig>,
-    ) -> Self {
+    pub fn new(db: Arc<MetadataDb>, network: NetworkHandle, config: Arc<RuntimeConfig>) -> Self {
         Self {
             db,
-            shard_store,
             network,
             identity: None,
             audit_interval: DEFAULT_AUDIT_INTERVAL,
-            last_health_sample_day: 0,
-            last_cloud_header_publish: 0,
-            last_capsule_sequence: 0,
-            config,
-            placement_pool: None,
-            bandwidth_tracker: None,
-            bandwidth_manager: None,
-            durability: None,
-            capsule_publish_lock: Arc::new(tokio::sync::Mutex::new(())),
-            last_audited_placements: Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
-        }
-    }
-
-    /// Create a new Sentinel with a custom audit interval.
-    pub fn with_interval(
-        db: Arc<MetadataDb>,
-        shard_store: Arc<OwnedShardStore>,
-        network: NetworkHandle,
-        config: Arc<RuntimeConfig>,
-        interval: Duration,
-    ) -> Self {
-        Self {
-            db,
-            shard_store,
-            network,
-            identity: None,
-            audit_interval: interval,
             last_health_sample_day: 0,
             last_cloud_header_publish: 0,
             last_capsule_sequence: 0,

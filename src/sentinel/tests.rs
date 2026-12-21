@@ -866,14 +866,8 @@ async fn delete_reaper_handles_not_found_and_60d_ttl_without_double_severance() 
         network.clone(),
         workers.clone(),
     ));
-    let shard_store = Arc::new(
-        crate::storage::OwnedShardStore::open(temp.path().join("owned"), workers.clone())
-            .await
-            .unwrap(),
-    );
     let sentinel = super::Sentinel::new(
         db.clone(),
-        shard_store,
         network.clone(),
         Arc::new(
             crate::runtime_config::RuntimeConfig::new(cfg, &temp.path().join("cfg.toml")).unwrap(),
@@ -1127,7 +1121,6 @@ async fn degraded_alpha_diversity_rebalance_ignores_bootnodes_and_never_clamps_1
         TransferProgress, TransferStatus, repair_policy::RepairKey,
     };
     use crate::network::{NetworkCommand, NetworkHandle};
-    use crate::storage::OwnedShardStore;
     use std::collections::HashSet;
     use std::sync::Arc;
     use uuid::Uuid;
@@ -1138,14 +1131,6 @@ async fn degraded_alpha_diversity_rebalance_ignores_bootnodes_and_never_clamps_1
             &temp.path().join("metadata.redb"),
             &crate::config::MetadataConfig::default(),
         )
-        .unwrap(),
-    );
-    let shard_store = Arc::new(
-        OwnedShardStore::open(
-            temp.path().join("owned"),
-            crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new()),
-        )
-        .await
         .unwrap(),
     );
     let now = crate::common::time::unix_timestamp().unwrap();
@@ -1331,7 +1316,7 @@ async fn degraded_alpha_diversity_rebalance_ignores_bootnodes_and_never_clamps_1
         )
         .unwrap(),
     );
-    let sentinel = Sentinel::new(Arc::clone(&db), shard_store, NetworkHandle { cmd_tx }, cfg);
+    let sentinel = Sentinel::new(Arc::clone(&db), NetworkHandle { cmd_tx }, cfg);
     sentinel.run_open_mesh_diversity_rebalance(now).await;
     mock_net.abort();
 
@@ -1518,21 +1503,12 @@ async fn banned_peer_with_non_repairable_files_settles_offline_repairs_queued() 
         TransferStatus,
     };
     use crate::network::NetworkHandle;
-    use crate::storage::OwnedShardStore;
     use std::collections::HashSet;
     use tokio::sync::mpsc;
 
     let tmp = tempfile::tempdir().unwrap();
     let db =
         Arc::new(MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap());
-    let shard_store = Arc::new(
-        OwnedShardStore::open(
-            tmp.path().join("owned"),
-            crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new()),
-        )
-        .await
-        .unwrap(),
-    );
     let (cmd_tx, _cmd_rx) = mpsc::channel(4);
     let cfg = Arc::new(
         crate::runtime_config::RuntimeConfig::new(
@@ -1541,7 +1517,7 @@ async fn banned_peer_with_non_repairable_files_settles_offline_repairs_queued() 
         )
         .unwrap(),
     );
-    let sentinel = Sentinel::new(Arc::clone(&db), shard_store, NetworkHandle { cmd_tx }, cfg);
+    let sentinel = Sentinel::new(Arc::clone(&db), NetworkHandle { cmd_tx }, cfg);
 
     let now = 1_750_000_000u64;
     let owner_words = crate::identity::generate_mnemonic().unwrap();

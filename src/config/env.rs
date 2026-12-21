@@ -20,8 +20,6 @@ impl BackditConfig {
         let base = config_path.parent().ok_or_else(|| {
             ConfigError::ValidationError("config file requires a parent directory".into())
         })?;
-        let normalized = config_path.file_name();
-        let _ = normalized;
         fn parse_bool_env(var: &str, raw: &str) -> Result<bool, ConfigError> {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => Ok(true),

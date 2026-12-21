@@ -425,14 +425,6 @@ pub struct QuotaRequest {
     pub quota_gb: u64,
 }
 
-/// Response after updating config.
-#[derive(Debug, Serialize)]
-pub struct ConfigResponse {
-    pub success: bool,
-    pub message: String,
-    pub quota_gb: u64,
-}
-
 /// Transfer info for progress UI.
 #[derive(Debug, Serialize)]
 pub struct TransferInfo {
@@ -536,35 +528,6 @@ pub struct InitRequest {
     pub bootnodes: Vec<String>,
 }
 
-/// Init response with generated mnemonic.
-#[derive(Serialize)]
-pub struct InitResponse {
-    pub success: bool,
-    pub mnemonic: Vec<String>,
-    pub peer_id: String,
-    pub message: String,
-}
-
-impl std::fmt::Debug for InitResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InitResponse")
-            .field("success", &self.success)
-            .field("mnemonic", &"[REDACTED]")
-            .field("peer_id", &self.peer_id)
-            .field("message", &self.message)
-            .finish()
-    }
-}
-
-impl Drop for InitResponse {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        for word in &mut self.mnemonic {
-            word.zeroize();
-        }
-    }
-}
-
 /// Recover request - restore node from seed phrase.
 #[derive(Deserialize)]
 pub struct RecoverRequest {
@@ -598,14 +561,6 @@ impl Drop for RecoverRequest {
             word.zeroize();
         }
     }
-}
-
-/// Recover response.
-#[derive(Debug, Serialize)]
-pub struct RecoverResponse {
-    pub success: bool,
-    pub peer_id: String,
-    pub message: String,
 }
 
 /// Request to probe DHT/peers for an account's latest Recovery Capsule before hydration.

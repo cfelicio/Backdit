@@ -31,7 +31,7 @@ fn test_capsule_seal_and_unseal_roundtrip() {
         deleted_at: 123456789,
     };
     let payload =
-        RecoveryCapsulePayload::legacy(vec![], vec![], vec![], vec![tombstone.clone()], vec![]);
+        RecoveryCapsulePayload::new(vec![], vec![], vec![], vec![tombstone.clone()], vec![]);
 
     let sequence = next_capsule_sequence(0);
     let capsule = RecoveryCapsule::seal(&payload, &account, sequence).unwrap();

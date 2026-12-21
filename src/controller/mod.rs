@@ -101,10 +101,6 @@ pub struct Controller {
     /// Independent account file-root key used by the file encryption layer.
     pub(crate) encryption_key: [u8; 32],
     pack_index_key: zeroize::Zeroizing<[u8; 32]>,
-
-    /// Identity keypair for signing upload metadata.
-    #[allow(dead_code)]
-    pub(crate) signing_keypair: libp2p::identity::Keypair,
     pub(crate) identity: Arc<crate::identity::IdentityBundle>,
     owner_transfers: placements::OwnerTransfers,
     durability: Arc<durability::DurabilityMonitor>,
@@ -168,7 +164,6 @@ impl Controller {
             config,
             encryption_key: *identity.account().file_root(),
             pack_index_key: identity.account().recovery_key(),
-            signing_keypair: identity.device_keypair().clone(),
             identity: identity.clone(),
             owner_transfers,
             durability: Arc::default(),
