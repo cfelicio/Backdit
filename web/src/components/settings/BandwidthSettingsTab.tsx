@@ -113,7 +113,7 @@ export function BandwidthSettingsTab({
                 {/* Rate Limits & Volume Caps */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     <div>
-                        <label className="text-xs text-muted mb-1 flex items-center gap-1">
+                        <label htmlFor="bw-max-upload-mbps" className="text-xs text-muted mb-1 flex items-center gap-1">
                             <span>Max Upload Rate (Mbps)</span>
                             <InfoTooltip
                                 label="Max Upload Rate"
@@ -121,6 +121,7 @@ export function BandwidthSettingsTab({
                             />
                         </label>
                         <input
+                            id="bw-max-upload-mbps"
                             type="number"
                             min="1"
                             value={maxUploadMbps}
@@ -130,7 +131,7 @@ export function BandwidthSettingsTab({
                         />
                     </div>
                     <div>
-                        <label className="text-xs text-muted mb-1 flex items-center gap-1">
+                        <label htmlFor="bw-max-download-mbps" className="text-xs text-muted mb-1 flex items-center gap-1">
                             <span>Max Download Rate (Mbps)</span>
                             <InfoTooltip
                                 label="Max Download Rate"
@@ -138,6 +139,7 @@ export function BandwidthSettingsTab({
                             />
                         </label>
                         <input
+                            id="bw-max-download-mbps"
                             type="number"
                             min="1"
                             value={maxDownloadMbps}
@@ -147,8 +149,9 @@ export function BandwidthSettingsTab({
                         />
                     </div>
                     <div>
-                        <label className="block text-xs text-muted mb-1">Daily Transfer Cap (GiB)</label>
+                        <label htmlFor="bw-max-daily-gib" className="block text-xs text-muted mb-1">Daily Transfer Cap (GiB)</label>
                         <input
+                            id="bw-max-daily-gib"
                             type="number"
                             min="1"
                             value={maxDailyGib}
@@ -158,7 +161,7 @@ export function BandwidthSettingsTab({
                         />
                     </div>
                     <div>
-                        <label className="text-xs text-muted mb-1 flex items-center gap-1">
+                        <label htmlFor="bw-max-monthly-gib" className="text-xs text-muted mb-1 flex items-center gap-1">
                             <span>Monthly Transfer Cap (GiB)</span>
                             <InfoTooltip
                                 label="Monthly Transfer Cap"
@@ -166,6 +169,7 @@ export function BandwidthSettingsTab({
                             />
                         </label>
                         <input
+                            id="bw-max-monthly-gib"
                             type="number"
                             min="1"
                             value={maxMonthlyGib}
@@ -175,7 +179,7 @@ export function BandwidthSettingsTab({
                         />
                     </div>
                     <div>
-                        <label className="text-xs text-muted mb-1 flex items-center gap-1">
+                        <label htmlFor="bw-repair-kbps" className="text-xs text-muted mb-1 flex items-center gap-1">
                             <span>Background Repair Budget (KiB/s)</span>
                             <InfoTooltip
                                 label="Repair Bandwidth Cap"
@@ -183,6 +187,7 @@ export function BandwidthSettingsTab({
                             />
                         </label>
                         <input
+                            id="bw-repair-kbps"
                             type="number"
                             min="1"
                             value={repairBwKbps}
@@ -191,7 +196,7 @@ export function BandwidthSettingsTab({
                         />
                     </div>
                     <div>
-                        <label className="text-xs text-muted mb-1 flex items-center gap-1">
+                        <label htmlFor="bw-audit-kbps" className="text-xs text-muted mb-1 flex items-center gap-1">
                             <span>Background Audit Budget (KiB/s)</span>
                             <InfoTooltip
                                 label="Audit Bandwidth Cap"
@@ -199,6 +204,7 @@ export function BandwidthSettingsTab({
                             />
                         </label>
                         <input
+                            id="bw-audit-kbps"
                             type="number"
                             min="1"
                             value={auditBwKbps}
@@ -229,8 +235,9 @@ export function BandwidthSettingsTab({
                     {scheduleEnabled && (
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[var(--border-subtle)]">
                             <div>
-                                <label className="block text-xs text-muted mb-1">Window Start (UTC 0-23)</label>
+                                <label htmlFor="bw-window-start" className="block text-xs text-muted mb-1">Window Start (UTC 0-23)</label>
                                 <input
+                                    id="bw-window-start"
                                     type="number"
                                     min="0"
                                     max="23"
@@ -240,8 +247,9 @@ export function BandwidthSettingsTab({
                                 />
                             </div>
                             <div>
-                                <label className="block text-xs text-muted mb-1">Window End (UTC 0-23)</label>
+                                <label htmlFor="bw-window-end" className="block text-xs text-muted mb-1">Window End (UTC 0-23)</label>
                                 <input
+                                    id="bw-window-end"
                                     type="number"
                                     min="0"
                                     max="23"
@@ -251,10 +259,11 @@ export function BandwidthSettingsTab({
                                 />
                             </div>
                             <div>
-                                <label className="block text-xs text-muted mb-1">
+                                <label htmlFor="bw-off-window-bps" className="block text-xs text-muted mb-1">
                                     Off-Window Throttle ({((Number(offWindowBps) || 0) / 100).toFixed(0)}%)
                                 </label>
                                 <input
+                                    id="bw-off-window-bps"
                                     type="number"
                                     min="0"
                                     max="10000"

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { api, normalizeApiError, type FsListResponse } from '../hooks/api';
 import { formatBytes } from '../utils/transferMath';
@@ -34,23 +34,29 @@ export function FolderPickerModal({
   const [error, setError] = useState<string | null>(null);
   const [manualPath, setManualPath] = useState(initialPath ?? '');
   const [selectedIsFile, setSelectedIsFile] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
 
   const loadPath = useCallback(async (target?: string) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     setSelectedIsFile(false);
     const trimmed = target?.trim() || undefined;
     try {
       const res = await api.listFs(trimmed, includeFiles);
+      if (seq !== loadSeqRef.current) return;
       setListing(res);
       setManualPath(res.current_path ?? '');
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       const normalized = normalizeApiError(err);
       const fallbackDir =
         trimmed && isNotDirectoryError(normalized) ? parentDirForFileFallback(trimmed) : null;
       if (trimmed && fallbackDir && fallbackDir !== trimmed) {
         try {
           const res = await api.listFs(fallbackDir, includeFiles);
+          if (seq !== loadSeqRef.current) return;
           setListing(res);
           const cleanTarget = stripExtendedPrefix(trimmed).toLowerCase();
           const matchedFile = includeFiles
@@ -67,29 +73,35 @@ export function FolderPickerModal({
           }
           return;
         } catch (fallbackErr) {
+          if (seq !== loadSeqRef.current) return;
           setError(normalizeApiError(fallbackErr).message);
           return;
         }
       }
       setError(normalized.message);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [includeFiles]);
 
   useEffect(() => {
     if (!open) return;
-    void loadPath(initialPath?.trim() || undefined);
-  }, [open, initialPath, loadPath]);
-
-  useEffect(() => {
-    if (!open) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    inputRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      opener?.focus();
+    };
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadPath(initialPath?.trim() || undefined);
+  }, [open, initialPath, loadPath]);
 
   if (!open) return null;
 
@@ -99,18 +111,28 @@ export function FolderPickerModal({
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-xl max-w-lg w-full p-5 space-y-4 fade-in shadow-2xl">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-base font-semibold">{title}</h3>
-          <button type="button" onClick={onClose} className="btn btn-ghost px-2 py-1 text-xs">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close dialog"
+            className="btn btn-ghost px-2 py-1 text-xs"
+          >
             ✕
           </button>
         </div>
 
         <div className="flex gap-2">
           <input
+            ref={inputRef}
             type="text"
+            aria-label="Path"
             value={manualPath}
             onChange={(e) => setManualPath(e.target.value)}
             onKeyDown={(e) => {
@@ -146,7 +168,10 @@ export function FolderPickerModal({
         </div>
 
         {error && (
-          <div className="p-2.5 rounded bg-[var(--accent-danger)]/10 border border-[var(--accent-danger)]/30 text-xs text-[var(--accent-danger)]">
+          <div
+            role="alert"
+            className="p-2.5 rounded bg-[var(--accent-danger)]/10 border border-[var(--accent-danger)]/30 text-xs text-[var(--accent-danger)]"
+          >
             {error}
           </div>
         )}

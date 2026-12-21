@@ -214,6 +214,12 @@ export function Layout() {
 
   return (
     <div className="flex h-screen flex-col bg-[var(--bg-canvas)] overflow-hidden">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[120] focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[var(--accent-primary)] focus:text-[var(--accent-primary-contrast)] focus:text-xs focus:font-semibold"
+      >
+        Skip to main content
+      </a>
       {/* Offline Banner */}
       {isOffline && (
         <div
@@ -293,6 +299,7 @@ export function Layout() {
         {/* Main View Canvas */}
         <main
           ref={mainRef}
+          tabIndex={-1}
           className="flex-1 min-w-0 px-4 pt-5 pb-10 sm:px-6 sm:pt-6 sm:pb-12 overflow-y-auto overflow-x-hidden"
           id="main-content"
         >

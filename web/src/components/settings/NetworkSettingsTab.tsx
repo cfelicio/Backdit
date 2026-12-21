@@ -244,11 +244,12 @@ export function NetworkSettingsTab({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                    <label className="text-sm mb-2 flex items-center gap-2 flex-wrap">
+                    <label htmlFor="settings-p2p-port" className="text-sm mb-2 flex items-center gap-2 flex-wrap">
                         <span>P2P Listen Port</span>
                         {isLocked('port') && <EnvBadge />}
                     </label>
                     <input
+                        id="settings-p2p-port"
                         type="number"
                         min="1025"
                         max="65535"
@@ -259,11 +260,12 @@ export function NetworkSettingsTab({
                     />
                 </div>
                 <div>
-                    <label className="text-sm mb-2 flex items-center gap-2 flex-wrap">
+                    <label htmlFor="settings-api-port" className="text-sm mb-2 flex items-center gap-2 flex-wrap">
                         <span>Web UI / API Port</span>
                         {isLocked('api_port') && <EnvBadge />}
                     </label>
                     <input
+                        id="settings-api-port"
                         type="number"
                         min="1025"
                         max="65535"

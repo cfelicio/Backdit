@@ -115,6 +115,7 @@ export function GeneralSettingsTab({
                             <button
                                 key={opt}
                                 type="button"
+                                aria-pressed={themePreference === opt}
                                 onClick={() => setTheme(opt)}
                                 className={`px-3.5 py-1.5 rounded-md text-xs font-medium capitalize transition-colors ${
                                     themePreference === opt
@@ -211,7 +212,7 @@ export function GeneralSettingsTab({
             </div>
 
             {/* Autostart & Logging */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className={`grid grid-cols-1 ${advancedMode ? 'md:grid-cols-2' : ''} gap-4`}>
                 {capabilities.canManageAutostart && autostartSupported ? (
                     <div className="card space-y-3">
                         <div className="card-title">START ON BOOT</div>
@@ -328,6 +329,7 @@ export function GeneralSettingsTab({
                                 type="button"
                                 onClick={() => void copyPath(row.key, row.value)}
                                 disabled={!row.value}
+                                aria-label={copiedKey === row.key ? `${row.label} copied` : `Copy ${row.label}`}
                                 className="btn btn-ghost px-2 py-1 text-xs shrink-0"
                             >
                                 {copiedKey === row.key ? 'Copied' : 'Copy'}
@@ -338,7 +340,7 @@ export function GeneralSettingsTab({
             </div>
 
             {/* Session Security (always visible) & Advanced Recovery Index Sync */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className={`grid grid-cols-1 ${advancedMode ? 'md:grid-cols-2' : ''} gap-4`}>
                 <div className="card space-y-3">
                     <div className="card-title">SESSION SECURITY</div>
                     <p className="text-xs text-[var(--text-secondary)]">

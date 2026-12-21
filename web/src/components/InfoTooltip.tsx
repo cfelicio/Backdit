@@ -87,7 +87,7 @@ export function InfoTooltip({ text, label = 'More information' }: InfoTooltipPro
             setOpen(false);
           }
         }}
-        className="inline-flex items-center justify-center w-4 h-4 rounded-full text-[10px] font-semibold leading-none border border-[var(--border-default)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] transition-colors cursor-help"
+        className="inline-flex items-center justify-center w-6 h-6 sm:w-4 sm:h-4 rounded-full text-[10px] font-semibold leading-none border border-[var(--border-default)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] transition-colors cursor-help"
       >
         ?
       </button>
