@@ -3,7 +3,19 @@ all-features = true
 
 [advisories]
 yanked = "deny"
-ignore = []
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    # lru 0.7.8 via reed-solomon-erasure 6.0.0: advisory concerns panic-safety in LruCache::pop(),
+    # which reed-solomon-erasure 6.0.0 never calls (uses new/get/put only). Review on RS upgrade.
+    { id = "RUSTSEC-2026-0253", reason = "LruCache::pop() not called by reed-solomon-erasure 6.0.0" },
+    # instant 0.1.13 via parking_lot 0.11.2 <- reed-solomon-erasure 6.0.0: unmaintained wasm timer shim;
+    # Backdit targets native Linux/Windows/macOS only. Review on RS upgrade.
+    { id = "RUSTSEC-2024-0384", reason = "Transitive unmaintained wasm shim via reed-solomon-erasure 6.0.0" },
+    # paste 1.0.15 proc-macro via Linux netlink-packet-core 0.8.2 <- if-watch <- libp2p 0.57.1:
+    # compile-time macro only; no runtime code. Review on libp2p/if-watch upgrade.
+    { id = "RUSTSEC-2024-0436", reason = "Transitive compile-time proc-macro via libp2p Linux if-watch" },
+]
 
 [licenses]
 allow = [
