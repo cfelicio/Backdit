@@ -427,6 +427,71 @@ async fn http_byte_range_download_200_206_and_416() {
         "bytes */26"
     );
 
+    // 5. normalize_errors must preserve 416 empty body and Content-Range (no internal_error JSON).
+    {
+        use axum::{Router, middleware, routing::get};
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route(
+                "/r416",
+                get(|| async {
+                    axum::http::Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_RANGE, "bytes */26")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .layer(middleware::from_fn(crate::api::error::normalize_errors));
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/r416")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */26"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert!(body.is_empty(), "416 body must stay empty, got {body:?}");
+    }
+
+    // 6. Strict Range parsing rejects '+' sign and accepts case-insensitive 'BYTES='.
+    assert!(crate::api::file_handlers::parse_byte_range("bytes=+0-+5", 26).is_err());
+    assert!(crate::api::file_handlers::parse_byte_range("bytes=-+5", 26).is_err());
+    assert_eq!(
+        crate::api::file_handlers::parse_byte_range("BYTES=0-4", 26),
+        Ok((0, 4))
+    );
+
+    // 7. Content-Disposition strips control chars, escapes quotes/backslashes, and emits RFC 5987 for UTF-8.
+    let p_utf8 = temp.path().join("utf8.bin");
+    std::fs::write(&p_utf8, payload).unwrap();
+    let f_utf8 = tokio::fs::File::open(&p_utf8).await.unwrap();
+    let resp_utf8 = crate::api::file_handlers::build_download_response(
+        f_utf8,
+        p_utf8,
+        "a\\b\"c\n-café.txt",
+        None,
+        workers.clone(),
+    )
+    .await
+    .unwrap();
+    let cd = resp_utf8
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cd.contains("filename=\"a_b_c-caf_.txt\""), "got {cd}");
+    assert!(cd.contains("filename*=UTF-8''"), "got {cd}");
+
     workers
         .shutdown(std::time::Duration::from_secs(5))
         .await

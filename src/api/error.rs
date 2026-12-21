@@ -106,6 +106,7 @@ fn code_for_status(status: StatusCode) -> ErrorCode {
         408 | 504 => ErrorCode::Timeout,
         409 => ErrorCode::Conflict,
         413 => ErrorCode::PayloadTooLarge,
+        416 => ErrorCode::InvalidRequest,
         429 => ErrorCode::RateLimited,
         503 => ErrorCode::DaemonUnavailable,
         507 => ErrorCode::DiskFull,
@@ -284,6 +285,9 @@ fn classify(mut cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
 pub async fn normalize_errors(request: Request<Body>, next: Next) -> Response {
     let response = next.run(request).await;
     if !response.status().is_client_error() && !response.status().is_server_error() {
+        return response;
+    }
+    if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
         return response;
     }
     let (mut parts, body) = response.into_parts();

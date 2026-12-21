@@ -495,16 +495,27 @@ impl Drop for TempFileCleanupGuard {
 
 /// Parse an HTTP `Range: bytes=...` header (single byte range per RFC 9110).
 pub(crate) fn parse_byte_range(header: &str, total_len: u64) -> Result<(u64, u64), ()> {
-    let spec = header.trim().strip_prefix("bytes=").ok_or(())?.trim();
+    let trimmed = header.trim();
+    let prefix = trimmed.get(..6).ok_or(())?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return Err(());
+    }
+    let spec = trimmed[6..].trim();
     if spec.is_empty() || spec.contains(',') || total_len == 0 {
         return Err(());
     }
     let (start_str, end_str) = spec.split_once('-').ok_or(())?;
     let start_str = start_str.trim();
     let end_str = end_str.trim();
+    let parse_strict_u64 = |s: &str| -> Result<u64, ()> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        s.parse().map_err(|_| ())
+    };
 
     if start_str.is_empty() {
-        let suffix_len: u64 = end_str.parse().map_err(|_| ())?;
+        let suffix_len = parse_strict_u64(end_str)?;
         if suffix_len == 0 {
             return Err(());
         }
@@ -512,20 +523,59 @@ pub(crate) fn parse_byte_range(header: &str, total_len: u64) -> Result<(u64, u64
         return Ok((start, total_len - 1));
     }
 
-    let start: u64 = start_str.parse().map_err(|_| ())?;
+    let start = parse_strict_u64(start_str)?;
     if start >= total_len {
         return Err(());
     }
     let end = if end_str.is_empty() {
         total_len - 1
     } else {
-        let requested_end: u64 = end_str.parse().map_err(|_| ())?;
+        let requested_end = parse_strict_u64(end_str)?;
         if requested_end < start {
             return Err(());
         }
         requested_end.min(total_len - 1)
     };
     Ok((start, end))
+}
+
+fn format_content_disposition(download_name: &str) -> String {
+    let fallback: String = download_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            c if c.is_ascii() => c,
+            _ => '_',
+        })
+        .collect();
+    let fallback = if fallback.is_empty() {
+        "download".to_string()
+    } else {
+        fallback
+    };
+    if download_name
+        .chars()
+        .all(|c| c.is_ascii() && !c.is_control())
+    {
+        return format!("attachment; filename=\"{fallback}\"");
+    }
+    let mut encoded = String::new();
+    for b in download_name.bytes() {
+        // RFC 5987 attr-char subset
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            encoded.push(b as char);
+        } else if !b.is_ascii_control() {
+            encoded.push('%');
+            encoded.push_str(&format!("{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 #[cfg(test)]
@@ -562,8 +612,7 @@ async fn build_download_response_with_guard(
         .map_err(|e| ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "file_handlers"))?
         .len();
 
-    let safe_filename = download_name.replace(['"', '\r', '\n'], "'");
-    let content_disposition = format!("attachment; filename=\"{}\"", safe_filename);
+    let content_disposition = format_content_disposition(download_name);
 
     if let Some(raw_range) = range_header {
         let Ok((start, end)) = parse_byte_range(raw_range, total_len) else {
