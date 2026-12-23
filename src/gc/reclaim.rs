@@ -830,8 +830,12 @@ mod v013_reclaim_tests {
         let banned_owner = test_account(44);
         let id = commit_hosted_shard(&db, &host, banned_owner, 4096, now - 10);
 
-        let mut stats = PeerStats::default();
+        let mut stats = PeerStats {
+            score: -60,
+            ..Default::default()
+        };
         stats.apply_hard_ban(now - 5);
+        assert!(stats.is_cryptographically_banned(now));
         db.put_peer(banned_owner.as_bytes(), &stats).unwrap();
 
         // Place a blocking directory at object_path so delete_for_owner cannot unlink it
@@ -857,15 +861,15 @@ mod v013_reclaim_tests {
         let now = 1_750_000_000u64;
         let (_dir, db, store, host, gc) = make_host_env(10, now).await;
         let stale = test_account(55);
-        let shard_sz = 100 * 1024 * 1024u64;
+        let shard_sz = 8 * 1024 * 1024u64;
         // Offered 10 GiB -> usable 8 GiB -> emergency_margin 409.6 MiB.
-        // Setting physical_available 120 MiB below emergency_disk_floor gives needed_disk_bytes = 120 MiB
-        // and 2x ceiling = 240 MiB, so with free space stuck low GC evicts 3 shards (300 MiB), not all 5.
+        // Setting physical_available 10 MiB below emergency_disk_floor gives needed_disk_bytes = 10 MiB
+        // and 2x ceiling = 20 MiB, so with free space stuck low GC evicts 3 shards (24 MiB), not all 5.
         let usable = 8 * 1024 * 1024 * 1024u64;
         let emergency_margin = (usable / 20).clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
         let emergency_disk_floor = crate::storage::DISK_FLOOR + emergency_margin;
         store.test_set_offered_bytes(Some(10 * 1024 * 1024 * 1024));
-        store.test_set_physical_available_bytes(Some(emergency_disk_floor - 120 * 1024 * 1024));
+        store.test_set_physical_available_bytes(Some(emergency_disk_floor - 10 * 1024 * 1024));
 
         for i in 0..5 {
             commit_hosted_shard(
