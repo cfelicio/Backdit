@@ -1,4 +1,4 @@
-# Backdit Testing & Verification (`v0.1.22`)
+# Backdit Testing & Verification (`v0.1.23`)
 
 This document inventories the automated test coverage currently verified in this repository and clearly separates local/simulated coverage from real-world WAN milestones that remain unproven.
 
@@ -7,11 +7,11 @@ This document inventories the automated test coverage currently verified in this
 ## 1. Automated Test Suite Summary
 
 Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-stream`, `web/`, and `scripts/web-smoke.mjs`):
-- **Rust library unit tests (`src/lib.rs`):** `536` passed, `0` failed, `0` ignored.
+- **Rust library unit tests (`src/lib.rs`):** `542` passed, `0` failed, `0` ignored.
 - **Rust binary unit tests (`src/main.rs`):** `13` passed, `0` failed, `0` ignored.
 - **Rust integration test suites (`tests/*.rs`):** `44` passed across `8` integration binaries (`0` ignored).
 - **Rust doc-tests (`src/`):** `3` passed, `0` failed, `0` ignored.
-- **Total Rust tests:** `596` passed, `0` failed, `0` ignored.
+- **Total Rust tests:** `602` passed, `0` failed, `0` ignored.
 - **Vendored `libp2p-stream` tests (`vendor/libp2p-stream`):** `5` unit + `2` doc-tests passed, `0` failed, `0` ignored.
 - **Frontend unit tests (`web/test/*.test.cjs`):** `49` passed, `0` failed.
 - **Embedded Web UI & API smoke test (`scripts/web-smoke.mjs`):** Automated isolated-CWD end-to-end HTTP verification against the compiled `backdit` binary.
@@ -84,8 +84,8 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo deny check
 cargo machete
 
-# 3. Full Rust test suite (596 tests) + vendored libp2p-stream (5 unit + 2 doc-tests)
-cargo test --manifest-path vendor/libp2p-stream/Cargo.toml
+# 3. Full Rust test suite (602 tests) + vendored libp2p-stream (5 unit + 2 doc-tests)
+cargo test --manifest-path vendor/libp2p-stream/Cargo.toml --locked
 cargo test --locked -- --test-threads=4
 
 # 4. Release binary + isolated embedded Web UI smoke test
