@@ -191,6 +191,10 @@ pub struct Sentinel {
     /// (pruned each cycle to active committed placements; no `metadata.redb` schema change).
     last_audited_placements:
         Arc<std::sync::Mutex<std::collections::HashMap<crate::metadata::PlacementId, u64>>>,
+    /// In-memory per-delete-journal last-attempted sequence so failed offline-host retries
+    /// rotate behind untried or newer delete journals (pruned each cycle; no schema change).
+    last_delete_reap_attempts: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, u64>>>,
+    delete_reap_attempt_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Sentinel {
@@ -243,6 +247,10 @@ impl Sentinel {
             last_audited_placements: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            last_delete_reap_attempts: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            delete_reap_attempt_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

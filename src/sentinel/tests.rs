@@ -1665,7 +1665,7 @@ async fn banned_peer_with_non_repairable_files_settles_offline_repairs_queued() 
 }
 
 #[test]
-fn select_pending_delete_journals_prioritizes_least_recently_updated() {
+fn select_pending_delete_journals_rotates_failed_applying_behind_newer_deletes() {
     use crate::metadata::{JournalEntry, JournalKind, JournalState};
     let mut entries = Vec::new();
     let owner = crate::account::AccountKeys::from_mnemonic(
@@ -1673,30 +1673,50 @@ fn select_pending_delete_journals_prioritizes_least_recently_updated() {
     )
     .unwrap()
     .account_id();
+    // 70 older Applying journals stuck on offline hosts (updated_at 1_000..1_069).
     for i in 0..70u64 {
         entries.push(JournalEntry {
             id: uuid::Uuid::from_u128((1000 + i) as u128),
             owner_account_id: owner,
             kind: JournalKind::Delete,
-            state: JournalState::Prepared,
-            revision: 1,
+            state: JournalState::Applying,
+            revision: 2,
             created_at: 100 + i,
             updated_at: 1_000 + i,
             placements: vec![],
         });
     }
-    let fresh = uuid::Uuid::from_u128(u128::MAX);
+    // Newer Prepared delete created strictly later (updated_at 2_000) for a reachable host.
+    let newer_reachable = uuid::Uuid::from_u128(u128::MAX);
     entries.push(JournalEntry {
-        id: fresh,
+        id: newer_reachable,
         owner_account_id: owner,
         kind: JournalKind::Delete,
         state: JournalState::Prepared,
         revision: 1,
-        created_at: 500,
-        updated_at: 1,
+        created_at: 2_000,
+        updated_at: 2_000,
         placements: vec![],
     });
-    let selected = super::maintenance::select_pending_delete_journals(entries, 64);
-    assert_eq!(selected.len(), 64);
-    assert_eq!(selected[0].id, fresh);
+
+    // Cycle 1: no prior attempts recorded yet; selects the oldest 64 Applying journals.
+    let mut attempts = std::collections::HashMap::new();
+    let cycle1 = super::maintenance::select_pending_delete_journals(entries.clone(), &attempts, 64);
+    assert_eq!(cycle1.len(), 64);
+    assert!(!cycle1.iter().any(|e| e.id == newer_reachable));
+
+    // All 64 offline Applying journals fail and are marked with attempt sequence 1.
+    for e in &cycle1 {
+        attempts.insert(e.id, 1);
+    }
+
+    // Cycle 2: the remaining 6 untried older journals + the newer reachable delete (attempt 0)
+    // must be selected ahead of all 64 previously failed Applying journals.
+    let cycle2 = super::maintenance::select_pending_delete_journals(entries, &attempts, 64);
+    assert_eq!(cycle2.len(), 64);
+    assert!(
+        cycle2[..7].iter().any(|e| e.id == newer_reachable),
+        "newer untried delete must not be starved behind 64 failed Applying journals"
+    );
+    assert_eq!(cycle2[6].id, newer_reachable);
 }

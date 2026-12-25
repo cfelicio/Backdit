@@ -2,15 +2,23 @@ use super::*;
 
 pub(super) fn select_pending_delete_journals(
     entries: Vec<crate::metadata::JournalEntry>,
+    last_attempts: &std::collections::HashMap<uuid::Uuid, u64>,
     limit: usize,
 ) -> Vec<crate::metadata::JournalEntry> {
     let mut pending: Vec<_> = entries
         .into_iter()
         .filter(|e| e.kind == crate::metadata::JournalKind::Delete && !e.state.is_terminal())
         .collect();
-    // Process least-recently-updated deletes first so 64 offline-host retries cannot
-    // starve newer deletes for reachable hosts.
-    pending.sort_by_key(|e| (e.updated_at, e.created_at, e.id));
+    // Process untried deletes first (attempt 0), then least-recently-attempted, so
+    // 64 offline-host Applying retries rotate behind newer deletes for reachable hosts.
+    pending.sort_by_key(|e| {
+        (
+            last_attempts.get(&e.id).copied().unwrap_or(0),
+            e.updated_at,
+            e.created_at,
+            e.id,
+        )
+    });
     pending.truncate(limit);
     pending
 }
@@ -791,7 +799,28 @@ impl Sentinel {
             return;
         };
         let pending = match self.db.unfinished_journals() {
-            Ok(entries) => select_pending_delete_journals(entries, MAX_REAPED_DELETES_PER_CYCLE),
+            Ok(entries) => {
+                let active_delete_ids: HashSet<uuid::Uuid> = entries
+                    .iter()
+                    .filter(|e| {
+                        e.kind == crate::metadata::JournalKind::Delete && !e.state.is_terminal()
+                    })
+                    .map(|e| e.id)
+                    .collect();
+                let attempts_snapshot = {
+                    let mut attempts = self
+                        .last_delete_reap_attempts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    attempts.retain(|id, _| active_delete_ids.contains(id));
+                    attempts.clone()
+                };
+                select_pending_delete_journals(
+                    entries,
+                    &attempts_snapshot,
+                    MAX_REAPED_DELETES_PER_CYCLE,
+                )
+            }
             Err(err) => {
                 debug!(%err, "Failed listing unfinished delete journals");
                 return;
@@ -844,13 +873,13 @@ impl Sentinel {
 
         if !to_retry.is_empty() {
             let db = self.db.clone();
-            let results: Vec<bool> = stream::iter(to_retry)
+            let results: Vec<(uuid::Uuid, bool)> = stream::iter(to_retry)
                 .map(|jid| {
                     let db = db.clone();
                     let pool = pool.clone();
                     let workers = workers.clone();
                     async move {
-                        crate::controller::placements::operations::execute_delete_journal_with_pool(
+                        let ok = crate::controller::placements::operations::execute_delete_journal_with_pool(
                             &db,
                             &pool,
                             &workers,
@@ -859,13 +888,29 @@ impl Sentinel {
                             jid,
                         )
                         .await
-                        .is_ok()
+                        .is_ok();
+                        (jid, ok)
                     }
                 })
                 .buffer_unordered(4)
                 .collect()
                 .await;
-            completed += results.into_iter().filter(|ok| *ok).count();
+            let attempt_seq = self
+                .delete_reap_attempt_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            let mut attempts = self
+                .last_delete_reap_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (jid, ok) in results {
+                if ok {
+                    attempts.remove(&jid);
+                    completed += 1;
+                } else {
+                    attempts.insert(jid, attempt_seq);
+                }
+            }
         }
 
         if completed > 0 || expired > 0 {
