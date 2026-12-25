@@ -36,6 +36,8 @@ export function FolderPickerModal({
   const [selectedIsFile, setSelectedIsFile] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const loadSeqRef = useRef(0);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const loadPath = useCallback(async (target?: string) => {
     const seq = ++loadSeqRef.current;
@@ -89,14 +91,14 @@ export function FolderPickerModal({
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     inputRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
       opener?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
