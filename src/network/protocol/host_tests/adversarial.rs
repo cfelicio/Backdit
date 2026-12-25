@@ -896,27 +896,36 @@ async fn test_peer_rpc_rate_limiter_audit_get_burst_refill_and_host_rejection() 
 
     let mut audit_passed = 0usize;
     let mut audit_limited = false;
-    for i in 0..45 {
-        let req = operation(
-            &f.service,
-            &f.owner,
-            sid,
-            RequestOperation::Audit {
-                placement: id,
-                block_index: 0,
-                challenge: [i as u8 + 1; 32],
-            },
-        )
+    // Run batches of 4 concurrent requests (< MAX_HOST_JOBS = 8) so CPU contention during
+    // parallel test runs cannot slow sequential calls below the Audit token refill rate.
+    for batch_idx in 0..25 {
+        let batch = futures::future::join_all((0..4).map(|j| {
+            let nonce = (batch_idx * 4 + j) as u8;
+            operation(
+                &f.service,
+                &f.owner,
+                sid,
+                RequestOperation::Audit {
+                    placement: id,
+                    block_index: 0,
+                    challenge: [nonce.wrapping_add(1); 32],
+                },
+            )
+        }))
         .await;
-        match req.control.body {
-            ResponseOperation::Audit { .. } => audit_passed += 1,
-            ResponseOperation::Error {
-                code: RemoteError::ResourceUnavailable,
-            } => {
-                audit_limited = true;
-                break;
+        for req in batch {
+            match req.control.body {
+                ResponseOperation::Audit { .. } => audit_passed += 1,
+                ResponseOperation::Error {
+                    code: RemoteError::ResourceUnavailable,
+                } => {
+                    audit_limited = true;
+                }
+                other => panic!("unexpected audit response: {other:?}"),
             }
-            other => panic!("unexpected audit response: {other:?}"),
+        }
+        if audit_limited {
+            break;
         }
     }
     assert!(
