@@ -900,6 +900,76 @@ async fn sentinel_detects_on_disk_bitrot_no_flicker_hedged_download_and_heals() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_that_vanishes_before_its_first_audit_goes_offline_and_is_repaired_around() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let mut hosts = Vec::new();
+        for entropy in 146..160 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(160).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("vanished.bin");
+        tokio::fs::write(&input, b"VANISHED_HOST_".repeat(256))
+            .await
+            .unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+
+        // One host disappears for good before the owner's first audit cycle.
+        let gone = hosts.remove(0);
+        let gone_peer = gone.peer().to_bytes();
+        gone.stop().await;
+
+        let sentinel = crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        )
+        .with_identity_bundle(owner.disk.identity.clone())
+        .with_placement_pool(controller.placement_clients())
+        .with_durability_monitor(controller.durability_monitor());
+        let now = crate::common::time::unix_timestamp().unwrap();
+        sentinel.run_risk_based_audits(now).await;
+        let mut queued = std::collections::HashSet::new();
+        sentinel.check_offline_bans(now, &mut queued).await;
+        assert!(
+            owner.db.repair_job(key).unwrap().is_none(),
+            "a short outage must not trigger repairs"
+        );
+
+        let later = now + 13 * 3600;
+        sentinel.check_offline_bans(later, &mut queued).await;
+        let stats = owner.db.get_peer(&gone_peer).unwrap().unwrap();
+        assert_eq!(stats.last_successful_audit, 0);
+        assert!(stats.is_offline(later));
+        assert!(
+            owner.db.repair_job(key).unwrap().is_some(),
+            "the vanished host's piece must be queued for replacement"
+        );
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sentinel_detects_reframed_inner_payload_bitrot_and_heals() {
     tokio::time::timeout(Duration::from_secs(180), async {
         // Launch 15 hosts with host_store_encryption = false so we can rewrite a valid outer

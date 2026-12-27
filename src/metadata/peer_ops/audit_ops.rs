@@ -31,10 +31,10 @@ fn compute_next_offline_check_due(stats: &PeerStats, now: u64) -> u64 {
         return u64::MAX;
     }
 
-    // If we have never successfully contacted them, offline-bans are suppressed.
-    if stats.last_successful_audit == 0 {
+    // Offline-bans are suppressed for peers we never tried to audit.
+    let Some(baseline) = stats.offline_baseline() else {
         return u64::MAX;
-    }
+    };
 
     // If we've already queued repairs for the offline event, we don't need to keep
     // re-checking until a successful audit pass resets the flag.
@@ -47,9 +47,7 @@ fn compute_next_offline_check_due(stats: &PeerStats, now: u64) -> u64 {
     } else {
         FRESH_SOFT_BAN_HOURS
     };
-    let due = stats
-        .last_successful_audit
-        .saturating_add(threshold_hours.saturating_mul(3600));
+    let due = baseline.saturating_add(threshold_hours.saturating_mul(3600));
 
     // If already due (peer is offline), retry at a small cadence so queue-overflow
     // repairs can be re-attempted.

@@ -254,15 +254,9 @@ impl PeerStats {
         }
 
         // Priority 3: Offline detection based on liveness signals
-        // Use last_successful_audit as canonical liveness
-        let liveness = self.last_successful_audit;
-
-        // Grace period: Don't offline-ban peers that have never been successfully contacted.
-        // This prevents false positives for peers added via DHT discovery but never reached.
-        // They can still be score-banned if audits explicitly fail.
-        if liveness == 0 {
+        let Some(liveness) = self.offline_baseline() else {
             return BanReason::None;
-        }
+        };
 
         let hours_offline = now.saturating_sub(liveness) / 3600;
 
@@ -297,8 +291,24 @@ impl PeerStats {
         BanReason::None
     }
 
+    /// Timestamp from which offline time is counted, or `None` when offline detection does not
+    /// apply to this peer yet.
+    ///
+    /// The last passed audit is canonical. A host that took our pieces but vanished before
+    /// passing its first audit has none, so its last contact counts once an audit has failed to
+    /// reach it. Peers we never audited (e.g. only discovered via the DHT) stay exempt.
+    pub fn offline_baseline(&self) -> Option<u64> {
+        if self.last_successful_audit > 0 {
+            Some(self.last_successful_audit)
+        } else if self.is_currently_unreachable && self.last_seen > 0 {
+            Some(self.last_seen)
+        } else {
+            None
+        }
+    }
+
     /// Returns true if peer is offline based on liveness signals.
-    /// Uses last_successful_audit timestamp.
+    /// Uses the [`Self::offline_baseline`] timestamp.
     pub fn is_offline(&self, now: u64) -> bool {
         matches!(
             self.ban_state(now),
