@@ -336,6 +336,7 @@ pub async fn upload_local(
             state.workers.spawn(async move {
                 let pack_limit = crate::packs::PACK_TARGET - crate::packs::PACK_HEADER_BYTES;
                 let mut builder: Option<crate::controller::packs::PackBuilder> = None;
+                let mut unpacked = Vec::new();
 
                 for (file_path, file_name, size) in files {
                     if size > pack_limit {
@@ -366,19 +367,33 @@ pub async fn upload_local(
                             Ok(pack) => builder = Some(pack),
                             Err(error) => {
                                 tracing::warn!(%error, "PackBuilder initialization failed during local folder upload");
-                                return;
+                                break;
                             }
                         }
                     }
                     if let Some(pack) = builder.as_mut()
-                        && let Err(error) = pack.append_path(&file_path, file_name).await
+                        && let Err(error) = pack.append_path(&file_path, file_name.clone()).await
                     {
-                        tracing::warn!(path = %file_path.display(), %error, "Failed appending local file to pack");
-                        builder.take();
+                        tracing::warn!(path = %file_path.display(), %error, "Failed appending local file to pack; will retry it individually");
+                        unpacked.push((file_path, file_name));
                     }
                 }
                 if let Some(pack) = builder.take() {
                     flush_local_pack(&ctrl, pack).await;
+                }
+                // Files that were locked, changed, or outgrew their pack get one direct attempt.
+                for (file_path, file_name) in unpacked {
+                    if let Err(error) = ctrl
+                        .upload_local_file_with_profile(
+                            file_path.clone(),
+                            Some(file_name),
+                            profile,
+                            None,
+                        )
+                        .await
+                    {
+                        tracing::warn!(path = %file_path.display(), %error, "Local file was not backed up during folder upload");
+                    }
                 }
             });
             ("directory".to_string(), display, count)
