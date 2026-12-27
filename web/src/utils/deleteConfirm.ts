@@ -1,19 +1,37 @@
-/**
- * Type-safe TypeScript facade for two-step file delete confirmation.
- * Single source of truth for runtime copy & transitions: `./deleteConfirm.cjs`.
- */
-// @ts-expect-error - CommonJS runtime module import
-import deleteConfirmCjs from './deleteConfirm.cjs';
+// Pure state helpers and copy for two-step file delete confirmation.
+export const DELETE_CONFIRM_COPY =
+  'Permanently deletes this backup from remote hosts. This cannot be undone.';
 
-export const DELETE_CONFIRM_COPY: string = deleteConfirmCjs.DELETE_CONFIRM_COPY;
-export const requestDeleteConfirm: <T extends { id: string }>(
-    state: { pendingFile: T | null },
-    file: T | null
-) => { pendingFile: T | null } = deleteConfirmCjs.requestDeleteConfirm;
-export const cancelDeleteConfirm: <T>() => { pendingFile: T | null } =
-    deleteConfirmCjs.cancelDeleteConfirm;
-export const executeConfirmedDelete: <T extends { id: string }>(
-    state: { pendingFile: T | null },
-    onDelete: (id: string) => void
-) => { deletedId: string | null; nextState: { pendingFile: T | null } } =
-    deleteConfirmCjs.executeConfirmedDelete;
+export interface DeleteConfirmState<T> {
+  pendingFile: T | null;
+}
+
+export function createDeleteConfirmState<T>(): DeleteConfirmState<T> {
+  return { pendingFile: null };
+}
+
+export function requestDeleteConfirm<T extends { id: string }>(
+  state: DeleteConfirmState<T>,
+  file: T | null
+): DeleteConfirmState<T> {
+  if (!file || !file.id) {
+    return state;
+  }
+  return { pendingFile: file };
+}
+
+export function cancelDeleteConfirm<T>(): DeleteConfirmState<T> {
+  return { pendingFile: null };
+}
+
+export function executeConfirmedDelete<T extends { id: string }>(
+  state: DeleteConfirmState<T>,
+  onDelete: (id: string) => void
+): { deletedId: string | null; nextState: DeleteConfirmState<T> } {
+  if (!state || !state.pendingFile || !state.pendingFile.id) {
+    return { deletedId: null, nextState: { pendingFile: null } };
+  }
+  const deletedId = state.pendingFile.id;
+  onDelete(deletedId);
+  return { deletedId, nextState: { pendingFile: null } };
+}

@@ -1,12 +1,12 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
   ApiError,
   classifyErrorOrigin,
   errorEnvelope,
   localFailure,
   normalizeApiError,
-} = require('../src/utils/errors.cjs');
+} from '../src/utils/errors.ts';
 
 test('normalizeApiError preserves existing ApiError instance', () => {
   const original = new ApiError(localFailure('disk_full', 'Out of space', 'Storage root is full', false), 507);

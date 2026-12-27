@@ -1,11 +1,11 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
   middleEllipsis,
   formatAccountIdHex,
   formatAgeSeconds,
   computeLedgerGibHours,
-} = require('../src/utils/formatters.cjs');
+} from '../src/utils/formatters.ts';
 
 test('middleEllipsis truncates long IDs cleanly and preserves short strings', () => {
   assert.equal(middleEllipsis('short-id', 8, 8), 'short-id');

@@ -1,6 +1,6 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { classifyFileDurability } = require('../src/utils/durability.cjs');
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import { classifyFileDurability } from '../src/utils/durability.ts';
 
 test('passive committed file maps to calm neutral Awaiting Audit with backend reason tooltip', () => {
   const reason =

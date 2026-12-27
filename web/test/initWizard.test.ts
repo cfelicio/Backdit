@@ -1,12 +1,12 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
   defaultChunksDirForDataDir,
   validateNetworkStorageStep,
   parseBootnodeInput,
   buildInitPayload,
   formatDiscoveredCapsuleBanner,
-} = require('../src/utils/initWizard.cjs');
+} from '../src/utils/initWizard.ts';
 
 test('defaultChunksDirForDataDir appends platform separator + chunks', () => {
   assert.equal(

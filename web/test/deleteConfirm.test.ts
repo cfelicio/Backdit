@@ -1,13 +1,13 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
 
-const {
+import {
     DELETE_CONFIRM_COPY,
     createDeleteConfirmState,
     requestDeleteConfirm,
     cancelDeleteConfirm,
     executeConfirmedDelete,
-} = require('../src/utils/deleteConfirm.cjs');
+} from '../src/utils/deleteConfirm.ts';
 
 test('inline delete requires explicit confirmation before deleting', () => {
     const deletedIds = [];

@@ -1,12 +1,12 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { BIP39_ENGLISH_WORDS, BIP39_WORD_SET } = require('../src/utils/bip39Wordlist.cjs');
-const {
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import { BIP39_ENGLISH_WORDS, BIP39_WORD_SET } from '../src/utils/bip39Wordlist.ts';
+import {
   parseMnemonicPaste,
   isValidBip39Word,
   suggestBip39Words,
   validateMnemonicSlots,
-} = require('../src/utils/bip39Parse.cjs');
+} from '../src/utils/bip39Parse.ts';
 
 test('BIP39 wordlist contains exact 2048 canonical English words', () => {
   assert.equal(BIP39_ENGLISH_WORDS.length, 2048);

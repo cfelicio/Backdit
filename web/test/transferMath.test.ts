@@ -1,12 +1,12 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
   formatBytes,
   formatDuration,
   calculatePercent,
   calculateEta,
   calculateSpeed,
-} = require('../src/utils/transferMath.cjs');
+} from '../src/utils/transferMath.ts';
 
 test('formatBytes handles zero, boundary, and large sizes', () => {
   assert.equal(formatBytes(0), '0 B');

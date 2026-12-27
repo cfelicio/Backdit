@@ -1,9 +1,9 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
   sanitizeFilename,
   isSafeRelativePath,
-} = require('../src/utils/pathSanitizer.cjs');
+} from '../src/utils/pathSanitizer.ts';
 
 test('sanitizeFilename removes Windows invalid characters and control chars', () => {
   assert.equal(sanitizeFilename('normal_file.txt'), 'normal_file.txt');

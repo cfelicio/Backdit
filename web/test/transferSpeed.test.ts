@@ -1,11 +1,11 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
   updateEmaSpeedSample,
   formatTransferRate,
   computeSmoothedEtaSeconds,
   formatSmoothedEta,
-} = require('../src/utils/transferSpeed.cjs');
+} from '../src/utils/transferSpeed.ts';
 
 test('EMA speed tracker smooths throughput across intervals and handles resets', () => {
   let state = updateEmaSpeedSample(null, 0, 1000);

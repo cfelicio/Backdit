@@ -1,9 +1,9 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
 
-const fs = require('node:fs');
-const path = require('node:path');
-const {
+import fs from 'node:fs';
+import path from 'node:path';
+import {
   MAX_QUOTA_GB,
   shouldMountTransferProvider,
   validateQuotaInput,
@@ -13,7 +13,7 @@ const {
   isQuotaEnvLocked,
   buildCompletedTransferHistoryItem,
   resolvePeerBanBanner,
-} = require('../src/utils/settingsState.cjs');
+} from '../src/utils/settingsState.ts';
 
 test('TransferProvider mounts only after authentication and initialization complete (AUD-002)', () => {
   assert.equal(
@@ -133,7 +133,7 @@ test('Completed and failed transfer history preserves filename, size, started_at
   assert.equal(failedUp.error, 'Disconnected');
 
   const transferSrc = fs.readFileSync(
-    path.join(__dirname, '../src/context/TransferContext.tsx'),
+    path.join(import.meta.dirname, '../src/context/TransferContext.tsx'),
     'utf8'
   );
   assert.match(transferSrc, /localDownloadsRef/);
@@ -159,14 +159,14 @@ test('Env-locked storage quota disables controls and Nodes separates ban success
   assert.equal(resolvePeerBanBanner({ notice: null, error: null }), null);
 
   const settingsSrc = fs.readFileSync(
-    path.join(__dirname, '../src/components/settings/GeneralSettingsTab.tsx'),
+    path.join(import.meta.dirname, '../src/components/settings/GeneralSettingsTab.tsx'),
     'utf8'
   );
   assert.match(settingsSrc, /const quotaLocked =/);
   assert.match(settingsSrc, /disabled=\{quotaLocked\}/);
 
   const nodesSrc = fs.readFileSync(
-    path.join(__dirname, '../src/components/Nodes.tsx'),
+    path.join(import.meta.dirname, '../src/components/Nodes.tsx'),
     'utf8'
   );
   assert.match(nodesSrc, /setBanActionNotice\(res\.message\)/);

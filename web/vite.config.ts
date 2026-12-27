@@ -19,28 +19,9 @@ function preserveDistGitkeepPlugin(): Plugin {
   };
 }
 
-// Wrap workspace .cjs utility modules as ESM default exports during `vite` dev.
-// Production builds (`vite build`) use Rollup's native CommonJS plugin.
-function devCommonjsUtilsPlugin(): Plugin {
-  return {
-    name: "dev-commonjs-utils",
-    apply: "serve",
-    transform(code, id) {
-      const cleanId = id.split("?", 1)[0];
-      if (!cleanId.endsWith(".cjs") || cleanId.includes("node_modules")) {
-        return null;
-      }
-      return {
-        code: `const module = { exports: {} };\nconst exports = module.exports;\n${code}\nexport default module.exports;\n`,
-        map: null,
-      };
-    },
-  };
-}
-
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [devCommonjsUtilsPlugin(), preserveDistGitkeepPlugin(), react(), tailwindcss()],
+  plugins: [preserveDistGitkeepPlugin(), react(), tailwindcss()],
   clearScreen: false,
   server: {
     port: 1420,

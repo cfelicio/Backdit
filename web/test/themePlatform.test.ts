@@ -1,10 +1,10 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const {
+﻿import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
   normalizeThemePreference,
   resolveEffectiveTheme,
-} = require('../src/utils/theme.cjs');
-const {
+} from '../src/utils/theme.ts';
+import {
   TOKEN_SESSION_KEY,
   TOKEN_REMEMBER_KEY,
   getPlatformCapabilities,
@@ -12,7 +12,7 @@ const {
   saveBrowserToken,
   clearBrowserToken,
   extractLaunchCodeFromHash,
-} = require('../src/utils/platform.cjs');
+} from '../src/utils/platform.ts';
 
 function createMockStorage() {
   const map = new Map();
