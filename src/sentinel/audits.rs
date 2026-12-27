@@ -5,6 +5,10 @@ use crate::network::protocol::RemoteError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuditErrorClass {
     Unreachable,
+    /// The host answered, but is too busy to prove this piece right now.
+    Busy,
+    /// The host answered that it cannot read this piece (e.g. a disk I/O error).
+    Unreadable,
     Evicted,
     Failed,
 }
@@ -13,10 +17,9 @@ pub(super) fn classify_audit_rpc_error(err: &NetworkError) -> AuditErrorClass {
     match err {
         NetworkError::PeerUnreachable(_)
         | NetworkError::ChannelClosed
-        | NetworkError::ResourceUnavailable
-        | NetworkError::PlacementRejected(
-            RemoteError::ResourceUnavailable | RemoteError::Internal,
-        ) => AuditErrorClass::Unreachable,
+        | NetworkError::ResourceUnavailable => AuditErrorClass::Unreachable,
+        NetworkError::PlacementRejected(RemoteError::ResourceUnavailable) => AuditErrorClass::Busy,
+        NetworkError::PlacementRejected(RemoteError::Internal) => AuditErrorClass::Unreadable,
         NetworkError::PlacementRejected(RemoteError::Evicted) => AuditErrorClass::Evicted,
         _ => AuditErrorClass::Failed,
     }
@@ -53,6 +56,21 @@ pub(super) fn select_lra_plus_random_placements<R: rand::Rng + ?Sized>(
         selected.push(rest.swap_remove(rand_idx));
     }
     selected
+}
+
+/// Counts a "busy" audit reply for `id` and returns `true` once the host has given
+/// [`MAX_CONSECUTIVE_BUSY_AUDITS`] in a row, which also restarts the count.
+pub(super) fn note_busy_audit(
+    busy: &mut std::collections::HashMap<crate::metadata::PlacementId, u8>,
+    id: crate::metadata::PlacementId,
+) -> bool {
+    let count = busy.entry(id).or_insert(0);
+    *count += 1;
+    if *count < MAX_CONSECUTIVE_BUSY_AUDITS {
+        return false;
+    }
+    busy.remove(&id);
+    true
 }
 
 /// Prunes in-memory LRA audit timestamps to only active committed placements.
@@ -121,6 +139,9 @@ impl Sentinel {
                 HashMap::new()
             };
         let last_audited_snapshot = Arc::new(last_audited_snapshot);
+        if let Ok(mut busy) = self.busy_audits.lock() {
+            busy.retain(|id, _| active_placement_ids.contains(id));
+        }
 
         let mut placements_by_peer: HashMap<Vec<u8>, Vec<PlacementRecord>> = HashMap::new();
         for row in committed_placements {
@@ -198,6 +219,7 @@ impl Sentinel {
                 let full_fetches_this_cycle = full_fetches_this_cycle.clone();
                 let bw_cfg = bw_cfg.clone();
                 let last_audited_snapshot = Arc::clone(&last_audited_snapshot);
+                let busy_audits = Arc::clone(&self.busy_audits);
 
                 async move {
                     let mut out = PeerAuditOutcome {
@@ -397,6 +419,22 @@ impl Sentinel {
                         };
 
                         out.touched_files.insert(placement.file_id);
+                        let error_class = rpc_result.as_ref().err().map(classify_audit_rpc_error);
+                        // A host that answers but keeps failing to prove one piece would otherwise
+                        // hold up that piece's repair forever while its other pieces pass.
+                        let give_up_on_piece = match error_class {
+                            Some(AuditErrorClass::Unreadable) => true,
+                            Some(AuditErrorClass::Busy) => busy_audits
+                                .lock()
+                                .is_ok_and(|mut busy| note_busy_audit(&mut busy, placement.id)),
+                            Some(AuditErrorClass::Unreachable) => false,
+                            _ => {
+                                if let Ok(mut busy) = busy_audits.lock() {
+                                    busy.remove(&placement.id);
+                                }
+                                false
+                            }
+                        };
                         match rpc_result {
                             Ok(draining_deadline) => {
                                 out.audited_placements.push(placement.id);
@@ -488,8 +526,30 @@ impl Sentinel {
                                     }
                                 }
                             }
-                            Err(ref err)
-                                if classify_audit_rpc_error(err) == AuditErrorClass::Unreachable =>
+                            Err(err) if give_up_on_piece => {
+                                warn!(
+                                    placement = %placement.id,
+                                    peer = ?hex::encode(&peer_id),
+                                    error = %err,
+                                    "Risk audit: host answers but cannot prove this piece; neutral score, queuing replacement repair"
+                                );
+                                if verification_type == AuditVerification::FullFetch {
+                                    metrics::inc_outbound_audit_unreachable();
+                                }
+                                out.failed_placements.insert(placement.id);
+                                out.audited_placements.push(placement.id);
+                                out.failed_stripes.insert((
+                                    placement.file_id,
+                                    placement.file_version_id,
+                                    placement.chunk_index as u32,
+                                ));
+                                unreachable += 1;
+                            }
+                            Err(_)
+                                if matches!(
+                                    error_class,
+                                    Some(AuditErrorClass::Unreachable | AuditErrorClass::Busy)
+                                ) =>
                             {
                                 debug!(
                                     "Risk audit: peer {:?} unreachable during RPC (no penalty)",
@@ -501,9 +561,7 @@ impl Sentinel {
                                 out.unreachable_placements.insert(placement.id);
                                 unreachable += 1;
                             }
-                            Err(ref err)
-                                if classify_audit_rpc_error(err) == AuditErrorClass::Evicted =>
-                            {
+                            Err(_) if error_class == Some(AuditErrorClass::Evicted) => {
                                 info!(
                                     placement = %placement.id,
                                     peer = ?hex::encode(&peer_id),

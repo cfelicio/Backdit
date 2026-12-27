@@ -66,6 +66,9 @@ pub const MAX_FULL_FETCHES_PER_PEER_PER_CYCLE: usize = 2;
 /// Maximum due peers audited per Sentinel cycle (prioritized Suspect -> Intern -> Tenured).
 pub const MAX_AUDITS_PER_CYCLE: usize = 256;
 
+/// Consecutive "busy" replies for one piece before Sentinel queues its replacement.
+pub const MAX_CONSECUTIVE_BUSY_AUDITS: u8 = 3;
+
 /// Bounded concurrency for per-peer risk audits inside Sentinel.
 pub const RISK_AUDIT_CONCURRENCY: usize = 4;
 
@@ -191,6 +194,8 @@ pub struct Sentinel {
     /// (pruned each cycle to active committed placements; no `metadata.redb` schema change).
     last_audited_placements:
         Arc<std::sync::Mutex<std::collections::HashMap<crate::metadata::PlacementId, u64>>>,
+    /// In-memory count of consecutive "busy" audit replies per placement (pruned each cycle).
+    busy_audits: Arc<std::sync::Mutex<std::collections::HashMap<crate::metadata::PlacementId, u8>>>,
     /// In-memory per-delete-journal last-attempted sequence so failed offline-host retries
     /// rotate behind untried or newer delete journals (pruned each cycle; no schema change).
     last_delete_reap_attempts: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, u64>>>,
@@ -247,6 +252,7 @@ impl Sentinel {
             last_audited_placements: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            busy_audits: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             last_delete_reap_attempts: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),

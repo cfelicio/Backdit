@@ -618,6 +618,95 @@ async fn audit_file_and_healthy_repair_clear_stale_pressure_and_worker_keeps_man
     .unwrap();
 }
 
+// Windows reports this damage as a missing file instead of an I/O error.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn piece_the_host_cannot_read_is_replaced_without_a_penalty() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        // 14 hosts for the upload + 1 spare for the replacement.
+        let mut hosts = Vec::new();
+        for entropy in 100..115 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let owner = Disk::new(115).launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+        let input = owner.disk.temp.path().join("unreadable.bin");
+        tokio::fs::write(&input, b"UNREADABLE_PIECE_".repeat(256))
+            .await
+            .unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        let victim_row = &rows[0].1;
+        let victim = hosts
+            .iter()
+            .find(|h| {
+                h.disk.identity.account().account_id()
+                    == victim_row.host.as_ref().unwrap().account_id
+            })
+            .unwrap();
+
+        // With a file where the piece's folder should be, reading fails with an I/O error, like
+        // on a bad sector: the host answers every request for it with `RemoteError::Internal`.
+        let path = find_hosted_file_path(&victim.disk.temp.path().join("hosted"), victim_row.id);
+        let folder = path.parent().unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        std::fs::write(folder, b"").unwrap();
+
+        crate::sentinel::Sentinel::new(
+            owner.db.clone(),
+            owner.network.handle.clone(),
+            owner.disk.config.clone(),
+        )
+        .with_identity_bundle(owner.disk.identity.clone())
+        .with_placement_pool(controller.placement_clients())
+        .with_durability_monitor(controller.durability_monitor())
+        .run_risk_based_audits(crate::common::time::unix_timestamp().unwrap())
+        .await;
+
+        let stats = owner
+            .db
+            .get_peer(&victim.peer().to_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stats.score, 0,
+            "an unreadable piece is not proof of cheating"
+        );
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+        assert!(
+            owner.db.repair_job(key).unwrap().is_some(),
+            "the unreadable piece must be queued for replacement"
+        );
+        assert_eq!(
+            controller.repair_stripe(key).await.unwrap(),
+            crate::controller::repair::RepairOutcome::Repaired(1)
+        );
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 fn find_hosted_file_path(root: &std::path::Path, placement_id: PlacementId) -> std::path::PathBuf {
     let target = format!("{placement_id}.hosted");
     let mut stack = vec![root.to_path_buf()];
