@@ -7,7 +7,6 @@ import { useTheme } from '../context/ThemeContext';
 import { useAdvancedMode } from '../context/AdvancedModeContext';
 import { BrandMark } from './BrandMark';
 import { isNewerVersion } from '../utils/integrityAlerts';
-// @ts-ignore - package.json version import
 import { version as APP_VERSION } from '../../package.json';
 import { TransferProgress } from './TransferProgress';
 
