@@ -147,7 +147,27 @@ enum LocalUploadTarget {
     Directory {
         root: std::path::PathBuf,
         files: Vec<(std::path::PathBuf, String, u64)>,
+        skipped: SkippedEntries,
     },
+}
+
+const MAX_REPORTED_SKIPS: usize = 100;
+
+/// Folder entries left out of a backup, so the caller can be told instead of guessing.
+#[derive(Default)]
+struct SkippedEntries {
+    count: usize,
+    examples: Vec<String>,
+}
+
+impl SkippedEntries {
+    fn add(&mut self, path: &std::path::Path, reason: impl std::fmt::Display) {
+        tracing::warn!(path = %path.display(), %reason, "Skipped during local folder backup");
+        self.count += 1;
+        if self.examples.len() < MAX_REPORTED_SKIPS {
+            self.examples.push(format!("{}: {reason}", path.display()));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -167,6 +187,8 @@ fn collect_local_dir_files(
     protected_roots: &[std::path::PathBuf],
     visited_dirs: &mut std::collections::HashSet<std::path::PathBuf>,
     out: &mut Vec<(std::path::PathBuf, String, u64)>,
+    skipped: &mut SkippedEntries,
+    max_files: usize,
 ) -> Result<(), ApiError> {
     let canonical = std::fs::canonicalize(dir)
         .map_err(|e| ApiError::from_source(StatusCode::BAD_REQUEST, e, "upload_local_dir"))?;
@@ -179,27 +201,49 @@ fn collect_local_dir_files(
     if !visited_dirs.insert(canonical.clone()) {
         return Ok(());
     }
-    let mut entries: Vec<_> = std::fs::read_dir(&canonical)
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&canonical)
         .map_err(|e| ApiError::from_source(StatusCode::BAD_REQUEST, e, "upload_local_dir"))?
-        .filter_map(Result::ok)
-        .collect();
+    {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) => skipped.add(&canonical, error),
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        if out.len() >= MAX_LOCAL_DIR_FILES {
-            break;
-        }
         let path = entry.path();
-        let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
-            continue;
+        let sym_meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                skipped.add(&path, error);
+                continue;
+            }
         };
         if sym_meta.file_type().is_symlink() || is_reparse_point(&sym_meta) {
+            skipped.add(&path, "links are not followed");
             continue;
         }
         if sym_meta.is_dir() {
-            collect_local_dir_files(&path, protected_roots, visited_dirs, out)?;
-        } else if sym_meta.is_file() {
-            let Ok(canonical_file) = std::fs::canonicalize(&path) else {
+            if let Err(error) = std::fs::read_dir(&path) {
+                skipped.add(&path, error);
                 continue;
+            }
+            collect_local_dir_files(
+                &path,
+                protected_roots,
+                visited_dirs,
+                out,
+                skipped,
+                max_files,
+            )?;
+        } else if sym_meta.is_file() {
+            let canonical_file = match std::fs::canonicalize(&path) {
+                Ok(canonical) => canonical,
+                Err(error) => {
+                    skipped.add(&path, error);
+                    continue;
+                }
             };
             if is_within_protected_roots(&canonical_file, protected_roots) {
                 return Err(ApiError::new(
@@ -207,18 +251,29 @@ fn collect_local_dir_files(
                     "Uploading Backdit internal config, metadata, or shard storage directories is forbidden",
                 ));
             }
-            if std::fs::File::open(&canonical_file).is_err() {
+            if let Err(error) = std::fs::File::open(&canonical_file) {
+                skipped.add(&path, error);
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.is_empty() || matches!(name.as_str(), "." | "..") {
                 continue;
             }
+            if out.len() >= max_files {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Folder has more than {max_files} files; nothing was queued. Back up its subfolders separately"
+                    ),
+                ));
+            }
             out.push((
                 canonical_file,
                 truncate_pack_member_name(&name),
                 sym_meta.len(),
             ));
+        } else {
+            skipped.add(&path, "not a regular file");
         }
     }
     Ok(())
@@ -294,7 +349,15 @@ pub async fn upload_local(
                 }
                 let mut visited = std::collections::HashSet::new();
                 let mut files = Vec::new();
-                collect_local_dir_files(&canonical, &protected_roots, &mut visited, &mut files)?;
+                let mut skipped = SkippedEntries::default();
+                collect_local_dir_files(
+                    &canonical,
+                    &protected_roots,
+                    &mut visited,
+                    &mut files,
+                    &mut skipped,
+                    MAX_LOCAL_DIR_FILES,
+                )?;
                 if files.is_empty() {
                     return Err(ApiError::new(
                         StatusCode::BAD_REQUEST,
@@ -304,6 +367,7 @@ pub async fn upload_local(
                 Ok(LocalUploadTarget::Directory {
                     root: canonical,
                     files,
+                    skipped,
                 })
             } else {
                 Err(ApiError::new(
@@ -317,6 +381,7 @@ pub async fn upload_local(
             ApiError::from_source(StatusCode::INTERNAL_SERVER_ERROR, e, "upload_local_worker")
         })??;
 
+    let mut skipped = SkippedEntries::default();
     let (kind, display_path, queued_files) = match target {
         LocalUploadTarget::File { path, name } => {
             let display = path.to_string_lossy().into_owned();
@@ -331,7 +396,12 @@ pub async fn upload_local(
             });
             ("file".to_string(), display, 1)
         }
-        LocalUploadTarget::Directory { root, files } => {
+        LocalUploadTarget::Directory {
+            root,
+            files,
+            skipped: scan_skipped,
+        } => {
+            skipped = scan_skipped;
             let display = root.to_string_lossy().into_owned();
             let count = files.len();
             let ctrl = controller.clone();
@@ -418,16 +488,25 @@ pub async fn upload_local(
         }
     };
 
+    let mut message = format!(
+        "Queued {queued_files} local file(s) from {display_path} for direct zero-staging backup."
+    );
+    if let Some(first) = skipped.examples.first() {
+        message.push_str(&format!(
+            " Skipped {} item(s) that will not be backed up, starting with {first}.",
+            skipped.count
+        ));
+    }
     Ok((
         StatusCode::ACCEPTED,
         Json(LocalUploadResponse {
             accepted: true,
             kind,
-            path: display_path.clone(),
+            path: display_path,
             queued_files,
-            message: format!(
-                "Queued {queued_files} local file(s) from {display_path} for direct zero-staging backup"
-            ),
+            skipped_count: skipped.count,
+            skipped: skipped.examples,
+            message,
         }),
     ))
 }
@@ -625,6 +704,54 @@ pub async fn download_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_scan_refuses_to_cut_off_files_beyond_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for name in ["a.txt", "b.txt", "sub/c.txt"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let scan = |max_files| {
+            let mut files = Vec::new();
+            collect_local_dir_files(
+                dir.path(),
+                &[],
+                &mut Default::default(),
+                &mut files,
+                &mut SkippedEntries::default(),
+                max_files,
+            )
+            .map(|()| files.len())
+        };
+        assert_eq!(scan(3).unwrap(), 3);
+        assert!(scan(2).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_scan_reports_entries_it_leaves_out() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kept.txt"), b"kept").unwrap();
+        std::os::unix::fs::symlink("kept.txt", dir.path().join("link.txt")).unwrap();
+        let _socket =
+            std::os::unix::net::UnixListener::bind(dir.path().join("daemon.sock")).unwrap();
+        let mut files = Vec::new();
+        let mut skipped = SkippedEntries::default();
+        collect_local_dir_files(
+            dir.path(),
+            &[],
+            &mut Default::default(),
+            &mut files,
+            &mut skipped,
+            MAX_LOCAL_DIR_FILES,
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(skipped.count, 2);
+        assert!(skipped.examples[0].contains("daemon.sock"));
+        assert!(skipped.examples[1].contains("link.txt"));
+    }
 
     #[test]
     fn validate_single_filename_rejects_ads_and_reserved_names() {
