@@ -7,7 +7,17 @@ description = "Encrypted, tokenless peer-to-peer offsite backup storage daemon"
 
 [dependencies]
 # Async runtime
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.54", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 
 # P2P networking
