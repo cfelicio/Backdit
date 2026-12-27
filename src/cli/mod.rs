@@ -235,7 +235,7 @@ enum AutostartAction {
 pub(crate) enum ParsedAction {
     #[cfg(target_os = "windows")]
     WindowsDoubleClick,
-    Command(Cli),
+    Command(Box<Cli>),
 }
 
 /// Parse CLI arguments before initializing file logging so `--version`, `--help`,
@@ -246,7 +246,7 @@ pub(crate) fn parse_args() -> ParsedAction {
         return ParsedAction::WindowsDoubleClick;
     }
 
-    ParsedAction::Command(Cli::parse())
+    ParsedAction::Command(Box::new(Cli::parse()))
 }
 
 /// Execute the already-parsed CLI action.
@@ -254,7 +254,7 @@ pub(crate) fn execute(action: ParsedAction) -> anyhow::Result<()> {
     let cli = match action {
         #[cfg(target_os = "windows")]
         ParsedAction::WindowsDoubleClick => return daemon::handle_windows_double_click(),
-        ParsedAction::Command(cli) => cli,
+        ParsedAction::Command(cli) => *cli,
     };
 
     if let Some(config_dir) = cli.config_dir {
