@@ -424,13 +424,9 @@ impl Sentinel {
                     } else {
                         crate::metadata::FRESH_SOFT_BAN_HOURS
                     };
-                    let next = if stats.last_successful_audit == 0 {
-                        u64::MAX
-                    } else {
-                        stats
-                            .last_successful_audit
-                            .saturating_add(threshold_hours.saturating_mul(3600))
-                    };
+                    let next = stats.offline_baseline().map_or(u64::MAX, |baseline| {
+                        baseline.saturating_add(threshold_hours.saturating_mul(3600))
+                    });
                     let _ = self.db.set_peer_next_offline_check_due(&peer_id, next);
                 }
             }
