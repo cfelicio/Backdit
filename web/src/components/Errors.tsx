@@ -207,6 +207,7 @@ export function Errors() {
   const activeRepairs = integrity?.active_repairs ?? [];
   const recentRepairs = integrity?.recent_repairs ?? [];
   const problemPeers = integrity?.problem_peers ?? [];
+  const expiringHosts = integrity?.expiring_hosts ?? [];
   const recentEvents = integrity?.recent_events ?? [];
 
   const degradedFileIds = new Set(degradedFiles.map((f) => f.file_id));
@@ -471,6 +472,38 @@ export function Errors() {
           </div>
         )}
       </div>
+
+      {/* Hosts About to Expire Our Starter Pieces */}
+      {expiringHosts.length > 0 && (
+        <div className="card space-y-3">
+          <div className="card-title">HOSTS THAT MAY SOON DELETE YOUR PIECES ({expiringHosts.length})</div>
+          <p className="text-sm text-secondary">
+            These hosts keep pieces of your backups, but your node stores nothing for them. Hosts delete such
+            pieces after about 60 days, or 30 when they run short of space. Offer storage space and keep this node online and reachable so they can
+            store data with you, or ask the host to add you as a trusted account.
+          </p>
+          <div className="space-y-2">
+            {expiringHosts.map((host) => (
+              <div
+                key={host.account_id}
+                className="flex flex-wrap items-center justify-between gap-3 p-3 bg-[var(--bg-secondary)] rounded text-sm"
+              >
+                <span className="mono text-xs" title={host.account_id}>
+                  {formatPeerShort(host.account_id)}
+                </span>
+                <div className="flex flex-wrap items-center gap-3 text-xs mono text-muted">
+                  <span>{formatBytes(host.bytes_stored)}</span>
+                  <span>
+                    {host.days_left === 0
+                      ? 'any day now'
+                      : `about ${host.days_left} day${host.days_left === 1 ? '' : 's'} left`}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Peers with Audit Failures or Bans */}
       {problemPeers.length > 0 && (

@@ -8,13 +8,15 @@ function summarizeIntegrityBanner(input) {
   const failedTransfers = Math.max(0, Number(input?.failedTransfers || 0));
   const auditFailures = Math.max(0, Number(input?.auditFailures || 0));
   const activeRepairs = Math.max(0, Number(input?.activeRepairs || 0));
+  const expiringHosts = Math.max(0, Number(input?.expiringHosts || 0));
 
   const show =
     unavailableFiles > 0 ||
     degradedFiles > 0 ||
     failedTransfers > 0 ||
     auditFailures > 0 ||
-    activeRepairs > 0;
+    activeRepairs > 0 ||
+    expiringHosts > 0;
 
   if (!show) {
     return {
@@ -41,6 +43,11 @@ function summarizeIntegrityBanner(input) {
   if (auditFailures > 0) {
     parts.push(`${auditFailures} peer audit failure${auditFailures === 1 ? '' : 's'}`);
   }
+  if (expiringHosts > 0) {
+    parts.push(
+      `${expiringHosts} host${expiringHosts === 1 ? '' : 's'} may soon delete your pieces`
+    );
+  }
 
   const severity = unavailableFiles > 0 || failedTransfers > 0 ? 'danger' : 'warning';
   const title =
@@ -50,7 +57,9 @@ function summarizeIntegrityBanner(input) {
         ? 'Transfer error requires review'
         : degradedFiles > 0 || activeRepairs > 0
           ? 'Automatic shard repair in progress'
-          : 'Peer audit warnings detected';
+          : expiringHosts > 0
+            ? 'Some hosts will stop keeping your backups'
+            : 'Peer audit warnings detected';
 
   return {
     show: true,

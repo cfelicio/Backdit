@@ -753,6 +753,24 @@ async fn test_integrity_endpoint_auth_and_clear_events() {
     let runtime = Arc::new(
         crate::runtime_config::RuntimeConfig::new(config, &cfg_dir.join("config.toml")).unwrap(),
     );
+    // Two hosts hold 1 MiB for us. We store nothing for the first and it has held our data for
+    // 40 of the 60 days before it deletes it; the second stores as much with us as we do with it.
+    let now = crate::common::time::unix_timestamp().unwrap();
+    let mib = 1024 * 1024u64;
+    let account = |seed: u8| {
+        let words = bip39::Mnemonic::from_entropy(&[seed; 32]).unwrap();
+        crate::account::AccountKeys::from_mnemonic(&words)
+            .unwrap()
+            .account_id()
+    };
+    for (seed, hosted) in [(1u8, 0), (2u8, mib)] {
+        db.update_bilateral_ledger(account(seed), now, |l| {
+            l.bytes_stored_by_peer = mib;
+            l.bytes_hosted_for_peer = hosted;
+            l.balance_byte_seconds = -(mib as i128) * 40 * 86_400;
+        })
+        .unwrap();
+    }
     let workers = crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new());
     let token = crate::api::ApiToken::load_or_create_at(&cfg_dir.join("api_token")).unwrap();
     let state = Arc::new(crate::api::ApiState {
@@ -815,6 +833,11 @@ async fn test_integrity_endpoint_auth_and_clear_events() {
     assert!(json["active_repairs"].is_array());
     assert!(json["recent_repairs"].is_array());
     assert!(json["problem_peers"].is_array());
+    let expiring = json["expiring_hosts"].as_array().unwrap();
+    assert_eq!(expiring.len(), 1);
+    assert_eq!(expiring[0]["account_id"], account(1).to_string());
+    assert_eq!(expiring[0]["bytes_stored"], mib);
+    assert_eq!(expiring[0]["days_left"], 20);
     let events = json["recent_events"].as_array().unwrap();
     assert!(
         events

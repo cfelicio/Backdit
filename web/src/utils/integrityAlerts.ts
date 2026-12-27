@@ -7,6 +7,7 @@ export interface IntegrityBannerInput {
   failedTransfers?: number;
   auditFailures?: number;
   activeRepairs?: number;
+  expiringHosts?: number;
 }
 
 export interface IntegrityBannerSummary {

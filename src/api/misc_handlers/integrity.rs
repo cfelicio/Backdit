@@ -10,7 +10,8 @@ use uuid::Uuid;
 use crate::api::error::ApiError;
 use crate::api::state::ApiState;
 use crate::api::types::{
-    ActiveRepairEntry, DegradedFileEntry, IntegrityResponse, ProblemPeerEntry, RepairHistoryEntry,
+    ActiveRepairEntry, DegradedFileEntry, ExpiringHostEntry, IntegrityResponse, ProblemPeerEntry,
+    RepairHistoryEntry,
 };
 use crate::controller::durability::DurabilityState;
 use crate::metadata::repair_plans::ReplacementOutcome;
@@ -19,6 +20,8 @@ use crate::metadata::{BanReason, FileStorage, RiskLevel};
 
 const MAX_ACTIVE_REPAIRS: usize = 100;
 const MAX_RECENT_REPAIRS: usize = 50;
+/// Warn about hosts expected to delete our starter pieces within this many days.
+const STARTER_EXPIRY_WARNING_DAYS: u64 = 30;
 
 fn format_condition(condition: RepairCondition) -> &'static str {
     match condition {
@@ -192,6 +195,22 @@ pub async fn get_integrity(
                     })
                 });
 
+                let mut expiring_hosts: Vec<ExpiringHostEntry> = db
+                    .list_bilateral_ledgers()?
+                    .into_iter()
+                    .filter_map(|ledger| {
+                        let days_left = ledger
+                            .starter_expiry_estimate_secs(now)?
+                            .div_ceil(crate::common::time::SECONDS_PER_DAY);
+                        (days_left <= STARTER_EXPIRY_WARNING_DAYS).then(|| ExpiringHostEntry {
+                            account_id: ledger.remote_account.to_string(),
+                            bytes_stored: ledger.bytes_stored_by_peer,
+                            days_left,
+                        })
+                    })
+                    .collect();
+                expiring_hosts.sort_by_key(|host| host.days_left);
+
                 let recent_events =
                     crate::metrics::recent_incidents(crate::metrics::MAX_DAEMON_INCIDENTS);
 
@@ -200,6 +219,7 @@ pub async fn get_integrity(
                     active_repairs,
                     recent_repairs,
                     problem_peers,
+                    expiring_hosts,
                     recent_events,
                 })
             },

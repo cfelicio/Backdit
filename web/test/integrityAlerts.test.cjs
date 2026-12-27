@@ -32,6 +32,14 @@ test('summarizeIntegrityBanner surfaces warning for degraded files and queued re
   assert.match(banner.detail, /1 peer audit failure/);
 });
 
+test('summarizeIntegrityBanner warns when hosts may soon delete our pieces', () => {
+  const banner = summarizeIntegrityBanner({ expiringHosts: 3 });
+  assert.equal(banner.show, true);
+  assert.equal(banner.severity, 'warning');
+  assert.match(banner.title, /stop keeping your backups/);
+  assert.match(banner.detail, /3 hosts may soon delete your pieces/);
+});
+
 test('summarizeIntegrityBanner escalates to danger for unavailable files or failed transfers', () => {
   const critical = summarizeIntegrityBanner({
     unavailableFiles: 1,

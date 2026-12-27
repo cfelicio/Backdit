@@ -28,6 +28,8 @@ pub const SPEND_HORIZON_SECS: u128 = 30 * 86_400;
 pub const BANK_HORIZON_SECS: i128 = 30 * 86_400;
 /// Minimum storage basis (1 GiB) for the accrual-time credit bank floor.
 pub const MIN_BANK_BASIS: u64 = 1 << 30;
+/// A host deletes starter pieces of an account that stores nothing for it after this long.
+pub const STARTER_EXPIRY_SECS: u64 = 60 * 86_400;
 /// Maximum single accrual step duration (6 hours) to bound clock-jump minting.
 pub const MAX_ACCRUAL_STEP_SECS: u64 = 6 * 3_600;
 /// Maximum number of persistent storage partner connections proactively maintained at startup/idle.
@@ -228,6 +230,22 @@ impl BilateralAccountLedger {
     /// Returns current balance in GiB-days (fractional).
     pub fn gib_days(&self, now: u64) -> f64 {
         self.gib_hours(now) / 24.0
+    }
+
+    /// Estimates how long this host will still keep our pieces when we store nothing for it.
+    ///
+    /// Mirrors the host's Tier 2 starter expiry ([`STARTER_EXPIRY_SECS`]) from our side of the
+    /// ledger. `None` when the host holds nothing for us or we store something for it. The host
+    /// keeps its own ledger, so this can be off by some days, and a host may exempt us entirely.
+    pub fn starter_expiry_estimate_secs(&self, now: u64) -> Option<u64> {
+        let mut copy = self.clone();
+        copy.accrue(now);
+        if copy.bytes_stored_by_peer == 0 || copy.bytes_hosted_for_peer > 0 {
+            return None;
+        }
+        let left = i128::from(STARTER_EXPIRY_SECS)
+            .saturating_add(copy.balance_byte_seconds / i128::from(copy.bytes_stored_by_peer));
+        Some(u64::try_from(left.max(0)).unwrap_or(u64::MAX))
     }
 
     /// Computes estimated backup survival window in seconds given current consumption.
