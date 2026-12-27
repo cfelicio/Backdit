@@ -33,6 +33,9 @@ impl PackBuilder {
             length: PACK_HEADER_BYTES,
         })
     }
+    pub(crate) fn member_count(&self) -> usize {
+        self.index.members.len()
+    }
     pub(crate) fn would_fill(&self, size: u64) -> bool {
         self.length.saturating_add(size) > PACK_TARGET
             || self.index.members.len() == MAX_PACK_MEMBERS
