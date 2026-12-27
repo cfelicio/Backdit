@@ -452,3 +452,79 @@ async fn init_server_exposes_defaults_and_actionable_validation_without_path_lea
     assert_eq!(cfg.network.port, 9010);
     assert_eq!(cfg.network.bootnodes, vec![sample_bootnode]);
 }
+
+#[tokio::test]
+async fn init_api_sets_security_and_no_store_headers_on_setup_and_auth_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("config");
+    let api = InitApi::new(directory.clone()).unwrap();
+    let router = api.router();
+    let token = std::fs::read_to_string(directory.join("init_token")).unwrap();
+
+    let assert_api_headers = |resp: &Response| {
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    };
+
+    // Authenticated GET /api/v1/config/status
+    let status_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/config/status")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    assert_api_headers(&status_resp);
+
+    // Unauthenticated POST /api/v1/auth/exchange (with issued launch code)
+    let issued = api.issue_launch_code();
+    let exchange_resp = router
+        .clone()
+        .oneshot(request(
+            "/api/v1/auth/exchange",
+            None,
+            &serde_json::json!({ "code": issued.as_str() }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exchange_resp.status(), StatusCode::OK);
+    assert_api_headers(&exchange_resp);
+
+    // POST /api/v1/init (returns 24-word mnemonic + api_token)
+    let init_resp = router
+        .oneshot(request(
+            "/api/v1/init",
+            Some(&token),
+            &serde_json::json!({
+                "data_dir": temp.path().join("data"),
+                "quota_gb": 10,
+                "port": 9010
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    assert_api_headers(&init_resp);
+}

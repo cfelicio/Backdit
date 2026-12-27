@@ -200,7 +200,7 @@ fn apply_common_security_headers(headers: &mut axum::http::HeaderMap) {
         .or_insert_with(|| header::HeaderValue::from_static("no-referrer"));
 }
 
-async fn api_security_headers(request: Request<Body>, next: Next) -> Response {
+pub(crate) async fn api_security_headers(request: Request<Body>, next: Next) -> Response {
     let is_api_path = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();

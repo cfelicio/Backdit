@@ -317,6 +317,79 @@ async fn local_path_upload_validation_and_download_local_traversal_and_dispatch(
     assert_eq!(dispatch_json["accepted"], true);
     assert_eq!(dispatch_json["file_id"], file_id.to_string());
 
+    // Deleting backups must fail fast with 404 Not Found (matching GET /download parity)
+    let deleting_file_id = uuid::Uuid::new_v4();
+    let deleting_manifest = crate::metadata::FileManifest {
+        storage: crate::metadata::FileStorage::Direct,
+        profile: crate::metadata::StripeProfile::default(),
+        id: deleting_file_id,
+        name: "deleting.tar".to_string(),
+        size: 128,
+        content_hash: [0x44; 32],
+        nonce: [0x55; 24],
+        merkle_root: [0x66; 32],
+        created_at: 1_700_000_000,
+        expires_at: None,
+    };
+    let del_intent = crate::metadata::BackupIntent {
+        file_id: deleting_file_id,
+        file_version_id: uuid::Uuid::new_v4(),
+        owner_account_id: crate::account::AccountKeys::from_mnemonic(
+            &bip39::Mnemonic::from_entropy(&[0x77; 16]).unwrap(),
+        )
+        .unwrap()
+        .account_id(),
+        source_size: 128,
+        source_hash: [0x44; 32],
+        nonce: [0x55; 24],
+        profile: crate::metadata::StripeProfile::default(),
+        policy: crate::metadata::BackupPolicy::IndependentHosts,
+        created_at: 1_700_000_000,
+    };
+    let del_progress = crate::metadata::TransferProgress {
+        id: uuid::Uuid::new_v4(),
+        file_id: Some(deleting_file_id),
+        file_name: "deleting.tar".to_string(),
+        file_size: 128,
+        total_chunks: 1,
+        chunks_completed: 0,
+        bytes_transferred: 0,
+        direction: crate::metadata::TransferDirection::Upload,
+        status: crate::metadata::TransferStatus::InProgress,
+        error: None,
+        source_path: None,
+        nonce: Some(del_intent.nonce),
+        content_hash: Some(del_intent.source_hash),
+        started_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+    };
+    state.db.begin_backup(&del_intent, &del_progress).unwrap();
+    state.db.put_file(&deleting_manifest).unwrap();
+    state
+        .db
+        .mark_backup_deleting(&del_intent, 1_700_000_001)
+        .unwrap();
+    let deleting_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/files/{deleting_file_id}/download-local"))
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "dest_dir": restore_dir.to_string_lossy(),
+                        "filename": "deleting-restored.tar"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleting_resp.status(), StatusCode::NOT_FOUND);
+
     workers
         .shutdown(std::time::Duration::from_secs(5))
         .await

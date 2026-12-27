@@ -446,7 +446,9 @@ pub async fn download_local(
         .db
         .get_file(&uuid)
         .map_err(|e| ApiError::from_source(StatusCode::NOT_FOUND, e, "download_local"))?;
-    if manifest.storage == crate::metadata::FileStorage::PackData {
+    if manifest.storage == crate::metadata::FileStorage::PackData
+        || state.db.is_backup_deleting(uuid).unwrap_or(false)
+    {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "File not found"));
     }
 

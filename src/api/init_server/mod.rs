@@ -166,7 +166,9 @@ impl InitApi {
             .layer(cors)
             .with_state(launch_ctx);
 
-        let combined = api_router.merge(exchange_router);
+        let combined = api_router.merge(exchange_router).layer(middleware::from_fn(
+            crate::api::server::api_security_headers,
+        ));
 
         crate::api::server::mount_web_ui(combined, &web_ui_source)
     }
