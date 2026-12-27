@@ -39,10 +39,10 @@ use clap::{Parser, Subcommand};
                   Use 'backdit web' to open the embedded Web UI.\n\
                   Use 'backdit put/get' to upload/download files."
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// Override the configuration directory path (disables portable auto-detection).
     #[arg(long, global = true, value_name = "DIR")]
-    config_dir: Option<PathBuf>,
+    pub(crate) config_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -232,14 +232,31 @@ enum AutostartAction {
 // Entry Point
 // ============================================================================
 
-/// Run the CLI application.
-pub fn run() -> anyhow::Result<()> {
+pub(crate) enum ParsedAction {
+    #[cfg(target_os = "windows")]
+    WindowsDoubleClick,
+    Command(Cli),
+}
+
+/// Parse CLI arguments before initializing file logging so `--version`, `--help`,
+/// and invalid invocations exit cleanly without creating `logs/` or polluting stdout.
+pub(crate) fn parse_args() -> ParsedAction {
     #[cfg(target_os = "windows")]
     if std::env::args_os().len() <= 1 && daemon::is_windows_double_click() {
-        return daemon::handle_windows_double_click();
+        return ParsedAction::WindowsDoubleClick;
     }
 
-    let cli = Cli::parse();
+    ParsedAction::Command(Cli::parse())
+}
+
+/// Execute the already-parsed CLI action.
+pub(crate) fn execute(action: ParsedAction) -> anyhow::Result<()> {
+    let cli = match action {
+        #[cfg(target_os = "windows")]
+        ParsedAction::WindowsDoubleClick => return daemon::handle_windows_double_click(),
+        ParsedAction::Command(cli) => cli,
+    };
+
     if let Some(config_dir) = cli.config_dir {
         backdit::paths::set_cli_config_dir(config_dir)?;
     }

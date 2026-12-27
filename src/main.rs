@@ -13,7 +13,13 @@ use backdit::config::BackditConfig;
 use backdit::paths;
 
 fn main() -> std::process::ExitCode {
-    if let Err(e) = paths::init_cli_config_dir_from_args() {
+    // Parse CLI arguments before initializing file logging so `--version`, `--help`,
+    // and argument errors never create `logs/` on disk or pollute stdout.
+    let action = cli::parse_args();
+    if let cli::ParsedAction::Command(ref parsed) = action
+        && let Some(ref config_dir) = parsed.config_dir
+        && let Err(e) = paths::set_cli_config_dir(config_dir.clone())
+    {
         eprintln!("Fatal: invalid --config-dir override: {e}");
         return std::process::ExitCode::FAILURE;
     }
@@ -114,7 +120,7 @@ Ensure the directory is writable by the current user (in Docker with a host bind
         tracing::info!("📝 Logs written to: {}", log_dir.display());
     }
 
-    if let Err(e) = cli::run() {
+    if let Err(e) = cli::execute(action) {
         // Use tracing so errors are recorded in the log file even when the CLI is run headless.
         tracing::error!("❌ Error: {}", e);
         return std::process::ExitCode::FAILURE;
