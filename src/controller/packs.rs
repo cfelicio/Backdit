@@ -1,7 +1,7 @@
 //! Owner-side assembly and member restoration. Hosted peers see only sealed pieces.
 use super::{Controller, ControllerError, ReconstructedStripe, sources::SourceLease};
 use crate::{
-    metadata::{FileManifest, FileStorage, PackDeleteAction},
+    metadata::{FileManifest, FileStorage, PackDeleteAction, SourceFingerprint},
     packs::*,
 };
 use sha2::{Digest, Sha256};
@@ -69,7 +69,8 @@ impl PackBuilder {
         name: String,
     ) -> Result<(), ControllerError> {
         let mut input = tokio::fs::File::open(path).await?;
-        let size = input.metadata().await?.len();
+        let before = input.metadata().await?;
+        let size = before.len();
         if self.would_fill(size) {
             return Err(ControllerError::ShardTooLarge {
                 size: size as usize,
@@ -110,6 +111,12 @@ impl PackBuilder {
             let digest: [u8; 32] = hash.finalize().into();
             crate::vault::compute_stripe_root_hash(size, &[digest])
         };
+        let after = input.metadata().await?;
+        if SourceFingerprint::modified_unix_nanos(&after)
+            != SourceFingerprint::modified_unix_nanos(&before)
+        {
+            return Err(ControllerError::FileModified);
+        }
         self.length += size;
         self.index.members.push(member);
         self.index.validate(self.length)?;

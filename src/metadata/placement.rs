@@ -29,6 +29,14 @@ pub struct SourceFingerprint {
 impl SourceFingerprint {
     const BOUNDARY_SAMPLE_BYTES: usize = 64 * 1024;
 
+    pub(crate) fn modified_unix_nanos(meta: &std::fs::Metadata) -> u128 {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+
     /// Compute an O(1) fingerprint of a regular file on disk (reads at most 128 KiB).
     pub fn compute(path: &std::path::Path) -> std::io::Result<Self> {
         use std::io::{Read, Seek, SeekFrom};
@@ -41,12 +49,7 @@ impl SourceFingerprint {
             ));
         }
         let size = meta.len();
-        let modified_unix_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let modified_unix_nanos = Self::modified_unix_nanos(&meta);
 
         let mut hasher = sha2::Sha256::new();
         hasher.update(b"backdit/source-fingerprint/v1\0");

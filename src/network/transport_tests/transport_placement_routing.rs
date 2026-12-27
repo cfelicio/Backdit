@@ -127,6 +127,60 @@ async fn production_shared_client_permanent_revocation_cannot_be_rolled_back_by_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_file_upload_rejects_same_size_rewrite_between_stripes() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let host = Disk::new(144).launch(true).await;
+        let owner = private_owner_disk(145, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let profile = crate::metadata::StripeProfile::new(16).unwrap();
+        let length = profile.stripe_bytes as usize + 37;
+        let input = owner.disk.temp.path().join("rewritten.bin");
+        std::fs::write(&input, vec![1u8; length]).unwrap();
+        let old_mtime = std::fs::metadata(&input).unwrap().modified().unwrap();
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        host.host.test_after_publication(move || {
+            let _ = started_tx.send(());
+            held.recv().unwrap();
+            Ok(())
+        });
+        let worker = controller.clone();
+        let path = input.clone();
+        let call =
+            tokio::spawn(async move { worker.upload_file_with_profile(path, None, profile).await });
+        started.await.unwrap();
+        // The first stripe has been read; the second one has not.
+        std::fs::write(&input, vec![2u8; length]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&input)
+            .unwrap()
+            .set_modified(old_mtime + Duration::from_secs(5))
+            .unwrap();
+        release.send(()).unwrap();
+        let result = call.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(crate::controller::ControllerError::FileModified)
+            ),
+            "a backup mixing old and new contents was accepted: {result:?}"
+        );
+        assert!(owner.db.list_files().unwrap().is_empty());
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_file_public_backup_restores_from_fourteen_independent_accounts() {
     tokio::time::timeout(Duration::from_secs(300), async {
         let mut hosts = Vec::new();
