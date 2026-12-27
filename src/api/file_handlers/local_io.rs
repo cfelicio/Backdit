@@ -1,6 +1,8 @@
 use super::*;
 
 const MAX_LOCAL_DIR_FILES: usize = 50_000;
+/// Individual uploads that may fail in a row before the rest of a folder is reported as missed.
+const MAX_CONSECUTIVE_FAILURES: usize = 5;
 
 fn is_windows_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end();
@@ -337,11 +339,12 @@ pub async fn upload_local(
                 let pack_limit = crate::packs::PACK_TARGET - crate::packs::PACK_HEADER_BYTES;
                 let mut builder: Option<crate::controller::packs::PackBuilder> = None;
                 let mut unpacked = Vec::new();
+                let mut missed = MissedFiles::default();
 
                 for (file_path, file_name, size) in files {
                     if size > pack_limit {
                         if let Some(pack) = builder.take() {
-                            flush_local_pack(&ctrl, pack).await;
+                            flush_local_pack(&ctrl, pack, &mut missed).await;
                         }
                         if let Err(error) = ctrl
                             .upload_local_file_with_profile(
@@ -353,6 +356,7 @@ pub async fn upload_local(
                             .await
                         {
                             tracing::warn!(path = %file_path.display(), %error, "Background local-path file upload failed");
+                            missed.record_unstarted(1, &error);
                         }
                         continue;
                     }
@@ -360,14 +364,15 @@ pub async fn upload_local(
                     if builder.as_ref().is_some_and(|p| p.would_fill(size))
                         && let Some(pack) = builder.take()
                     {
-                        flush_local_pack(&ctrl, pack).await;
+                        flush_local_pack(&ctrl, pack, &mut missed).await;
                     }
                     if builder.is_none() {
                         match crate::controller::packs::PackBuilder::new(&ctrl).await {
                             Ok(pack) => builder = Some(pack),
                             Err(error) => {
-                                tracing::warn!(%error, "PackBuilder initialization failed during local folder upload");
-                                break;
+                                tracing::warn!(path = %file_path.display(), %error, "No pack available during local folder upload; will upload file individually");
+                                unpacked.push((file_path, file_name));
+                                continue;
                             }
                         }
                     }
@@ -379,10 +384,14 @@ pub async fn upload_local(
                     }
                 }
                 if let Some(pack) = builder.take() {
-                    flush_local_pack(&ctrl, pack).await;
+                    flush_local_pack(&ctrl, pack, &mut missed).await;
                 }
-                // Files that were locked, changed, or outgrew their pack get one direct attempt.
-                for (file_path, file_name) in unpacked {
+                // Files that were locked, changed, or could not use a pack get one direct attempt.
+                let mut failures = 0;
+                let mut unpacked = unpacked.into_iter();
+                while failures < MAX_CONSECUTIVE_FAILURES
+                    && let Some((file_path, file_name)) = unpacked.next()
+                {
                     if let Err(error) = ctrl
                         .upload_local_file_with_profile(
                             file_path.clone(),
@@ -393,8 +402,17 @@ pub async fn upload_local(
                         .await
                     {
                         tracing::warn!(path = %file_path.display(), %error, "Local file was not backed up during folder upload");
+                        missed.record_unstarted(1, &error);
+                        // An unreadable file says nothing about whether the next one can upload.
+                        if !matches!(error, crate::controller::ControllerError::Io(_)) {
+                            failures += 1;
+                        }
+                    } else {
+                        failures = 0;
                     }
                 }
+                missed.record(unpacked.len(), "stopped after repeated upload failures");
+                missed.report(&ctrl, &root, count).await;
             });
             ("directory".to_string(), display, count)
         }
@@ -414,10 +432,55 @@ pub async fn upload_local(
     ))
 }
 
+/// Folder files that ended up with neither a backup nor a transfer the user could resume.
+#[derive(Default)]
+struct MissedFiles {
+    count: usize,
+    first_reason: Option<String>,
+}
+
+impl MissedFiles {
+    fn record(&mut self, count: usize, reason: impl std::fmt::Display) {
+        if count > 0 {
+            self.count += count;
+            self.first_reason.get_or_insert_with(|| reason.to_string());
+        }
+    }
+
+    /// Any other error leaves a paused transfer behind, which is already visible and resumable.
+    fn record_unstarted(&mut self, count: usize, error: &crate::controller::ControllerError) {
+        if matches!(error, crate::controller::ControllerError::Io(_)) {
+            self.record(count, error);
+        }
+    }
+
+    /// Show an incomplete folder backup in the transfer list, not only in the log.
+    async fn report(
+        self,
+        controller: &crate::controller::Controller,
+        root: &std::path::Path,
+        total: usize,
+    ) {
+        let Some(reason) = self.first_reason else {
+            return;
+        };
+        let error = format!(
+            "{} of {total} files in this folder were not backed up. First reason: {reason}",
+            self.count
+        );
+        tracing::warn!(path = %root.display(), %error, "Local folder backup is incomplete");
+        if let Err(error) = controller.record_failed_upload(root, error).await {
+            tracing::warn!(%error, "Failed recording incomplete folder backup");
+        }
+    }
+}
+
 async fn flush_local_pack(
     controller: &crate::controller::Controller,
     builder: crate::controller::packs::PackBuilder,
+    missed: &mut MissedFiles,
 ) {
+    let members = builder.member_count();
     match builder.seal(controller).await {
         Ok((mut source, record)) => {
             source.hand_off();
@@ -429,10 +492,12 @@ async fn flush_local_pack(
             }
             if let Err(error) = result {
                 tracing::warn!(%error, "Background local pack upload failed");
+                missed.record_unstarted(members, &error);
             }
         }
         Err(error) => {
             tracing::warn!(%error, "Failed sealing local directory pack");
+            missed.record(members, error);
         }
     }
 }

@@ -598,3 +598,138 @@ async fn production_local_folder_backup_keeps_other_files_when_one_cannot_be_pac
     .await
     .unwrap();
 }
+
+// Paused uploads keep their staged packs, so a full staging area is an ordinary state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_local_folder_backup_survives_full_pack_staging() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let host = Disk::new(146).launch(true).await;
+        let owner = private_owner_disk(147, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let (app, token) = file_api(&owner, controller.clone());
+        let mut held = Vec::new();
+        while let Ok(pack) = crate::controller::packs::PackBuilder::new(&controller).await {
+            held.push(pack);
+        }
+        assert_eq!(held.len(), crate::config::MAX_CONCURRENT_UPLOADS);
+
+        let upload_temp = tempfile::tempdir().unwrap();
+        let src_dir = upload_temp.path().join("staging-full");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let names = ["a.txt", "b.txt", "c.txt"];
+        for name in names {
+            std::fs::write(src_dir.join(name), name).unwrap();
+        }
+        let response = app
+            .clone()
+            .oneshot(post_auth_request(
+                &token,
+                "/api/v1/files/upload-local",
+                axum::body::Body::from(
+                    serde_json::json!({ "path": src_dir.to_string_lossy() }).to_string(),
+                ),
+                "application/json",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        let _ = tokio::time::timeout(Duration::from_secs(20), async {
+            while owner.db.list_files().unwrap().len() < names.len() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let mut stored: Vec<_> = owner
+            .db
+            .list_files()
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        stored.sort();
+        assert_eq!(stored, names);
+        drop(held);
+        drop(app);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_incomplete_local_folder_backup_is_listed_as_failed() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        // No host: every upload pauses, and there is no staging space for packs.
+        let owner = Disk::new(148).launch(false).await;
+        let controller = file_controller(&owner).await;
+        let (app, token) = file_api(&owner, controller.clone());
+        let mut held = Vec::new();
+        while let Ok(pack) = crate::controller::packs::PackBuilder::new(&controller).await {
+            held.push(pack);
+        }
+        let upload_temp = tempfile::tempdir().unwrap();
+        let src_dir = upload_temp.path().join("offline");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        for index in 0..8 {
+            std::fs::write(src_dir.join(format!("{index}.txt")), b"offline").unwrap();
+        }
+        let response = app
+            .clone()
+            .oneshot(post_auth_request(
+                &token,
+                "/api/v1/files/upload-local",
+                axum::body::Body::from(
+                    serde_json::json!({ "path": src_dir.to_string_lossy() }).to_string(),
+                ),
+                "application/json",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        let failed = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(transfer) = owner
+                    .db
+                    .list_all_transfers()
+                    .unwrap()
+                    .into_iter()
+                    .find(|t| t.status == crate::metadata::TransferStatus::Failed)
+                {
+                    return transfer;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(failed.file_name, "offline");
+        let error = failed.error.unwrap();
+        assert!(error.starts_with("3 of 8 files"), "{error}");
+        // The five attempted files stay resumable and are not counted as missed.
+        assert_eq!(
+            owner
+                .db
+                .list_all_transfers()
+                .unwrap()
+                .iter()
+                .filter(|t| t.status == crate::metadata::TransferStatus::Paused)
+                .count(),
+            5
+        );
+        drop(held);
+        drop(app);
+        drop(controller);
+        owner.stop().await;
+    })
+    .await
+    .unwrap();
+}

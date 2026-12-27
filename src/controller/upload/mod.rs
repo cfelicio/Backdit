@@ -161,6 +161,36 @@ impl Controller {
         )
         .await
     }
+
+    /// Add a failed entry to the transfer list for work that never became a resumable upload.
+    pub(crate) async fn record_failed_upload(
+        &self,
+        path: &Path,
+        error: String,
+    ) -> Result<(), ControllerError> {
+        let now = crate::common::time::unix_timestamp()?;
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        let transfer = TransferProgress {
+            id: Uuid::new_v4(),
+            file_id: None,
+            direction: TransferDirection::Upload,
+            status: TransferStatus::Failed,
+            file_name: truncate_filename(&name.to_string_lossy(), 150),
+            file_size: 0,
+            total_chunks: 0,
+            chunks_completed: 0,
+            bytes_transferred: 0,
+            started_at: now,
+            updated_at: now,
+            error: Some(error),
+            source_path: None,
+            nonce: None,
+            content_hash: None,
+        };
+        self.metadata_work(move |db| db.put_transfer(&transfer))
+            .await
+    }
+
     pub async fn overwrite_file(
         &self,
         file_id: Uuid,
