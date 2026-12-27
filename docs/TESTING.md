@@ -7,13 +7,13 @@ This document inventories the automated test coverage currently verified in this
 ## 1. Automated Test Suite Summary
 
 Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-stream`, `web/`, and `scripts/web-smoke.mjs`):
-- **Rust library unit tests (`src/lib.rs`):** `542` passed, `0` failed, `0` ignored.
+- **Rust library unit tests (`src/lib.rs`):** `545` passed, `0` failed, `0` ignored.
 - **Rust binary unit tests (`src/main.rs`):** `13` passed, `0` failed, `0` ignored.
-- **Rust integration test suites (`tests/*.rs`):** `44` passed across `8` integration binaries (`0` ignored).
+- **Rust integration test suites (`tests/*.rs`):** `45` passed across `9` integration binaries (`0` ignored).
 - **Rust doc-tests (`src/`):** `3` passed, `0` failed, `0` ignored.
-- **Total Rust tests:** `602` passed, `0` failed, `0` ignored.
+- **Total Rust tests:** `606` passed, `0` failed, `0` ignored.
 - **Vendored `libp2p-stream` tests (`vendor/libp2p-stream`):** `5` unit + `2` doc-tests passed, `0` failed, `0` ignored.
-- **Frontend unit tests (`web/test/*.test.cjs`):** `49` passed, `0` failed.
+- **Frontend unit tests (`web/test/*.test.ts`):** `49` passed, `0` failed.
 - **Embedded Web UI & API smoke test (`scripts/web-smoke.mjs`):** Automated isolated-CWD end-to-end HTTP verification against the compiled `backdit` binary.
 
 ---
@@ -47,6 +47,9 @@ Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-
 
 7. **`tests/integration_test.rs` (`2` tests):**
    - `test_metadata_database` and `test_peer_stats_tracking`.
+
+8. **`tests/cli_hygiene_test.rs` (`1` test):**
+   - `cli_version_and_help_do_not_create_logs_or_pollute_stdout`: verifies `backdit --version` and `backdit --help` emit clean stdout without creating `logs/` or `config/` directories.
 
 ### 2.2 Key Unit & Transport Suites (`src/`)
 - **Sentinel audits, repair & local-source zero-WAN repair (`src/network/transport_tests/transport_sentinel_repair.rs`, `src/sentinel/tests.rs`):**
@@ -84,7 +87,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo deny check
 cargo machete
 
-# 3. Full Rust test suite (602 tests) + vendored libp2p-stream (5 unit + 2 doc-tests)
+# 3. Full Rust test suite (606 tests) + vendored libp2p-stream (5 unit + 2 doc-tests)
 cargo test --manifest-path vendor/libp2p-stream/Cargo.toml --locked
 cargo test --locked -- --test-threads=4
 
