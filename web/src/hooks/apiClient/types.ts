@@ -271,6 +271,8 @@ export interface LocalUploadResponse {
     kind: string;
     path: string;
     queued_files: number;
+    skipped_count?: number;
+    skipped?: string[];
     message: string;
 }
 

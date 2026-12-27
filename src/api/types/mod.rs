@@ -388,6 +388,10 @@ pub struct LocalUploadResponse {
     pub kind: String,
     pub path: String,
     pub queued_files: usize,
+    /// Folder entries that could not or will not be backed up.
+    pub skipped_count: usize,
+    /// The first skipped entries, each as `path: reason`.
+    pub skipped: Vec<String>,
     pub message: String,
 }
 
