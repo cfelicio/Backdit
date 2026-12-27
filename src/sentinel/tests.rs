@@ -568,8 +568,32 @@ fn evicted_audit_error_is_neutral_and_does_not_penalize_score() {
         classify_audit_rpc_error(&NetworkError::PlacementRejected(
             RemoteError::ResourceUnavailable
         )),
+        AuditErrorClass::Busy
+    );
+    assert_eq!(
+        classify_audit_rpc_error(&NetworkError::PlacementRejected(RemoteError::Internal)),
+        AuditErrorClass::Unreadable
+    );
+    assert_eq!(
+        classify_audit_rpc_error(&NetworkError::ResourceUnavailable),
         AuditErrorClass::Unreachable
     );
+}
+
+#[test]
+fn only_repeated_busy_replies_for_the_same_piece_give_up_on_it() {
+    use super::audits::note_busy_audit;
+    use crate::metadata::PlacementId;
+
+    let mut busy = std::collections::HashMap::new();
+    let (stuck, other) = (PlacementId::random(), PlacementId::random());
+    for _ in 1..MAX_CONSECUTIVE_BUSY_AUDITS {
+        assert!(!note_busy_audit(&mut busy, stuck));
+    }
+    assert!(!note_busy_audit(&mut busy, other));
+    assert!(note_busy_audit(&mut busy, stuck));
+    // The count restarts, so a repair is not re-queued on every following cycle.
+    assert!(!note_busy_audit(&mut busy, stuck));
 }
 
 #[tokio::test]
