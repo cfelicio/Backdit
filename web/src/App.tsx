@@ -1,6 +1,7 @@
 import { lazy, Suspense, useState, useCallback, useEffect } from 'react';
 import { HashRouter, Routes, Route } from 'react-router-dom';
 import { ErrorsProvider } from './hooks/errors';
+import { StatusProvider } from './context/StatusContext';
 import { TransferProvider } from './context/TransferContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { AdvancedModeProvider } from './context/AdvancedModeContext';
@@ -101,63 +102,65 @@ function App() {
                   />
                 </Suspense>
               ) : shouldMountTransferProvider({ needsAuth, ready, initialized }) ? (
-                <TransferProvider>
-                  <HashRouter>
-                    <Routes>
-                      <Route path="/" element={<Layout />}>
-                        <Route index element={<Dashboard />} />
-                        <Route
-                          path="files"
-                          element={
-                            <Suspense fallback={<RouteLoadingFallback />}>
-                              <FileManager />
-                            </Suspense>
-                          }
-                        />
-                        <Route
-                          path="upload"
-                          element={
-                            <Suspense fallback={<RouteLoadingFallback />}>
-                              <UploadZone />
-                            </Suspense>
-                          }
-                        />
-                        <Route
-                          path="nodes"
-                          element={
-                            <Suspense fallback={<RouteLoadingFallback />}>
-                              <Nodes />
-                            </Suspense>
-                          }
-                        />
-                        <Route
-                          path="metrics"
-                          element={
-                            <Suspense fallback={<RouteLoadingFallback />}>
-                              <Metrics />
-                            </Suspense>
-                          }
-                        />
-                        <Route
-                          path="settings"
-                          element={
-                            <Suspense fallback={<RouteLoadingFallback />}>
-                              <Settings onSignOut={() => handleNeedsAuth()} />
-                            </Suspense>
-                          }
-                        />
-                        <Route
-                          path="errors"
-                          element={
-                            <Suspense fallback={<RouteLoadingFallback />}>
-                              <Errors />
-                            </Suspense>
-                          }
-                        />
-                      </Route>
-                    </Routes>
-                  </HashRouter>
-                </TransferProvider>
+                <StatusProvider>
+                  <TransferProvider>
+                    <HashRouter>
+                      <Routes>
+                        <Route path="/" element={<Layout />}>
+                          <Route index element={<Dashboard />} />
+                          <Route
+                            path="files"
+                            element={
+                              <Suspense fallback={<RouteLoadingFallback />}>
+                                <FileManager />
+                              </Suspense>
+                            }
+                          />
+                          <Route
+                            path="upload"
+                            element={
+                              <Suspense fallback={<RouteLoadingFallback />}>
+                                <UploadZone />
+                              </Suspense>
+                            }
+                          />
+                          <Route
+                            path="nodes"
+                            element={
+                              <Suspense fallback={<RouteLoadingFallback />}>
+                                <Nodes />
+                              </Suspense>
+                            }
+                          />
+                          <Route
+                            path="metrics"
+                            element={
+                              <Suspense fallback={<RouteLoadingFallback />}>
+                                <Metrics />
+                              </Suspense>
+                            }
+                          />
+                          <Route
+                            path="settings"
+                            element={
+                              <Suspense fallback={<RouteLoadingFallback />}>
+                                <Settings onSignOut={() => handleNeedsAuth()} />
+                              </Suspense>
+                            }
+                          />
+                          <Route
+                            path="errors"
+                            element={
+                              <Suspense fallback={<RouteLoadingFallback />}>
+                                <Errors />
+                              </Suspense>
+                            }
+                          />
+                        </Route>
+                      </Routes>
+                    </HashRouter>
+                  </TransferProvider>
+                </StatusProvider>
               ) : null}
             </ErrorsProvider>
         </AdvancedModeProvider>

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useContext, useRef } from 'react';
 import {
     api,
     StatusResponse,
@@ -6,11 +6,15 @@ import {
     MetricsResponse,
     IntegrityResponse,
 } from './api';
+import { StatusContext } from '../context/StatusContext';
 
 /**
- * Hook for fetching node status with auto-refresh
+ * Hook for fetching node status with auto-refresh.
+ * When rendered inside `<StatusProvider>`, shares the single app-wide `/api/v1/status` poll
+ * instead of spawning duplicate per-route timers.
  */
 export function useStatus(refreshInterval = 5000) {
+    const shared = useContext(StatusContext);
     const [status, setStatus] = useState<StatusResponse | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
@@ -33,6 +37,7 @@ export function useStatus(refreshInterval = 5000) {
     }, []);
 
     useEffect(() => {
+        if (shared) return;
         mountedRef.current = true;
         void fetchStatus();
         const interval = setInterval(() => void fetchStatus(), refreshInterval);
@@ -40,9 +45,9 @@ export function useStatus(refreshInterval = 5000) {
             mountedRef.current = false;
             clearInterval(interval);
         };
-    }, [fetchStatus, refreshInterval]);
+    }, [shared, fetchStatus, refreshInterval]);
 
-    return { status, loading, error, refetch: fetchStatus };
+    return shared ?? { status, loading, error, refetch: fetchStatus };
 }
 
 /**
