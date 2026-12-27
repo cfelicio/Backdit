@@ -279,8 +279,9 @@ export function NetworkSettingsTab({
 
             {advancedMode && (
                 <div>
-                    <label className="block text-sm mb-2">Build Hash Policy</label>
+                    <label htmlFor="settings-build-hash-policy" className="block text-sm mb-2">Build Hash Policy</label>
                     <select
+                        id="settings-build-hash-policy"
                         value={buildHashPolicy}
                         onChange={(e) => setBuildHashPolicy(e.target.value as BuildHashPolicy)}
                         className="input input-mono w-full sm:w-72"
@@ -302,6 +303,7 @@ export function NetworkSettingsTab({
                                 type="button"
                                 onClick={() => setTrustedBuildHashes(trustedBuildHashes.filter((_, i) => i !== idx))}
                                 className="btn btn-ghost px-2 py-1 text-[var(--accent-danger)]"
+                                aria-label={`Remove trusted build hash ${hash}`}
                             >
                                 ✕
                             </button>
@@ -313,6 +315,7 @@ export function NetworkSettingsTab({
                             value={newBuildHash}
                             onChange={(e) => setNewBuildHash(e.target.value)}
                             placeholder="Build hash (hex)"
+                            aria-label="New trusted build hash"
                             className="input mono text-sm flex-1"
                             onKeyDown={(e) => e.key === 'Enter' && handleAddBuildHash()}
                         />
@@ -344,6 +347,7 @@ export function NetworkSettingsTab({
                                 disabled={isLocked('bootnodes')}
                                 onClick={() => setBootnodes(bootnodes.filter((_, i) => i !== idx))}
                                 className="btn btn-ghost px-2 py-1 text-[var(--accent-danger)] disabled:opacity-40"
+                                aria-label={`Remove bootnode ${node}`}
                             >
                                 ✕
                             </button>
@@ -353,11 +357,15 @@ export function NetworkSettingsTab({
                 {!isLocked('bootnodes') && (
                     <>
                         <div className="p-3 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg space-y-2">
-                            <div className="text-xs text-[var(--text-secondary)] font-medium">
+                            <label
+                                htmlFor="settings-direct-bootnode-multiaddr"
+                                className="block text-xs text-[var(--text-secondary)] font-medium"
+                            >
                                 Paste Full Multiaddr (IPv4 / IPv6 / DNS)
-                            </div>
+                            </label>
                             <div className="flex gap-2">
                                 <input
+                                    id="settings-direct-bootnode-multiaddr"
                                     type="text"
                                     value={directBootnodeMultiaddr}
                                     onChange={(e) => setDirectBootnodeMultiaddr(e.target.value)}
@@ -382,6 +390,7 @@ export function NetworkSettingsTab({
                                 value={newBootnodeIp}
                                 onChange={(e) => setNewBootnodeIp(e.target.value)}
                                 placeholder="IP (e.g. 127.0.0.1)"
+                                aria-label="Bootnode IP address"
                                 className="input mono text-sm sm:col-span-4"
                             />
                             <input
@@ -389,6 +398,7 @@ export function NetworkSettingsTab({
                                 value={newBootnodePort}
                                 onChange={(e) => setNewBootnodePort(e.target.value)}
                                 placeholder="Port"
+                                aria-label="Bootnode port"
                                 className="input mono text-sm sm:col-span-2"
                             />
                             <input
@@ -396,6 +406,7 @@ export function NetworkSettingsTab({
                                 value={newBootnodePeerId}
                                 onChange={(e) => setNewBootnodePeerId(e.target.value)}
                                 placeholder="Peer ID (12D3KooW...)"
+                                aria-label="Bootnode Peer ID"
                                 className="input mono text-sm sm:col-span-4"
                                 onKeyDown={(e) => e.key === 'Enter' && handleAddBootnode()}
                             />
@@ -415,7 +426,7 @@ export function NetworkSettingsTab({
             {/* Friends & (Advanced) Banned Peers */}
             <div className={`grid grid-cols-1 ${advancedMode ? 'md:grid-cols-2' : ''} gap-4`}>
                 <div className="space-y-2">
-                    <label className="block text-sm">Friends Nodes</label>
+                    <label htmlFor="settings-new-friend-peer" className="block text-sm">Friends Nodes</label>
                     {friends.map((peerId, idx) => (
                         <div key={idx} className="flex items-center justify-between gap-2 p-2 bg-[var(--bg-elevated)] rounded">
                             <CopyableId value={peerId} head={10} tail={8} />
@@ -423,6 +434,7 @@ export function NetworkSettingsTab({
                                 type="button"
                                 onClick={() => setFriends(friends.filter((_, i) => i !== idx))}
                                 className="btn btn-ghost px-2 py-1 text-[var(--accent-danger)]"
+                                aria-label={`Remove friend ${peerId}`}
                             >
                                 ✕
                             </button>
@@ -430,6 +442,7 @@ export function NetworkSettingsTab({
                     ))}
                     <div className="flex gap-2">
                         <input
+                            id="settings-new-friend-peer"
                             type="text"
                             value={newFriendPeerId}
                             onChange={(e) => setNewFriendPeerId(e.target.value)}
@@ -445,7 +458,7 @@ export function NetworkSettingsTab({
 
                 {advancedMode && (
                     <div className="space-y-2">
-                        <label className="block text-sm">Banned Peers</label>
+                        <label htmlFor="settings-new-banned-peer" className="block text-sm">Banned Peers</label>
                         {bannedPeers.map((peerId, idx) => (
                             <div key={idx} className="flex items-center justify-between gap-2 p-2 bg-[var(--bg-elevated)] rounded">
                                 <CopyableId value={peerId} head={10} tail={8} />
@@ -453,6 +466,7 @@ export function NetworkSettingsTab({
                                     type="button"
                                     onClick={() => setBannedPeers(bannedPeers.filter((_, i) => i !== idx))}
                                     className="btn btn-ghost px-2 py-1 text-[var(--accent-danger)]"
+                                    aria-label={`Remove banned peer ${peerId}`}
                                 >
                                     ✕
                                 </button>
@@ -460,6 +474,7 @@ export function NetworkSettingsTab({
                         ))}
                         <div className="flex gap-2">
                             <input
+                                id="settings-new-banned-peer"
                                 type="text"
                                 value={newBannedPeerId}
                                 onChange={(e) => setNewBannedPeerId(e.target.value)}
@@ -478,7 +493,7 @@ export function NetworkSettingsTab({
             {/* Trusted Account Quotas (AccountId) */}
             <div className="space-y-3 pt-2 border-t border-[var(--border-subtle)]">
                 <div>
-                    <label className="block text-sm font-medium">
+                    <label htmlFor="settings-trusted-account-id" className="block text-sm font-medium">
                         Trusted Account Quotas (<code>AccountId</code>)
                     </label>
                     <p className="text-xs text-muted mt-1">
@@ -509,6 +524,7 @@ export function NetworkSettingsTab({
                                 setTrustedAccounts(trustedAccounts.filter((_, i) => i !== idx))
                             }
                             className="btn btn-ghost px-2 py-1 text-[var(--accent-danger)]"
+                            aria-label={`Remove trusted account ${entry.label || entry.account_id}`}
                         >
                             ✕
                         </button>
@@ -517,10 +533,12 @@ export function NetworkSettingsTab({
 
                 <div className="p-3 bg-[var(--bg-elevated)] rounded grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                     <input
+                        id="settings-trusted-account-id"
                         type="text"
                         value={newTrustedAccountId}
                         onChange={(e) => setNewTrustedAccountId(e.target.value)}
                         placeholder="64-hex AccountId"
+                        aria-label="Trusted account 64-hex AccountId"
                         className="input mono text-sm sm:col-span-5"
                     />
                     <input
@@ -528,6 +546,7 @@ export function NetworkSettingsTab({
                         value={newTrustedLabel}
                         onChange={(e) => setNewTrustedLabel(e.target.value)}
                         placeholder="Label (optional)"
+                        aria-label="Trusted account label (optional)"
                         className="input text-sm sm:col-span-3"
                     />
                     <input
@@ -536,6 +555,7 @@ export function NetworkSettingsTab({
                         value={newTrustedMaxGb}
                         onChange={(e) => setNewTrustedMaxGb(e.target.value)}
                         placeholder="GiB"
+                        aria-label="Trusted account max hosted storage in GiB"
                         className="input mono text-sm sm:col-span-2"
                     />
                     <label className="flex items-center gap-1.5 text-xs sm:col-span-2">
