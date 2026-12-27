@@ -248,6 +248,13 @@ impl SourceLease {
             .ok_or_else(|| invalid("Staging source is missing"))? += additional as u64;
         Ok(())
     }
+    /// Return bytes reserved past `size` after the source file was truncated to it.
+    pub(crate) fn reset_reservation(&self, size: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reserved) = state.sizes.get_mut(&self.path) {
+            *reserved = size;
+        }
+    }
     pub(crate) fn hand_off(&mut self) {
         self.handed_off = true;
     }

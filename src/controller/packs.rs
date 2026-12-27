@@ -38,7 +38,29 @@ impl PackBuilder {
             || self.index.members.len() == MAX_PACK_MEMBERS
     }
 
+    /// Add one file. On error the pack is rolled back to its previous members and stays usable.
     pub(crate) async fn append_path(
+        &mut self,
+        path: &std::path::Path,
+        name: String,
+    ) -> Result<(), ControllerError> {
+        let length = self.length;
+        let members = self.index.members.len();
+        let result = self.append_member(path, name).await;
+        if result.is_err() {
+            self.length = length;
+            self.index.members.truncate(members);
+            // Settle any buffered write first; its bytes are discarded either way.
+            let _ = self.file.flush().await;
+            // If this fails, `seal` rejects the pack because its size no longer matches.
+            self.file.set_len(length).await?;
+            self.file.seek(std::io::SeekFrom::Start(length)).await?;
+            self.source.reset_reservation(length);
+        }
+        result
+    }
+
+    async fn append_member(
         &mut self,
         path: &std::path::Path,
         name: String,
@@ -74,6 +96,8 @@ impl PackBuilder {
             self.file.write_all(&bytes[..length]).await?;
             hash.update(&bytes[..length]);
         }
+        // Surface deferred write errors now, while they still belong to this member.
+        self.file.flush().await?;
         if copied != size || input.metadata().await?.len() != size {
             return Err(ControllerError::FileModified);
         }

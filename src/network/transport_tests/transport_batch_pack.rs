@@ -455,3 +455,146 @@ async fn production_api_batch_pack_failure_retains_prepared_source() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_batch_pack_failed_append_leaves_other_members_restorable() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let host = Disk::new(140).launch(true).await;
+        let owner = private_owner_disk(141, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let src_dir = owner.disk.temp.path().join("partial-pack");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let first = b"PACK_KEEP_FIRST".repeat(500);
+        let second = b"PACK_KEEP_SECOND".repeat(300);
+        std::fs::write(src_dir.join("first.bin"), &first).unwrap();
+        std::fs::write(src_dir.join("rejected.bin"), b"PACK_REJECTED".repeat(900)).unwrap();
+        std::fs::write(src_dir.join("second.bin"), &second).unwrap();
+
+        let mut builder = crate::controller::packs::PackBuilder::new(&controller)
+            .await
+            .unwrap();
+        builder
+            .append_path(&src_dir.join("first.bin"), "first.bin".into())
+            .await
+            .unwrap();
+        // Fails before any byte is copied.
+        assert!(
+            builder
+                .append_path(&src_dir.join("missing.bin"), "missing.bin".into())
+                .await
+                .is_err()
+        );
+        // Fails after every byte was copied, so the staged bytes must be rolled back.
+        assert!(
+            builder
+                .append_path(&src_dir.join("rejected.bin"), "rejected/name".into())
+                .await
+                .is_err()
+        );
+        builder
+            .append_path(&src_dir.join("second.bin"), "second.bin".into())
+            .await
+            .unwrap();
+
+        let (mut source, record) = builder.seal(&controller).await.unwrap();
+        let ids = record.member_ids.clone();
+        assert_eq!(ids.len(), 2);
+        source.hand_off();
+        controller
+            .upload_pack_file(source.path().to_path_buf(), record)
+            .await
+            .unwrap();
+        let _ = source.settle().await;
+        drop(source);
+        for (id, original) in ids.iter().zip([&first, &second]) {
+            let output = owner.disk.temp.path().join(format!("{id}.restored"));
+            controller.download_file(*id, output.clone()).await.unwrap();
+            assert_eq!(std::fs::read(output).unwrap(), *original);
+        }
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+// A backslash is a legal filename character on Unix but not in a pack index, which
+// makes one file fail to join its pack without relying on timing or permissions.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_local_folder_backup_keeps_other_files_when_one_cannot_be_packed() {
+    use tower::ServiceExt;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let host = Disk::new(142).launch(true).await;
+        let owner = private_owner_disk(143, &host).launch(true).await;
+        owner_pool(&owner, &host)
+            .await
+            .discover(host.peer())
+            .await
+            .unwrap();
+        let controller = file_controller(&owner).await;
+        let (app, token) = file_api(&owner, controller.clone());
+        let upload_temp = tempfile::tempdir().unwrap();
+        let src_dir = upload_temp.path().join("mixed");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let names = ["a.txt", "b.txt", "c\\odd.txt", "d.txt"];
+        for name in names {
+            std::fs::write(src_dir.join(name), format!("contents of {name}")).unwrap();
+        }
+        let response = app
+            .clone()
+            .oneshot(post_auth_request(
+                &token,
+                "/api/v1/files/upload-local",
+                axum::body::Body::from(
+                    serde_json::json!({ "path": src_dir.to_string_lossy() }).to_string(),
+                ),
+                "application/json",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+
+        let stored = || {
+            let mut stored: Vec<_> = owner
+                .db
+                .list_files()
+                .unwrap()
+                .into_iter()
+                .map(|file| file.name)
+                .collect();
+            stored.sort();
+            stored
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            while stored().len() < names.len() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert_eq!(stored(), names);
+        for file in owner.db.list_files().unwrap() {
+            let output = owner.disk.temp.path().join(format!("{}.restored", file.id));
+            controller
+                .download_file(file.id, output.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(output).unwrap(),
+                format!("contents of {}", file.name).into_bytes()
+            );
+        }
+        drop(app);
+        drop(controller);
+        owner.stop().await;
+        host.stop().await;
+    })
+    .await
+    .unwrap();
+}
