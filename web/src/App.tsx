@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { lazy, Suspense, useState, useCallback, useEffect } from 'react';
 import { HashRouter, Routes, Route } from 'react-router-dom';
 import { ErrorsProvider } from './hooks/errors';
 import { TransferProvider } from './context/TransferContext';
@@ -10,14 +10,40 @@ import { StartupDiagnostics } from './components/StartupDiagnostics';
 import { TokenLoginScreen } from './components/TokenLoginScreen';
 import { Layout } from './components/Layout';
 import { Dashboard } from './components/Dashboard';
-import { FileManager } from './components/FileManager';
-import { UploadZone } from './components/UploadZone';
-import { Settings } from './components/Settings';
-import { Errors } from './components/Errors';
-import { Nodes } from './components/Nodes';
-import { Metrics } from './components/Metrics';
-import { InitWizard } from './components/InitWizard';
 import './index.css';
+
+const FileManager = lazy(() =>
+  import('./components/FileManager').then((m) => ({ default: m.FileManager }))
+);
+const UploadZone = lazy(() =>
+  import('./components/UploadZone').then((m) => ({ default: m.UploadZone }))
+);
+const Settings = lazy(() =>
+  import('./components/Settings').then((m) => ({ default: m.Settings }))
+);
+const Errors = lazy(() =>
+  import('./components/Errors').then((m) => ({ default: m.Errors }))
+);
+const Nodes = lazy(() =>
+  import('./components/Nodes').then((m) => ({ default: m.Nodes }))
+);
+const Metrics = lazy(() =>
+  import('./components/Metrics').then((m) => ({ default: m.Metrics }))
+);
+const InitWizard = lazy(() =>
+  import('./components/InitWizard').then((m) => ({ default: m.InitWizard }))
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div role="status" aria-live="polite" className="flex items-center justify-center h-64">
+      <div className="text-center space-y-2">
+        <div className="text-[var(--accent-primary)] text-2xl spin" aria-hidden="true">◈</div>
+        <p className="text-[var(--text-muted)] mono text-sm">Loading view…</p>
+      </div>
+    </div>
+  );
+}
 
 function App() {
   const [ready, setReady] = useState(false);
@@ -68,22 +94,66 @@ function App() {
                   onNeedsAuth={handleNeedsAuth}
                 />
               ) : initialized === false ? (
-                <InitWizard
-                  onComplete={handleWizardComplete}
-                  onChangeToken={() => handleNeedsAuth()}
-                />
+                <Suspense fallback={<RouteLoadingFallback />}>
+                  <InitWizard
+                    onComplete={handleWizardComplete}
+                    onChangeToken={() => handleNeedsAuth()}
+                  />
+                </Suspense>
               ) : shouldMountTransferProvider({ needsAuth, ready, initialized }) ? (
                 <TransferProvider>
                   <HashRouter>
                     <Routes>
                       <Route path="/" element={<Layout />}>
                         <Route index element={<Dashboard />} />
-                        <Route path="files" element={<FileManager />} />
-                        <Route path="upload" element={<UploadZone />} />
-                        <Route path="nodes" element={<Nodes />} />
-                        <Route path="metrics" element={<Metrics />} />
-                        <Route path="settings" element={<Settings onSignOut={() => handleNeedsAuth()} />} />
-                        <Route path="errors" element={<Errors />} />
+                        <Route
+                          path="files"
+                          element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                              <FileManager />
+                            </Suspense>
+                          }
+                        />
+                        <Route
+                          path="upload"
+                          element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                              <UploadZone />
+                            </Suspense>
+                          }
+                        />
+                        <Route
+                          path="nodes"
+                          element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                              <Nodes />
+                            </Suspense>
+                          }
+                        />
+                        <Route
+                          path="metrics"
+                          element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                              <Metrics />
+                            </Suspense>
+                          }
+                        />
+                        <Route
+                          path="settings"
+                          element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                              <Settings onSignOut={() => handleNeedsAuth()} />
+                            </Suspense>
+                          }
+                        />
+                        <Route
+                          path="errors"
+                          element={
+                            <Suspense fallback={<RouteLoadingFallback />}>
+                              <Errors />
+                            </Suspense>
+                          }
+                        />
                       </Route>
                     </Routes>
                   </HashRouter>
