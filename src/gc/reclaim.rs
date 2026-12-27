@@ -32,7 +32,7 @@ impl GarbageCollector {
         owner: crate::account::AccountId,
         now: u64,
     ) -> Result<Option<crate::metadata::HostedPlacementRecord>, GcError> {
-        let Some(pending) = self.db.begin_hosted_delete(id, owner)? else {
+        let Some(pending) = self.db.begin_hosted_eviction(id, owner, now)? else {
             return Ok(None);
         };
         if let Err(err) = self.hosted_store.delete_for_owner(id, owner).await {

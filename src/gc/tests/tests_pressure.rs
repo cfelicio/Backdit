@@ -891,3 +891,82 @@ async fn gc_evicted_placement_returns_remote_evicted_without_audit_failure_metri
     let _ = responder.await;
     workers.shutdown(Duration::from_secs(2)).await.unwrap();
 }
+
+#[tokio::test]
+async fn gc_retry_of_interrupted_eviction_preserves_evicted_tombstone_while_owner_delete_stays_deleted()
+ {
+    use crate::identity::IdentityBundle;
+    use crate::runtime_config::RuntimeConfig;
+    use crate::storage::HostedObjectStore;
+    use crate::workers::WorkerSet;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = crate::config::BackditConfig::default();
+    config.storage.data_dir = temp.path().join("data");
+    config.storage.chunks_dir = temp.path().join("chunks");
+    config.storage.max_capacity_gb = 1;
+
+    let db =
+        Arc::new(MetadataDb::open(&temp.path().join("metadata.redb"), &config.metadata).unwrap());
+    let runtime_cfg =
+        Arc::new(RuntimeConfig::new(config.clone(), &temp.path().join("config.toml")).unwrap());
+    let workers = WorkerSet::new(tokio_util::sync::CancellationToken::new());
+    let store = Arc::new(
+        HostedObjectStore::open(temp.path().join("hosted"), runtime_cfg, workers.clone())
+            .await
+            .unwrap(),
+    );
+
+    let now = unix_timestamp().unwrap();
+    let host_bundle = IdentityBundle::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[11u8; 16]).unwrap(),
+        now.saturating_sub(3_600),
+    )
+    .unwrap();
+    let owner = IdentityBundle::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[22u8; 16]).unwrap(),
+        now.saturating_sub(3_600),
+    )
+    .unwrap()
+    .account()
+    .account_id();
+
+    let evicted_id =
+        put_committed_test_placement(&db, &store, &host_bundle, owner, now - 3_600, 4096).await;
+    let deleted_id =
+        put_committed_test_placement(&db, &store, &host_bundle, owner, now - 3_600, 4096).await;
+
+    // Simulate an interrupted GC eviction (DeletePending with evicted_at > 0) alongside
+    // an interrupted owner-authorized delete (DeletePending with evicted_at == 0).
+    let evict_ts = now - 60;
+    let pending_evict = db
+        .begin_hosted_eviction(evicted_id, owner, evict_ts)
+        .unwrap()
+        .expect("committed placement exists");
+    assert_eq!(pending_evict.state, HostedPlacementState::DeletePending);
+    assert_eq!(pending_evict.evicted_at, evict_ts);
+
+    let pending_delete = db
+        .begin_hosted_delete(deleted_id, owner)
+        .unwrap()
+        .expect("committed placement exists");
+    assert_eq!(pending_delete.state, HostedPlacementState::DeletePending);
+    assert_eq!(pending_delete.evicted_at, 0);
+
+    let gc = GarbageCollector::new(db.clone(), store.clone());
+    let cleaned = gc.gc_hosted_placements().await.unwrap();
+    assert_eq!(cleaned, 2);
+
+    let final_evict = db.get_hosted_placement(evicted_id).unwrap().unwrap();
+    assert_eq!(final_evict.state, HostedPlacementState::Evicted);
+    assert_eq!(final_evict.evicted_at, evict_ts);
+
+    let final_delete = db.get_hosted_placement(deleted_id).unwrap().unwrap();
+    assert_eq!(final_delete.state, HostedPlacementState::Deleted);
+    assert_eq!(final_delete.evicted_at, 0);
+
+    workers
+        .shutdown(std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+}

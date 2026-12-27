@@ -175,6 +175,27 @@ impl MetadataDb {
         id: PlacementId,
         owner: AccountId,
     ) -> Result<Option<HostedPlacementRecord>, MetadataError> {
+        self.begin_hosted_delete_inner(id, owner, None)
+    }
+
+    /// Persist GC eviction intent before removing bytes so any subsequent retry of
+    /// `DeletePending` preserves `HostedPlacementState::Evicted` (and `RemoteError::Evicted`)
+    /// rather than misclassifying the tombstone as an owner-initiated `Deleted`.
+    pub fn begin_hosted_eviction(
+        &self,
+        id: PlacementId,
+        owner: AccountId,
+        now: u64,
+    ) -> Result<Option<HostedPlacementRecord>, MetadataError> {
+        self.begin_hosted_delete_inner(id, owner, Some(now.max(1)))
+    }
+
+    fn begin_hosted_delete_inner(
+        &self,
+        id: PlacementId,
+        owner: AccountId,
+        eviction_timestamp: Option<u64>,
+    ) -> Result<Option<HostedPlacementRecord>, MetadataError> {
         let mut transaction = self.begin_write_critical()?;
         transaction.set_durability(Durability::Immediate)?;
         let result;
@@ -192,12 +213,20 @@ impl MetadataDb {
                 if record.receipt.owner_account_id != owner {
                     return Err(conflict());
                 }
-                if record.state != HostedPlacementState::Deleted {
+                if eviction_timestamp.is_some() && record.state == HostedPlacementState::Deleted {
+                    result = None;
+                } else if eviction_timestamp.is_some()
+                    && record.state == HostedPlacementState::Evicted
+                {
+                    result = Some(record);
+                } else if record.state != HostedPlacementState::Deleted {
                     if record.state == HostedPlacementState::Committed {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(record.receipt.stored_at);
+                        let now = eviction_timestamp.unwrap_or_else(|| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(record.receipt.stored_at)
+                        });
                         let (_, delta) =
                             super::bilateral::update_bilateral_ledger_in_table_with_delta(
                                 &mut bilateral_table,
@@ -217,9 +246,16 @@ impl MetadataDb {
                         ));
                     }
                     record.state = HostedPlacementState::DeletePending;
+                    record.evicted_at = match eviction_timestamp {
+                        Some(ts) if record.evicted_at > 0 => record.evicted_at.min(ts),
+                        Some(ts) => ts,
+                        None => 0,
+                    };
                     table.insert(id.as_bytes().as_slice(), serialize(&record)?.as_slice())?;
+                    result = Some(record);
+                } else {
+                    result = Some(record);
                 }
-                result = Some(record);
             } else {
                 result = None;
             }
@@ -654,5 +690,74 @@ mod eviction_retention_tests {
             1
         );
         assert!(db.get_hosted_placement(pid).unwrap().is_none());
+    }
+
+    #[test]
+    fn begin_hosted_eviction_marks_evicted_at_while_begin_hosted_delete_clears_it() {
+        let db = MetadataDb::open_in_memory(&crate::config::MetadataConfig::default()).unwrap();
+        let stored_at = 1_700_000_000u64;
+        let owner_m = bip39::Mnemonic::parse(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap();
+        let host_m = bip39::Mnemonic::parse(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        )
+        .unwrap();
+        let owner = IdentityBundle::from_mnemonic(&owner_m, stored_at).unwrap();
+        let host = IdentityBundle::from_mnemonic(&host_m, stored_at).unwrap();
+
+        let make_committed = |pid: PlacementId| {
+            let binding = ReceiptBinding {
+                placement_id: pid,
+                owner_account_id: owner.account().account_id(),
+                storage_recipient_public_key: owner.account().storage_recipient_public(),
+                source_size: 4096,
+                sealed_size: 4168,
+                sealed_root: [10u8; 32],
+                sealed_audit_root: [11u8; 32],
+                store_fingerprint: [9u8; 32],
+            };
+            let receipt = StorageReceipt::sign(
+                binding,
+                stored_at,
+                host.certificate(),
+                host.device_keypair(),
+            )
+            .unwrap();
+            let prep = db.prepare_hosted_placement(receipt).unwrap();
+            db.commit_hosted_placement(&prep).unwrap()
+        };
+
+        let evict_pid = PlacementId::random();
+        make_committed(evict_pid);
+        let evict_now = stored_at + 10_000;
+        let pending_evict = db
+            .begin_hosted_eviction(evict_pid, owner.account().account_id(), evict_now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending_evict.state, HostedPlacementState::DeletePending);
+        assert_eq!(pending_evict.evicted_at, evict_now);
+
+        let del_pid = PlacementId::random();
+        make_committed(del_pid);
+        let pending_del = db
+            .begin_hosted_delete(del_pid, owner.account().account_id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending_del.state, HostedPlacementState::DeletePending);
+        assert_eq!(pending_del.evicted_at, 0);
+
+        // An owner delete after eviction transitions cleanly back to Deleted intent (`evicted_at == 0`).
+        let finalized_evict = db
+            .finish_hosted_eviction(&pending_evict, evict_now)
+            .unwrap();
+        assert_eq!(finalized_evict.state, HostedPlacementState::Evicted);
+        let owner_ack = db
+            .begin_hosted_delete(evict_pid, owner.account().account_id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner_ack.state, HostedPlacementState::DeletePending);
+        assert_eq!(owner_ack.evicted_at, 0);
     }
 }
