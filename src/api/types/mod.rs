@@ -661,6 +661,15 @@ pub struct ProblemPeerEntry {
     pub ban_reason: Option<String>,
 }
 
+/// Host expected to delete our pieces soon because we store nothing for it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpiringHostEntry {
+    pub account_id: String,
+    pub bytes_stored: u64,
+    /// Estimated days until the host's 60-day starter expiry (0 = may happen any day).
+    pub days_left: u64,
+}
+
 /// Response for `GET /api/v1/integrity`.
 #[derive(Debug, Clone, Serialize)]
 pub struct IntegrityResponse {
@@ -668,6 +677,7 @@ pub struct IntegrityResponse {
     pub active_repairs: Vec<ActiveRepairEntry>,
     pub recent_repairs: Vec<RepairHistoryEntry>,
     pub problem_peers: Vec<ProblemPeerEntry>,
+    pub expiring_hosts: Vec<ExpiringHostEntry>,
     pub recent_events: Vec<crate::metrics::DaemonIncident>,
 }
 

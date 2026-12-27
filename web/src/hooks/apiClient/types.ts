@@ -673,6 +673,12 @@ export interface ProblemPeerEntry {
     ban_reason?: string;
 }
 
+export interface ExpiringHostEntry {
+    account_id: string;
+    bytes_stored: number;
+    days_left: number;
+}
+
 export interface DaemonIncident {
     id: number;
     timestamp: number;
@@ -688,5 +694,6 @@ export interface IntegrityResponse {
     active_repairs: ActiveRepairEntry[];
     recent_repairs: RepairHistoryEntry[];
     problem_peers: ProblemPeerEntry[];
+    expiring_hosts?: ExpiringHostEntry[];
     recent_events: DaemonIncident[];
 }

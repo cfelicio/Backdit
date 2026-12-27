@@ -109,6 +109,7 @@ export function Dashboard() {
     failedTransfers: failedTransferCount,
     auditFailures: auditFailureCount,
     activeRepairs: integrity?.active_repairs.length ?? 0,
+    expiringHosts: integrity?.expiring_hosts?.length ?? 0,
   });
 
   const alertBannerEl = integrityBanner.show ? (

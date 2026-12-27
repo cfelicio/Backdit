@@ -137,7 +137,7 @@ impl GarbageCollector {
         let pressure_triggered = self.db.total_bootstrap_debt()? > threshold_bytes;
 
         let thirty_days_secs = (30 * SECONDS_PER_DAY) as i128;
-        let sixty_days_secs = (60 * SECONDS_PER_DAY) as i128;
+        let sixty_days_secs = i128::from(crate::metadata::bilateral::STARTER_EXPIRY_SECS);
 
         let mut tier1_accounts = std::collections::HashSet::new();
         let mut tier2_accounts = std::collections::HashSet::new();

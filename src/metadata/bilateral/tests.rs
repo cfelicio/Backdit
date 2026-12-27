@@ -419,3 +419,36 @@ fn test_retention_estimate_saturates_and_delta_updated_at_is_monotonic() {
         5_000
     );
 }
+
+#[test]
+fn starter_expiry_estimate_matches_the_host_side_and_needs_zero_reciprocity() {
+    let day = 86_400u64;
+    let size = 8 * 1024 * 1024u64;
+    let start = 1_750_000_000u64;
+    let account = test_account(1);
+    // Both sides of one starter placement: the host's ledger and the owner's.
+    let mut host = BilateralAccountLedger::new(account, start);
+    host.bytes_hosted_for_peer = size;
+    let mut owner = BilateralAccountLedger::new(account, start);
+    owner.bytes_stored_by_peer = size;
+    assert_eq!(
+        owner.starter_expiry_estimate_secs(start),
+        Some(STARTER_EXPIRY_SECS)
+    );
+
+    let host_expires = |l: &BilateralAccountLedger| {
+        l.balance_byte_seconds >= i128::from(size) * i128::from(STARTER_EXPIRY_SECS)
+    };
+    let mut now = start;
+    while !host_expires(&host) {
+        assert!(owner.starter_expiry_estimate_secs(now).unwrap() > 0);
+        now += MAX_ACCRUAL_STEP_SECS;
+        host.accrue(now);
+        owner.accrue(now);
+    }
+    assert_eq!(now, start + 60 * day);
+    assert_eq!(owner.starter_expiry_estimate_secs(now), Some(0));
+
+    owner.bytes_hosted_for_peer = 1;
+    assert_eq!(owner.starter_expiry_estimate_secs(now), None);
+}
