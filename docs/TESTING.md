@@ -1,4 +1,4 @@
-# Backdit Testing & Verification (`v0.1.23`)
+# Backdit Testing & Verification (`v0.1.24`)
 
 This document inventories the automated test coverage currently verified in this repository and clearly separates local/simulated coverage from real-world WAN milestones that remain unproven.
 
@@ -6,14 +6,14 @@ This document inventories the automated test coverage currently verified in this
 
 ## 1. Automated Test Suite Summary
 
-Verified test totals (`cargo test --locked -- --test-threads=4`, `vendor/libp2p-stream`, `web/`, and `scripts/web-smoke.mjs`):
-- **Rust library unit tests (`src/lib.rs`):** `545` passed, `0` failed, `0` ignored.
+Verified test totals (`cargo test --locked -- --test-threads=1`, `vendor/libp2p-stream`, `web/`, and `scripts/web-smoke.mjs`):
+- **Rust library unit tests (`src/lib.rs`):** `553` passed on Windows (`556` including `3` Unix-only `#[cfg(unix)]` tests on Linux/macOS), `0` failed, `0` ignored.
 - **Rust binary unit tests (`src/main.rs`):** `13` passed, `0` failed, `0` ignored.
 - **Rust integration test suites (`tests/*.rs`):** `45` passed across `9` integration binaries (`0` ignored).
 - **Rust doc-tests (`src/`):** `3` passed, `0` failed, `0` ignored.
-- **Total Rust tests:** `606` passed, `0` failed, `0` ignored.
+- **Total Rust tests:** `614` passed on Windows (`617` on Linux/macOS), `0` failed, `0` ignored.
 - **Vendored `libp2p-stream` tests (`vendor/libp2p-stream`):** `5` unit + `2` doc-tests passed, `0` failed, `0` ignored.
-- **Frontend unit tests (`web/test/*.test.ts`):** `49` passed, `0` failed.
+- **Frontend unit tests (`web/test/*.test.ts`):** `50` passed, `0` failed.
 - **Embedded Web UI & API smoke test (`scripts/web-smoke.mjs`):** Automated isolated-CWD end-to-end HTTP verification against the compiled `backdit` binary.
 
 ---
@@ -87,7 +87,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo deny check
 cargo machete
 
-# 3. Full Rust test suite (606 tests) + vendored libp2p-stream (5 unit + 2 doc-tests)
+# 3. Full Rust test suite (614 tests on Windows / 617 on Unix) + vendored libp2p-stream (5 unit + 2 doc-tests)
 cargo test --manifest-path vendor/libp2p-stream/Cargo.toml --locked
 cargo test --locked -- --test-threads=4
 

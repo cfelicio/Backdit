@@ -4,6 +4,38 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.24] - 2026-12-29
+
+### Community Thanks
+Special thanks to **@pontiadic42** for contributing seven high-impact durability, folder-backup, and Sentinel repair fixes (`#17`–`#23`) included in this release!
+
+### Compatibility
+- **Strictly non-breaking patch release:** `/backdit/1.3.0`, `/backdit/placement-stream/1.3.0`, `METADATA_SCHEMA_VERSION = 5`, `CONFIG_SCHEMA_VERSION = 1`, and the `261`-byte `RecoveryCapsuleHeader` are unchanged. Nodes upgrading from `v0.1.19`–`v0.1.23` upgrade in place with no state wipe.
+
+### Added
+- **Starter-piece expiry warnings (`#21`, @pontiadic42):** Owners now estimate upcoming 60-day zero-reciprocity starter expiry from their own bilateral ledger (`BilateralAccountLedger::starter_expiry_estimate_secs`), expose `expiring_hosts` on `GET /api/v1/integrity` once `<= 30` days remain, and surface actionable warnings in the Dashboard integrity banner and Errors & Integrity page (`web/src/components/{Dashboard,Errors}.tsx`, `web/src/utils/integrityAlerts.ts`). Host expiry policy itself is unchanged.
+
+### Fixed
+- **Folder backup resilience & silent-loss prevention (`#17`, `#18`, `#19`, `#20`, @pontiadic42):**
+  - Rolled back `PackBuilder::append_path` (index, staged bytes, and staging reservation) and flushed after each member on error so a single locked/changed/unreadable file never discards up to 255 already-packed sibling files, retrying the failed file individually (`#17`).
+  - Continued folder backups when all 10 pack staging slots are occupied by falling back to direct individual uploads (capped at 5 consecutive non-I/O failures) and recording unstarted missed files as a visible `Failed` transfer entry (`#18`).
+  - Refused folder scans exceeding `50,000` files with an actionable `400` error instead of silently truncating, skipped unreadable subfolders without aborting the entire request, and reported `skipped_count` plus up to `100` `skipped` paths/reasons in `LocalUploadResponse` and `message` (`#19`).
+  - Rejected source files rewritten in place at the same size during multi-stripe uploads or pack assembly by verifying both size and modification timestamp (`SourceFingerprint::modified_unix_nanos`) after every stripe read and around every packed member (`#20`).
+- **Sentinel repair & offline-detection completeness (`#22`, `#23`, @pontiadic42):**
+  - Classified `RemoteError::Internal` (`Unreadable`) and `RemoteError::ResourceUnavailable` (`Busy`) separately from `Unreachable`: Sentinel now queues neutral replacement repairs immediately on `Internal` read errors and after `3` consecutive `ResourceUnavailable` replies for the same placement (tracked in a cycle-pruned in-memory map) without penalizing peer score (`#22`).
+  - Fixed offline detection for hosts that accept pieces and vanish before passing their first audit (`PeerStats::offline_baseline`), falling back to `last_seen` once an audit fails to reach them while keeping never-audited DHT-discovered peers exempt (`#23`).
+- **GC interrupted-eviction tombstone integrity (`src/metadata/host_placement.rs`, `src/gc/`):** Added `MetadataDb::begin_hosted_eviction` reusing the existing `evicted_at: u64` field on `DeletePending` (zero schema/postcard changes) so `gc_hosted_placements` retries interrupted evictions as `HostedPlacementState::Evicted` (returning `RemoteError::Evicted`) rather than misclassifying them as owner-initiated `Deleted`.
+- **HTTP API security headers & `download_local` parity (`src/api/init_server/`, `src/api/file_handlers/local_io.rs`):** Layered `api_security_headers` (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`) onto all `InitApi` setup/auth routes; aligned `download_local` to fail fast with `404 Not Found` when `is_backup_deleting` is true.
+- **CLI hygiene (`src/main.rs`, `src/cli/mod.rs`, `tests/cli_hygiene_test.rs`):** Parsed CLI arguments (boxed `Cli` inside `ParsedAction`) before initializing file logging so `backdit --version`, `backdit --help`, and invalid invocations emit clean stdout without creating `logs/` on disk or printing startup log banners.
+- **Web UI Vite dev server, accessibility, bundle size & status polling (`web/`):**
+  - Migrated all 15 `web/src/utils/*.cjs` modules and 13 `web/test/*.test.cjs` suites to native Node 24 ESM `.ts`, eliminating the Vite dev server crash on `bip39Parse.cjs` `require()`, removing `devCommonjsUtilsPlugin` and all 14 `@ts-expect-error` shims, and removing the unused `@ts-ignore` in `Layout.tsx`.
+  - Added explicit `htmlFor`/`id` labels and descriptive `aria-label` attributes to all controls and dynamic `✕` remove buttons in `NetworkSettingsTab.tsx`.
+  - Lazy-loaded `InitWizard` and secondary routes in `App.tsx` (`React.lazy` + accessible `Suspense` fallback), reducing the production entry chunk from `541.57 kB` to `355.54 kB` (`0` >500 kB chunk warnings).
+  - Consolidated `/api/v1/status` polling into a single app-wide `StatusProvider` context shared across `Layout` and route pages.
+
+### Changed & Dependency Hygiene
+- Replaced `tokio` `"full"` with explicit required features (`fs`, `io-util`, `macros`, `net`, `rt`, `rt-multi-thread`, `signal`, `sync`, `time`) and refreshed in-range `Cargo.lock` and `web/package-lock.json` versions while keeping exact pins (`libp2p-stream = "=0.5.0-alpha"`, `ed25519-dalek = "=3.0.0"`) unchanged.
+
 ## [0.1.23] - 2026-12-25
 
 ### Compatibility
