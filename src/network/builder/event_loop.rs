@@ -237,10 +237,8 @@ pub(in crate::network) async fn run_network_loop_with_options(
     let mut unverified_connected_at: std::collections::HashMap<PeerId, Instant> =
         std::collections::HashMap::new();
     let mut pending_inbound_streams: Vec<(PeerId, libp2p::Stream, Instant)> = Vec::new();
-    let mut peer_conn_addrs: std::collections::HashMap<
-        PeerId,
-        Vec<(libp2p::swarm::ConnectionId, bool, Multiaddr)>,
-    > = std::collections::HashMap::new();
+    let mut peer_conn_addrs: std::collections::HashMap<PeerId, Vec<PeerConnEntry>> =
+        std::collections::HashMap::new();
     let mut relayed_only_since: std::collections::HashMap<PeerId, Instant> =
         std::collections::HashMap::new();
     // Tracks peers whose current relayed session already recorded a DCUtR failure so
@@ -388,13 +386,9 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     if item.response.is_closed() {
                         continue;
                     }
-                    let has_direct = peer_conn_addrs.get(&item.peer).is_some_and(|conns| {
-                        conns.iter().any(|(_, _, addr)| {
-                            !addr
-                                .iter()
-                                .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
-                        })
-                    });
+                    let has_direct = peer_conn_addrs
+                        .get(&item.peer)
+                        .is_some_and(|conns| conns.iter().any(|conn| !conn.is_relayed));
                     if has_direct {
                         placements.send(
                             &mut swarm,
@@ -548,13 +542,8 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         let relayed: HashSet<PeerId> = peer_conn_addrs
                             .iter()
                             .filter_map(|(peer, conns)| {
-                                (!conns.is_empty()
-                                    && conns.iter().all(|(_, _, addr)| {
-                                        addr.iter().any(|p| {
-                                            matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)
-                                        })
-                                    }))
-                                .then_some(*peer)
+                                (!conns.is_empty() && conns.iter().all(|conn| conn.is_relayed))
+                                    .then_some(*peer)
                             })
                             .collect();
                         let _ = response.send(relayed);
@@ -584,12 +573,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             let _ = response.send(Err(NetworkError::PlacementRejected(crate::network::protocol::RemoteError::Unauthorized)));
                         } else {
                             let is_relayed_only = peer_conn_addrs.get(&peer).is_some_and(|conns| {
-                                !conns.is_empty()
-                                    && conns.iter().all(|(_, _, addr)| {
-                                        addr.iter().any(|p| {
-                                            matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)
-                                        })
-                                    })
+                                !conns.is_empty() && conns.iter().all(|conn| conn.is_relayed)
                             });
                             if is_relayed_only {
                                 let now = Instant::now();
@@ -815,8 +799,7 @@ pub(in crate::network) async fn run_network_loop_with_options(
                         if let Err(subnet) = inbound_subnet_guard.admit_or_reject(
                             *peer_id,
                             *connection_id,
-                            endpoint.get_remote_address(),
-                            endpoint.is_listener(),
+                            endpoint,
                             &trusted_peers,
                             &bootnode_peers,
                             allow_local_addrs,
@@ -832,17 +815,21 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             let _ = swarm.close_connection(*connection_id);
                             continue;
                         }
+                        let is_relayed = endpoint_is_relayed(endpoint);
                         let conns = peer_conn_addrs.entry(*peer_id).or_default();
                         if conns.len() < 16 {
-                            ip_gate.note_connection_opened(
-                                endpoint.get_remote_address(),
-                                Instant::now(),
-                            );
-                            conns.push((
-                                *connection_id,
-                                endpoint.is_listener(),
-                                endpoint.get_remote_address().clone(),
-                            ));
+                            if !is_relayed {
+                                ip_gate.note_connection_opened(
+                                    endpoint.get_remote_address(),
+                                    Instant::now(),
+                                );
+                            }
+                            conns.push(PeerConnEntry {
+                                id: *connection_id,
+                                is_inbound: endpoint.is_listener(),
+                                is_relayed,
+                                addr: endpoint.get_remote_address().clone(),
+                            });
                         }
                         if crate::network::address_hygiene::is_loopback_multiaddr(
                             endpoint.get_remote_address(),
@@ -853,18 +840,10 @@ pub(in crate::network) async fn run_network_loop_with_options(
                                 .insert(*connection_id);
                             loopback_peers.insert(*peer_id);
                         }
-                        let is_relayed = endpoint
-                            .get_remote_address()
-                            .iter()
-                            .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit));
                         if is_relayed {
-                            let has_direct = peer_conn_addrs.get(peer_id).is_some_and(|conns| {
-                                conns.iter().any(|(_, _, addr)| {
-                                    !addr.iter().any(|p| {
-                                        matches!(p, libp2p::multiaddr::Protocol::P2pCircuit)
-                                    })
-                                })
-                            });
+                            let has_direct = peer_conn_addrs
+                                .get(peer_id)
+                                .is_some_and(|conns| conns.iter().any(|conn| !conn.is_relayed));
                             if !has_direct {
                                 relayed_only_since.entry(*peer_id).or_insert_with(Instant::now);
                             }
@@ -1027,16 +1006,16 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     headroom.on_closed(*connection_id);
                     inbound_subnet_guard.on_closed(*connection_id);
                     if let Some(conns) = peer_conn_addrs.get(peer_id)
-                        && let Some((_, _, closed_addr)) =
-                            conns.iter().find(|(cid, _, _)| cid == connection_id)
+                        && let Some(closed) = conns.iter().find(|conn| conn.id == *connection_id)
+                        && !closed.is_relayed
                     {
-                        ip_gate.note_connection_closed(closed_addr);
+                        ip_gate.note_connection_closed(&closed.addr);
                     }
                     let was_relayed_only = if *num_established == 0 {
                         peer_conn_addrs.remove(peer_id);
                         relayed_only_since.remove(peer_id).is_some()
                     } else if let Some(conns) = peer_conn_addrs.get_mut(peer_id) {
-                        conns.retain(|(cid, _, _)| cid != connection_id);
+                        conns.retain(|conn| conn.id != *connection_id);
                         if conns.is_empty() {
                             peer_conn_addrs.remove(peer_id);
                             relayed_only_since.remove(peer_id).is_some()
@@ -1063,12 +1042,6 @@ pub(in crate::network) async fn run_network_loop_with_options(
                             loopback_conns.remove(peer_id);
                             loopback_peers.remove(peer_id);
                         }
-                    }
-                    if let Some(conns) = peer_conn_addrs.get(peer_id)
-                        && let Some((_, _, closed_addr)) =
-                            conns.iter().find(|(cid, _, _)| cid == connection_id)
-                    {
-                        ip_gate.note_connection_closed(closed_addr);
                     }
                     if *num_established == 0 {
                         pow_verified_peers.remove(peer_id);
@@ -1203,24 +1176,17 @@ pub(in crate::network) async fn run_network_loop_with_options(
                     let peer = dcutr_ev.remote_peer_id;
                     let backoff = routes.record_dcutr_failure(peer, Instant::now());
                     dcutr_failed_this_session.insert(peer);
-                    let has_direct = peer_conn_addrs.get(&peer).is_some_and(|conns| {
-                        conns.iter().any(|(_, _, addr)| {
-                            !addr
-                                .iter()
-                                .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
-                        })
-                    });
+                    let has_direct = peer_conn_addrs
+                        .get(&peer)
+                        .is_some_and(|conns| conns.iter().any(|conn| !conn.is_relayed));
                     if !has_direct {
                         let relayed_conns: Vec<libp2p::swarm::ConnectionId> = peer_conn_addrs
                             .get(&peer)
                             .map(|conns| {
                                 conns
                                     .iter()
-                                    .filter(|(_, _, addr)| {
-                                        addr.iter()
-                                            .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit)
-                                    })
-                                    .map(|(cid, _, _)| *cid)
+                                    .filter(|conn| conn.is_relayed)
+                                    .map(|conn| conn.id)
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -1394,46 +1360,87 @@ pub(in crate::network) async fn run_network_loop_with_options(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PeerConnEntry {
+    pub(crate) id: libp2p::swarm::ConnectionId,
+    pub(crate) is_inbound: bool,
+    pub(crate) is_relayed: bool,
+    pub(crate) addr: Multiaddr,
+}
+
+pub(crate) fn endpoint_is_relayed(endpoint: &libp2p::core::ConnectedPoint) -> bool {
+    endpoint.is_relayed()
+        || endpoint
+            .get_remote_address()
+            .iter()
+            .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+}
+
 /// Select the observed direct (non-`/p2p-circuit`) address for an inbound direct-only placement
 /// stream, preferring the most recent direct inbound connection and falling back to any direct
 /// connection (e.g. a DCUtR-upgraded outbound direct connection coexisting with an inbound relay).
-pub(crate) fn select_direct_observed_addr(
-    conns: &[(libp2p::swarm::ConnectionId, bool, Multiaddr)],
-) -> Option<Multiaddr> {
-    let is_direct = |addr: &Multiaddr| {
-        !addr
-            .iter()
-            .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
+pub(crate) fn select_direct_observed_addr(conns: &[PeerConnEntry]) -> Option<Multiaddr> {
+    let is_direct = |conn: &PeerConnEntry| {
+        !conn.is_relayed
+            && !conn
+                .addr
+                .iter()
+                .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit))
     };
     conns
         .iter()
         .rev()
-        .find(|(_, is_inbound, addr)| *is_inbound && is_direct(addr))
-        .or_else(|| conns.iter().rev().find(|(_, _, addr)| is_direct(addr)))
-        .map(|(_, _, addr)| addr.clone())
+        .find(|conn| conn.is_inbound && is_direct(conn))
+        .or_else(|| conns.iter().rev().find(|conn| is_direct(conn)))
+        .map(|conn| conn.addr.clone())
 }
 
 #[cfg(test)]
 mod direct_addr_tests {
-    use super::select_direct_observed_addr;
-    use libp2p::Multiaddr;
+    use super::{PeerConnEntry, endpoint_is_relayed, select_direct_observed_addr};
+    use libp2p::core::ConnectedPoint;
     use libp2p::swarm::ConnectionId;
+    use libp2p::{Multiaddr, PeerId};
 
     #[test]
     fn select_direct_observed_addr_ignores_coexisting_inbound_circuit() {
-        let relayed: Multiaddr =
+        let peer = PeerId::random();
+        let relayed_local: Multiaddr =
             "/ip4/198.51.100.1/udp/9010/quic-v1/p2p/12D3KooWBbeiX8C7E2wNUvdEWSHHYHCUqZaZ87iBCQBMJKziz45d/p2p-circuit"
                 .parse()
                 .unwrap();
+        let bare_peer: Multiaddr = format!("/p2p/{peer}").parse().unwrap();
+        let inbound_relayed_ep = ConnectedPoint::Listener {
+            local_addr: relayed_local,
+            send_back_addr: bare_peer.clone(),
+        };
+        assert!(endpoint_is_relayed(&inbound_relayed_ep));
+
         let direct_out: Multiaddr = "/ip4/203.0.113.42/udp/9010/quic-v1".parse().unwrap();
         let conns = vec![
-            (ConnectionId::new_unchecked(1), true, relayed.clone()),
-            (ConnectionId::new_unchecked(2), false, direct_out.clone()),
+            PeerConnEntry {
+                id: ConnectionId::new_unchecked(1),
+                is_inbound: true,
+                is_relayed: true,
+                addr: bare_peer.clone(),
+            },
+            PeerConnEntry {
+                id: ConnectionId::new_unchecked(2),
+                is_inbound: false,
+                is_relayed: false,
+                addr: direct_out.clone(),
+            },
         ];
         assert_eq!(select_direct_observed_addr(&conns), Some(direct_out));
 
-        // If only relayed connections exist, return None (never tag a direct-only stream as relayed).
-        let only_relayed = vec![(ConnectionId::new_unchecked(1), true, relayed)];
+        // If only an inbound relayed connection exists (bare `/p2p/<peer>` send_back_addr),
+        // return None (never tag a direct-only stream with a relayed endpoint).
+        let only_relayed = vec![PeerConnEntry {
+            id: ConnectionId::new_unchecked(1),
+            is_inbound: true,
+            is_relayed: true,
+            addr: bare_peer,
+        }];
         assert_eq!(select_direct_observed_addr(&only_relayed), None);
     }
 }

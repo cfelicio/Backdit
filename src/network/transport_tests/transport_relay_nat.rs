@@ -1006,3 +1006,253 @@ async fn test_community_relay_demotion_triggers_immediate_client_failover() {
         "dead community relay listener must be replaced by fallback relay"
     );
 }
+
+/// Regression for MNT-043: an inbound `/p2p-circuit` connection delivered by `libp2p-relay 0.22.0`
+/// carries `local_addr = ".../p2p-circuit"` and `send_back_addr = "/p2p/<dialer>"`.
+/// The listener's production `run_network_loop_with_host` + vendored `libp2p-stream` must classify
+/// that peer as relayed-only and fail placement RPCs with `NetworkError::PeerUnreachable` (never
+/// `UnsupportedProtocol` / `NetworkError::Protocol`, which Sentinel would treat as a bannable fault).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(unreachable_code)]
+async fn test_inbound_relayed_only_peer_returns_peer_unreachable_not_unsupported_protocol() {
+    use crate::config::{NetworkConfig, NetworkProfile};
+    use crate::network::pow::solve_puzzle;
+    use futures::StreamExt;
+    use libp2p::core::Transport as _;
+    use libp2p::core::muxing::StreamMuxerBox;
+    use libp2p::core::transport::OrTransport;
+    use libp2p::{identify, noise, relay, swarm::NetworkBehaviour, tcp, yamux};
+
+    #[derive(NetworkBehaviour)]
+    #[allow(unreachable_code)]
+    struct RelayedOnlyDialerBehaviour {
+        relay_client: relay::client::Behaviour,
+        placement_streams: libp2p_stream::Behaviour,
+        dcutr_stall: libp2p_stream::Behaviour,
+        identify: identify::Behaviour,
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // 1. Bootstrap relay server on loopback.
+        let relay_kp = libp2p::identity::Keypair::generate_ed25519();
+        let relay_peer = relay_kp.public().to_peer_id();
+        let relay_cfg = NetworkConfig {
+            profile: NetworkProfile::Bootstrap,
+            enable_ipv6: false,
+            pow_difficulty: 8,
+            allow_local_peers: Some(true),
+            ..NetworkConfig::default()
+        };
+        let mut relay_swarm = build_swarm_with_upnp(relay_kp, &relay_cfg, false).unwrap();
+        let relay_lid = relay_swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let relay_addr = loop {
+            if let SwarmEvent::NewListenAddr {
+                listener_id,
+                address,
+            } = relay_swarm.select_next_some().await
+                && listener_id == relay_lid
+            {
+                break address;
+            }
+        };
+        relay_swarm.add_external_address(relay_addr.clone());
+
+        // 2. Listener node running the production `BackditBehaviour` + `run_network_loop_with_host`.
+        let mut listener_disk = Disk::new(250);
+        {
+            let mut cfg = listener_disk.config.active();
+            cfg.network.enable_ipv6 = false;
+            cfg.network.allow_local_peers = Some(true);
+            cfg.network.bootnodes.clear();
+            listener_disk.config = Arc::new(
+                RuntimeConfig::new(cfg, &listener_disk.temp.path().join("config.toml")).unwrap(),
+            );
+        }
+        let listener_peer = listener_disk
+            .identity
+            .device_keypair()
+            .public()
+            .to_peer_id();
+        let mut listener_swarm = build_swarm_with_upnp(
+            listener_disk.identity.device_keypair().clone(),
+            &listener_disk.config.active().network,
+            false,
+        )
+        .unwrap();
+        listener_swarm
+            .dial(relay_addr.clone().with(Protocol::P2p(relay_peer)))
+            .unwrap();
+        let circuit_listen: Multiaddr = format!("{relay_addr}/p2p/{relay_peer}/p2p-circuit")
+            .parse()
+            .unwrap();
+        let mut requested_reservation = false;
+        let mut listener_circuit_addr: Option<Multiaddr> = None;
+        while listener_circuit_addr.is_none() {
+            tokio::select! {
+                _ = relay_swarm.select_next_some() => {}
+                ev = listener_swarm.select_next_some() => match ev {
+                    SwarmEvent::ConnectionEstablished { peer_id, .. }
+                        if peer_id == relay_peer && !requested_reservation =>
+                    {
+                        requested_reservation = true;
+                        listener_swarm.listen_on(circuit_listen.clone()).unwrap();
+                    }
+                    SwarmEvent::Behaviour(BackditBehaviourEvent::RelayClient(
+                        relay::client::Event::ReservationReqAccepted { relay_peer_id, .. }
+                    )) if relay_peer_id == relay_peer => {
+                        listener_circuit_addr = Some(
+                            format!("{relay_addr}/p2p/{relay_peer}/p2p-circuit/p2p/{listener_peer}")
+                                .parse()
+                                .unwrap(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let listener_circuit = listener_circuit_addr.unwrap();
+
+        // Spawn the production network event loop for the listener.
+        let cancel = CancellationToken::new();
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(64);
+        let listener_handle = NetworkHandle { cmd_tx };
+        drop(listener_disk.reserved_ports.take());
+        let listener_cfg = listener_disk.config.clone();
+        let loop_cancel = cancel.clone();
+        let loop_task = tokio::spawn(async move {
+            let _ = run_network_loop_with_host(
+                listener_swarm,
+                cmd_rx,
+                listener_cfg,
+                None,
+                loop_cancel,
+                None,
+            )
+            .await;
+        });
+
+        // 3. Relayed-only dialer swarm (no DCUtR and no direct listeners) using `new_direct_only`
+        //    so its outbound circuit installs `Handler::new_relayed_disabled` just like a real
+        //    NAT peer unable to hole-punch.
+        let dialer_kp = libp2p::identity::Keypair::generate_ed25519();
+        let dialer_peer = dialer_kp.public().to_peer_id();
+        let (dialer_relay_transport, dialer_relay_client) = relay::client::new(dialer_peer);
+        let tcp_t = tcp::tokio::Transport::new(tcp::Config::default())
+            .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+            .authenticate(noise::Config::new(&dialer_kp).unwrap())
+            .multiplex(yamux::Config::default());
+        let relay_t = dialer_relay_transport
+            .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+            .authenticate(noise::Config::new(&dialer_kp).unwrap())
+            .multiplex(yamux::Config::default());
+        let dialer_transport = OrTransport::new(relay_t, tcp_t)
+            .map(|either, _| match either {
+                futures::future::Either::Left((p, m)) => (p, StreamMuxerBox::new(m)),
+                futures::future::Either::Right((p, m)) => (p, StreamMuxerBox::new(m)),
+            })
+            .boxed();
+        let pow_nonce = solve_puzzle(&dialer_peer, 8);
+        let agent_version = crate::network::pow::format_agent_version_with_storage_pool_and_tier(
+            pow_nonce,
+            current_build_hash(),
+            current_provenance_hex(),
+            current_provenance_sha256(),
+            false,
+            true,
+            None,
+        );
+        let dcutr_stall = libp2p_stream::Behaviour::new();
+        let mut dcutr_incoming = dcutr_stall
+            .new_control()
+            .accept(libp2p::StreamProtocol::new("/libp2p/dcutr"))
+            .unwrap();
+        let dialer_behaviour = RelayedOnlyDialerBehaviour {
+            relay_client: dialer_relay_client,
+            placement_streams: libp2p_stream::Behaviour::new_direct_only(),
+            dcutr_stall,
+            identify: identify::Behaviour::new(
+                identify::Config::new(PROTOCOL_ID.to_string(), dialer_kp.public())
+                    .with_agent_version(agent_version),
+            ),
+        };
+        let mut dialer_swarm = Swarm::new(
+            dialer_transport,
+            dialer_behaviour,
+            dialer_peer,
+            libp2p::swarm::Config::with_tokio_executor()
+                .with_idle_connection_timeout(Duration::from_secs(30)),
+        );
+        dialer_swarm
+            .dial(relay_addr.clone().with(Protocol::P2p(relay_peer)))
+            .unwrap();
+
+        let relay_dialer_cancel = cancel.clone();
+        let bg_task = tokio::spawn(async move {
+            let mut dialed_listener = false;
+            let mut held_dcutr_streams = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = relay_dialer_cancel.cancelled() => break,
+                    _ = relay_swarm.select_next_some() => {}
+                    Some((_, stream)) = dcutr_incoming.next() => {
+                        // Hold `/libp2p/dcutr` open silently to simulate a NAT firewall dropping
+                        // direct hole-punch packets while the inbound circuit stays connected.
+                        held_dcutr_streams.push(stream);
+                    }
+                    ev = dialer_swarm.select_next_some() => {
+                        if let SwarmEvent::ConnectionEstablished { peer_id, .. } = ev
+                            && peer_id == relay_peer
+                            && !dialed_listener
+                        {
+                            dialed_listener = true;
+                            dialer_swarm.dial(listener_circuit.clone()).unwrap();
+                        }
+                    }
+                }
+            }
+            drop(held_dcutr_streams);
+        });
+
+        // Wait until the listener recognizes `dialer_peer` as connected and relayed-only.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let relayed = listener_handle.relayed_only_peers().await;
+            if relayed.contains(&dialer_peer) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "listener must classify inbound /p2p-circuit peer as relayed-only"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Sending a placement RPC to the inbound-relayed-only peer must return PeerUnreachable
+        // after DCUtR grace (NEVER UnsupportedProtocol / NetworkError::Protocol).
+        let req = Request::signed(
+            &listener_disk.identity,
+            None,
+            [0; 32],
+            RequestOperation::Hello,
+            None,
+            crate::network::protocol::wire::current_time().unwrap(),
+        )
+        .unwrap();
+        let err = listener_handle
+            .placement_request(dialer_peer, req, vec![])
+            .await
+            .expect_err("placement RPC over inbound-relayed-only connection must fail");
+        assert!(
+            matches!(err, NetworkError::PeerUnreachable(_)),
+            "expected NetworkError::PeerUnreachable for inbound-relayed-only peer, got: {err:?}"
+        );
+
+        cancel.cancel();
+        let _ = bg_task.await;
+        let _ = loop_task.await;
+    })
+    .await
+    .unwrap();
+}

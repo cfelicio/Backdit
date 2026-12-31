@@ -1844,14 +1844,16 @@ mod tests {
         policy.record_direct_dial_failure(Some(private_peer), &stale_direct, t0);
         assert!(policy.is_direct_dial_blocked(Some(&private_peer), Some(&stale_direct), t0));
 
+        // Real libp2p-relay 0.22.0 ConnectedPoint::Listener layout:
+        // local_addr is `<relay_addr>/p2p-circuit`, send_back_addr is bare `/p2p/<peer>`.
         routes.event(
             &mut swarm,
             &SwarmEvent::ConnectionEstablished {
                 peer_id: private_peer,
                 connection_id: ConnectionId::new_unchecked(13),
                 endpoint: ConnectedPoint::Listener {
-                    local_addr: "/ip4/127.0.0.1/tcp/9010".parse().unwrap(),
-                    send_back_addr: circuit_addr.clone(),
+                    local_addr: circuit_addr.clone(),
+                    send_back_addr: format!("/p2p/{private_peer}").parse().unwrap(),
                 },
                 num_established: std::num::NonZeroU32::new(1).unwrap(),
                 concurrent_dial_errors: None,
@@ -1865,7 +1867,40 @@ mod tests {
                 Some(&stale_direct),
                 t0 + std::time::Duration::from_secs(10)
             ),
-            "relayed ConnectionEstablished must NOT clear DirectDialBackoff"
+            "inbound relayed ConnectionEstablished must NOT clear DirectDialBackoff"
+        );
+        assert!(
+            policy.is_circuit_blocked(&private_peer, t0 + std::time::Duration::from_secs(10)),
+            "inbound relayed ConnectionEstablished must NOT clear CircuitDialBackoff"
+        );
+        // Outbound relayed Dialer layout must also preserve both backoffs.
+        routes.event(
+            &mut swarm,
+            &SwarmEvent::ConnectionEstablished {
+                peer_id: private_peer,
+                connection_id: ConnectionId::new_unchecked(14),
+                endpoint: ConnectedPoint::Dialer {
+                    address: circuit_addr.clone(),
+                    role_override: libp2p::core::Endpoint::Dialer,
+                    port_use: libp2p::core::transport::PortUse::Reuse,
+                },
+                num_established: std::num::NonZeroU32::new(2).unwrap(),
+                concurrent_dial_errors: None,
+                established_in: std::time::Duration::from_millis(10),
+            },
+            |_| true,
+        );
+        assert!(
+            policy.is_direct_dial_blocked(
+                Some(&private_peer),
+                Some(&stale_direct),
+                t0 + std::time::Duration::from_secs(10)
+            ),
+            "outbound relayed ConnectionEstablished must NOT clear DirectDialBackoff"
+        );
+        assert!(
+            policy.is_circuit_blocked(&private_peer, t0 + std::time::Duration::from_secs(10)),
+            "outbound relayed ConnectionEstablished must NOT clear CircuitDialBackoff"
         );
         routes.event(
             &mut swarm,

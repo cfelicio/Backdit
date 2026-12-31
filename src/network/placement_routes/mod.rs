@@ -501,9 +501,10 @@ impl PlacementRoutes {
                 }
                 let remote_addr = endpoint.get_remote_address();
                 self.record_observed_endpoint(*peer_id, *connection_id, remote_addr.clone());
-                let is_relayed = remote_addr
-                    .iter()
-                    .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit);
+                let is_relayed = endpoint.is_relayed()
+                    || remote_addr
+                        .iter()
+                        .any(|p| p == libp2p::multiaddr::Protocol::P2pCircuit);
                 // Only a *direct* (non-relayed) connection proves direct reachability and clears
                 // DirectDialBackoff and CircuitDialBackoff. Relayed connections must never reset
                 // either backoff so inbound/outbound relay chatter does not wipe backoff for

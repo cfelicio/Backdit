@@ -354,8 +354,7 @@ impl InboundConnectionSubnetGuard {
         &mut self,
         peer: PeerId,
         conn_id: ConnectionId,
-        remote_addr: &libp2p::Multiaddr,
-        is_inbound: bool,
+        endpoint: &libp2p::core::ConnectedPoint,
         trusted_peers: &HashSet<PeerId>,
         bootnode_peers: &HashSet<PeerId>,
         allow_local_addrs: bool,
@@ -365,7 +364,7 @@ impl InboundConnectionSubnetGuard {
             SubnetPrefix, classify_observed_subnet, is_loopback_multiaddr,
         };
 
-        if !is_inbound
+        if !endpoint.is_listener()
             || trusted_peers.contains(&peer)
             || bootnode_peers.contains(&peer)
             || self.connections.contains_key(&conn_id)
@@ -373,8 +372,18 @@ impl InboundConnectionSubnetGuard {
             return Ok(());
         }
 
-        let Some(prefix) = classify_observed_subnet(remote_addr) else {
-            return Ok(());
+        let remote_addr = endpoint.get_remote_address();
+        let is_relayed = endpoint.is_relayed()
+            || remote_addr
+                .iter()
+                .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit));
+        let prefix = if is_relayed {
+            SubnetPrefix::Relayed
+        } else {
+            let Some(prefix) = classify_observed_subnet(remote_addr) else {
+                return Ok(());
+            };
+            prefix
         };
         let cap = match prefix {
             SubnetPrefix::V4(_) | SubnetPrefix::V6(_) => {
@@ -617,12 +626,24 @@ mod tests {
     #[test]
     fn inbound_connection_subnet_guard_caps_public_relay_and_exempts_friends_bootnodes_loopback() {
         use crate::network::address_hygiene::SubnetPrefix;
+        use libp2p::core::{ConnectedPoint, Endpoint, transport::PortUse};
 
         let mut guard = InboundConnectionSubnetGuard::default();
         let trusted: HashSet<PeerId> = [PeerId::random()].into_iter().collect();
         let bootnodes: HashSet<PeerId> = [PeerId::random()].into_iter().collect();
         let friend = *trusted.iter().next().unwrap();
         let bootnode = *bootnodes.iter().next().unwrap();
+        let local_listen: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/9010".parse().unwrap();
+
+        let inbound = |remote: &libp2p::Multiaddr| ConnectedPoint::Listener {
+            local_addr: local_listen.clone(),
+            send_back_addr: remote.clone(),
+        };
+        let outbound = |remote: &libp2p::Multiaddr| ConnectedPoint::Dialer {
+            address: remote.clone(),
+            role_override: Endpoint::Dialer,
+            port_use: PortUse::Reuse,
+        };
 
         let mut next_cid = 1usize;
         let mut next_id = || {
@@ -644,8 +665,7 @@ mod tests {
                     .admit_or_reject(
                         PeerId::random(),
                         cid,
-                        &addr,
-                        true,
+                        &inbound(&addr),
                         &trusted,
                         &bootnodes,
                         false,
@@ -661,8 +681,7 @@ mod tests {
             guard.admit_or_reject(
                 PeerId::random(),
                 next_id(),
-                &addr_5,
-                true,
+                &inbound(&addr_5),
                 &trusted,
                 &bootnodes,
                 false,
@@ -677,8 +696,7 @@ mod tests {
                 .admit_or_reject(
                     friend,
                     next_id(),
-                    &addr_5,
-                    true,
+                    &inbound(&addr_5),
                     &trusted,
                     &bootnodes,
                     false,
@@ -691,8 +709,7 @@ mod tests {
                 .admit_or_reject(
                     bootnode,
                     next_id(),
-                    &addr_5,
-                    true,
+                    &inbound(&addr_5),
                     &trusted,
                     &bootnodes,
                     false,
@@ -707,8 +724,7 @@ mod tests {
                 .admit_or_reject(
                     PeerId::random(),
                     next_id(),
-                    &addr_5,
-                    false,
+                    &outbound(&addr_5),
                     &trusted,
                     &bootnodes,
                     false,
@@ -725,8 +741,7 @@ mod tests {
                 .admit_or_reject(
                     PeerId::random(),
                     next_id(),
-                    &addr_5,
-                    true,
+                    &inbound(&addr_5),
                     &trusted,
                     &bootnodes,
                     false,
@@ -745,8 +760,7 @@ mod tests {
                     .admit_or_reject(
                         PeerId::random(),
                         next_id(),
-                        &addr,
-                        true,
+                        &inbound(&addr),
                         &trusted,
                         &bootnodes,
                         false,
@@ -760,8 +774,7 @@ mod tests {
             guard.admit_or_reject(
                 PeerId::random(),
                 next_id(),
-                &v6_5,
-                true,
+                &inbound(&v6_5),
                 &trusted,
                 &bootnodes,
                 false,
@@ -770,25 +783,22 @@ mod tests {
             Err(v6_prefix)
         );
 
-        // /p2p-circuit relays combined cap at 24 concurrent inbound connections.
+        // Real libp2p-relay 0.22.0 inbound Listener layout (`local_addr` carries `/p2p-circuit`,
+        // `send_back_addr` is bare `/p2p/<src_peer>`) caps at MAX_INBOUND_RELAY_CONNECTIONS (24).
         let relay_peer = PeerId::random();
+        let circuit_local: libp2p::Multiaddr =
+            format!("/ip4/198.51.100.1/udp/9010/quic-v1/p2p/{relay_peer}/p2p-circuit")
+                .parse()
+                .unwrap();
         for _ in 0..MAX_INBOUND_RELAY_CONNECTIONS {
-            let circuit: libp2p::Multiaddr =
-                format!("/ip4/198.51.100.1/tcp/9010/p2p/{relay_peer}/p2p-circuit")
-                    .parse()
-                    .unwrap();
+            let src_peer = PeerId::random();
+            let ep = ConnectedPoint::Listener {
+                local_addr: circuit_local.clone(),
+                send_back_addr: format!("/p2p/{src_peer}").parse().unwrap(),
+            };
             assert!(
                 guard
-                    .admit_or_reject(
-                        PeerId::random(),
-                        next_id(),
-                        &circuit,
-                        true,
-                        &trusted,
-                        &bootnodes,
-                        false,
-                        false,
-                    )
+                    .admit_or_reject(src_peer, next_id(), &ep, &trusted, &bootnodes, false, false)
                     .is_ok()
             );
         }
@@ -796,16 +806,18 @@ mod tests {
             guard.count_for(SubnetPrefix::Relayed),
             MAX_INBOUND_RELAY_CONNECTIONS
         );
-        let extra_circuit: libp2p::Multiaddr =
-            format!("/ip4/198.51.100.2/tcp/9010/p2p/{relay_peer}/p2p-circuit")
+        let extra_peer = PeerId::random();
+        let extra_ep = ConnectedPoint::Listener {
+            local_addr: format!("/ip4/198.51.100.2/udp/9010/quic-v1/p2p/{relay_peer}/p2p-circuit")
                 .parse()
-                .unwrap();
+                .unwrap(),
+            send_back_addr: format!("/p2p/{extra_peer}").parse().unwrap(),
+        };
         assert_eq!(
             guard.admit_or_reject(
-                PeerId::random(),
+                extra_peer,
                 next_id(),
-                &extra_circuit,
-                true,
+                &extra_ep,
                 &trusted,
                 &bootnodes,
                 false,
@@ -822,8 +834,7 @@ mod tests {
                     .admit_or_reject(
                         PeerId::random(),
                         next_id(),
-                        &loopback,
-                        true,
+                        &inbound(&loopback),
                         &trusted,
                         &bootnodes,
                         true,
