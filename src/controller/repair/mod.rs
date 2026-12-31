@@ -22,6 +22,7 @@ use crate::metadata::{
 use crate::vault;
 
 pub(crate) mod execute;
+mod phases;
 mod worker;
 
 pub use execute::RepairOutcome;

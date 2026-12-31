@@ -10,10 +10,7 @@ use libp2p::{
     core::transport::ListenerId,
     identify,
     identity::Keypair,
-    kad::{
-        self, Mode as KadMode,
-        store::{MemoryStore, RecordStore},
-    },
+    kad::{self, Mode as KadMode, store::MemoryStore},
     multiaddr::Protocol,
     noise, relay, tcp, yamux,
 };
@@ -44,6 +41,7 @@ use crate::network::pow::{
 use crate::network::protocol::HostService;
 
 mod event_loop;
+mod loop_handlers;
 pub(in crate::network) mod setup;
 mod swarm;
 
