@@ -233,6 +233,18 @@ impl OwnerTransfers {
         Ok(ids)
     }
 
+    /// Returns the assigned host `PeerId` for `journal_id` without mutating journal state.
+    pub(crate) async fn journal_host_peer(
+        &self,
+        journal_id: Uuid,
+    ) -> Result<Option<libp2p::PeerId>, ControllerError> {
+        let (_, placement) = self.load(journal_id).await?;
+        Ok(placement
+            .host
+            .as_ref()
+            .and_then(|h| libp2p::PeerId::from_bytes(&h.device_peer_id).ok()))
+    }
+
     /// Rolls back a `Prepared` or `Applying` `Upload`/`Repair` journal whose remote `Store`
     /// never committed on the target host (e.g., rejected for `InsufficientCredit`,
     /// `UnsupportedProtocols`, or relayed-only `PeerUnreachable`), returning the failed host's

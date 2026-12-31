@@ -371,8 +371,8 @@ impl Controller {
                     for (shard_idx, hash, source, jid, target_peer) in converted? {
                         if target_peer.is_some_and(|p| stripe_excluded_peers.contains(&p)) {
                             // Peer was already excluded by an earlier shard in this stripe (#9);
-                            // abort and reassign locally without sending a doomed WAN request.
-                            let _ = self.owner_transfers.abort_prepared_store(jid).await;
+                            // find a replacement host before rolling back the Prepared journal so
+                            // no placement is orphaned if the stripe runs out of backup hosts.
                             let host = match self
                                 .next_backup_host_for_stripe(
                                     backup,
@@ -390,8 +390,9 @@ impl Controller {
                                     break;
                                 }
                             };
-                            used.insert(host.account);
                             let addresses = self.network.placement_addresses(host.peer).await?;
+                            let _ = self.owner_transfers.abort_prepared_store(jid).await;
+                            used.insert(host.account);
                             let new_jid = self
                                 .owner_transfers
                                 .prepare_store(OwnerPlacementIntent {
@@ -443,9 +444,13 @@ impl Controller {
                     if let Some(tracker) = stripe_progress {
                         tracker.on_shard_retry(shard_idx as usize);
                     }
-                    if let Ok(Some(failed_peer)) =
-                        self.owner_transfers.abort_prepared_store(old_jid).await
-                    {
+                    let failed_peer = self
+                        .owner_transfers
+                        .journal_host_peer(old_jid)
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(failed_peer) = failed_peer {
                         stripe_excluded_peers.insert(failed_peer);
                         if matches!(
                             rejection_err,
@@ -460,12 +465,6 @@ impl Controller {
                                 .clients()
                                 .mark_quota_exceeded(failed_peer);
                         }
-                        tracing::warn!(
-                            peer = %failed_peer,
-                            shard_index = shard_idx,
-                            error = %rejection_err,
-                            "Per-peer placement failure; excluding peer for this stripe and failing over to replacement host"
-                        );
                     }
                     let clients = self.owner_transfers.clients();
                     let credit_banned = clients.insufficient_credit_peers();
@@ -499,6 +498,10 @@ impl Controller {
                             ControllerError::InsufficientPeers { .. }
                             | ControllerError::InsufficientPeersWithBreakdown { .. },
                         ) => {
+                            // Preserve `old_jid` in `JournalState::Applying` when no replacement
+                            // host exists so `resume_upload` can retry the exact original
+                            // placement ID idempotently (critical for uncertain post-publication
+                            // `RemoteError::Internal` failures).
                             fatal_error = Some(rejection_err);
                             break;
                         }
@@ -507,33 +510,43 @@ impl Controller {
                             break;
                         }
                     };
-                    let new_jid = match self.network.placement_addresses(host.peer).await {
-                        Ok(addresses) => match self
-                            .owner_transfers
-                            .prepare_store(OwnerPlacementIntent {
-                                file_id: file,
-                                file_version_id: version,
-                                chunk_index: chunk as u64,
-                                shard_index: shard_idx,
-                                source_size: source.len() as u64,
-                                source_hash: hash,
-                                host: PlacementHost {
-                                    account_id: host.account,
-                                    device_peer_id: host.peer.to_bytes(),
-                                    addresses,
-                                },
-                                kind: JournalKind::Upload,
-                            })
-                            .await
-                        {
-                            Ok(jid) => jid,
-                            Err(err) => {
-                                fatal_error = Some(err);
-                                break;
-                            }
-                        },
+                    let addresses = match self.network.placement_addresses(host.peer).await {
+                        Ok(addresses) => addresses,
                         Err(err) => {
                             fatal_error = Some(err.into());
+                            break;
+                        }
+                    };
+                    let _ = self.owner_transfers.abort_prepared_store(old_jid).await;
+                    if let Some(failed_peer) = failed_peer {
+                        tracing::warn!(
+                            peer = %failed_peer,
+                            shard_index = shard_idx,
+                            error = %rejection_err,
+                            "Per-peer placement failure; excluding peer for this stripe and failing over to replacement host"
+                        );
+                    }
+                    let new_jid = match self
+                        .owner_transfers
+                        .prepare_store(OwnerPlacementIntent {
+                            file_id: file,
+                            file_version_id: version,
+                            chunk_index: chunk as u64,
+                            shard_index: shard_idx,
+                            source_size: source.len() as u64,
+                            source_hash: hash,
+                            host: PlacementHost {
+                                account_id: host.account,
+                                device_peer_id: host.peer.to_bytes(),
+                                addresses,
+                            },
+                            kind: JournalKind::Upload,
+                        })
+                        .await
+                    {
+                        Ok(jid) => jid,
+                        Err(err) => {
+                            fatal_error = Some(err);
                             break;
                         }
                     };
