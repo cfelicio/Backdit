@@ -185,7 +185,7 @@ pub(super) fn reconcile(
                 Err(HostedStorageError::InvalidObject(reason)) => {
                     // Never brick host startup on a single bit-rotted .hosted shard:
                     // keep its physical size accounted in inventory so the node boots,
-                    // Audit/Get return RemoteError::InvalidRequest, and the owner's
+                    // Audit/Get return RemoteError::Internal, and the owner's
                     // repair + Delete RPC cleans it up.
                     let physical_len = entry.metadata()?.len();
                     tracing::warn!(

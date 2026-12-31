@@ -467,7 +467,7 @@ impl HostService {
                                 })
                                 .await;
                         }
-                        return Err(object_error(HostedStorageError::InvalidObject(reason)));
+                        return Err(internal());
                     }
                     Err(err) => return Err(object_error(err)),
                 };
@@ -476,6 +476,7 @@ impl HostService {
                         peer_id = %peer,
                         owner = %owner,
                         placement = %placement,
+                        error = %err,
                         "Corrupted local .hosted object failed receipt verification"
                     );
                     if is_audit_op {
@@ -490,7 +491,7 @@ impl HostService {
                             })
                             .await;
                     }
-                    return Err(err);
+                    return Err(internal());
                 }
                 if let RequestOperation::Audit {
                     challenge,
@@ -502,7 +503,10 @@ impl HostService {
                         .cpu
                         .run(move || {
                             let (block, proof) =
-                                object.audit_block(block_index).map_err(object_error)?;
+                                object.audit_block(block_index).map_err(|err| match err {
+                                    HostedStorageError::InvalidObject(_) => internal(),
+                                    other => object_error(other),
+                                })?;
                             Ok::<_, io::Error>((
                                 block,
                                 proof,

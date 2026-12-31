@@ -785,29 +785,31 @@ async fn sentinel_detects_on_disk_bitrot_no_flicker_hedged_download_and_heals() 
         .with_placement_pool(controller.placement_clients())
         .with_durability_monitor(controller.durability_monitor());
 
-        let before_failed = crate::metrics::snapshot().outbound_audits_failed_total;
         let now = crate::common::time::unix_timestamp().unwrap();
         sentinel.run_risk_based_audits(now).await;
 
-        // 1. Audit classified InvalidObject as Failed: outbound_audits_failed++, -10 penalty, Suspect, repair queued.
-        assert!(
-            crate::metrics::snapshot().outbound_audits_failed_total > before_failed,
-            "on-disk InvalidObject must increment outbound_audits_failed_total"
-        );
+        // 1. MNT-040: on-disk InvalidObject returns RemoteError::Internal -> Sentinel takes
+        // PR #22's neutral AuditErrorClass::Unreadable path: zero peer-score penalty and
+        // immediate replacement repair queued.
         let victim_stats = owner
             .db
             .get_peer(&victim_peer.to_bytes())
             .unwrap()
             .expect("victim peer stats must exist");
-        // Victim host holds both file_a (corrupt: -10) and file_b (healthy: +1), so net score <= -9.
-        assert!(victim_stats.score <= -9, "score={}", victim_stats.score);
-        assert_eq!(
-            victim_stats.risk_level(),
-            crate::metadata::RiskLevel::Suspect
-        );
         assert!(
-            victim_stats.merkle_audits_fail + victim_stats.full_fetch_audits_fail >= 1,
-            "victim peer fail counter must increment"
+            victim_stats.score >= 0,
+            "local .hosted bit-rot must not penalize host score (got {})",
+            victim_stats.score
+        );
+        assert_ne!(
+            victim_stats.risk_level(),
+            crate::metadata::RiskLevel::Suspect,
+            "local .hosted bit-rot must not mark an honest host Suspect"
+        );
+        assert_eq!(
+            victim_stats.merkle_audits_fail + victim_stats.full_fetch_audits_fail,
+            0,
+            "neutral Unreadable replacement path must not increment cryptographic failure counters"
         );
         let key_a = crate::metadata::repair_policy::RepairKey {
             file: file_a,
@@ -824,7 +826,8 @@ async fn sentinel_detects_on_disk_bitrot_no_flicker_hedged_download_and_heals() 
         assert_eq!(file_a_info["health_status"], "at_risk");
         assert_eq!(file_a_info["durability"]["state"], "degraded");
 
-        // 2. Verify /api/v1/integrity reports degraded file, queued repair, and problem peer.
+        // 2. Verify /api/v1/integrity reports degraded file and queued repair without listing
+        // the unpenalized host as a problem peer.
         let integrity = file_api_get(&app, &token, "/api/v1/integrity").await;
         assert!(
             integrity["degraded_files"]
@@ -841,11 +844,12 @@ async fn sentinel_detects_on_disk_bitrot_no_flicker_hedged_download_and_heals() 
                 .any(|r| r["file_id"] == file_a.to_string())
         );
         assert!(
-            integrity["problem_peers"]
+            !integrity["problem_peers"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|p| p["peer_id"] == victim_peer.to_string())
+                .any(|p| p["peer_id"] == victim_peer.to_string()),
+            "unpenalized host returning RemoteError::Internal must not be listed in problem_peers"
         );
 
         // 3. No-flicker check: auditing healthy sibling file_b on the same host refreshes
@@ -1061,11 +1065,20 @@ async fn sentinel_detects_reframed_inner_payload_bitrot_and_heals() {
             .get_peer(&victim_peer.to_bytes())
             .unwrap()
             .expect("victim peer stats must exist");
-        // Victim host holds both file_a (corrupt: -10) and file_b (healthy: +1), so net score <= -9.
-        assert!(victim_stats.score <= -9, "score={}", victim_stats.score);
-        assert_eq!(
+        // MNT-040: committed-object verify_object mismatch on the host returns RemoteError::Internal
+        // -> Sentinel neutral AuditErrorClass::Unreadable path: zero penalty + immediate repair.
+        assert!(
+            victim_stats.score >= 0,
+            "receipt verification failure on committed local object must not penalize host (got {})",
+            victim_stats.score
+        );
+        assert_ne!(
             victim_stats.risk_level(),
             crate::metadata::RiskLevel::Suspect
+        );
+        assert_eq!(
+            victim_stats.merkle_audits_fail + victim_stats.full_fetch_audits_fail,
+            0
         );
         let key = crate::metadata::repair_policy::RepairKey {
             file,

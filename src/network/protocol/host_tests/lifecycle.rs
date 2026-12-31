@@ -407,15 +407,44 @@ async fn committed_missing_or_corrupt_objects_never_acquire_replacement_receipts
     let mut ciphertext = std::fs::read(&path).unwrap();
     *ciphertext.last_mut().unwrap() ^= 1;
     std::fs::write(path, ciphertext).unwrap();
-    // On-disk bit-rot maps InvalidObject -> InvalidRequest so Sentinel audits penalize and repair
-    // instead of classifying the host as transiently unreachable, while still refusing to issue
-    // a replacement receipt.
+    // On-disk bit-rot on a committed placement returns RemoteError::Internal on Get/Audit
+    // so Sentinel takes the neutral AuditErrorClass::Unreadable replacement path without
+    // penalizing an honest host, while malformed client requests (e.g. out-of-range block_index)
+    // still return RemoteError::InvalidRequest and committed receipts are never replaced.
     assert_error(
         operation(
             &f.service,
             &f.owner,
             token,
             RequestOperation::Get { placement: corrupt },
+        )
+        .await,
+        RemoteError::Internal,
+    );
+    assert_error(
+        operation(
+            &f.service,
+            &f.owner,
+            token,
+            RequestOperation::Audit {
+                placement: corrupt,
+                block_index: 0,
+                challenge: [9; 32],
+            },
+        )
+        .await,
+        RemoteError::Internal,
+    );
+    assert_error(
+        operation(
+            &f.service,
+            &f.owner,
+            token,
+            RequestOperation::Audit {
+                placement: corrupt,
+                block_index: 1,
+                challenge: [9; 32],
+            },
         )
         .await,
         RemoteError::InvalidRequest,
