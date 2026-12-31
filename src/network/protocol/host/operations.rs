@@ -305,8 +305,32 @@ impl HostService {
                                 );
                                 RemoteError::InsufficientCredit
                             }
-                            crate::storage::HeadroomError::AccountDebtCapExceeded { .. }
-                            | crate::storage::HeadroomError::BootstrapPoolExceeded { .. } => {
+                            crate::storage::HeadroomError::AccountDebtCapExceeded {
+                                unbacked,
+                                cap,
+                            } => {
+                                tracing::debug!(
+                                    peer_id = %peer,
+                                    owner = %owner,
+                                    unbacked = unbacked,
+                                    cap = cap,
+                                    "Rejected Store exceeding per-account starter debt cap"
+                                );
+                                RemoteError::InsufficientCredit
+                            }
+                            crate::storage::HeadroomError::BootstrapPoolExceeded {
+                                current,
+                                incoming,
+                                limit,
+                            } => {
+                                tracing::debug!(
+                                    peer_id = %peer,
+                                    owner = %owner,
+                                    current = current,
+                                    incoming = incoming,
+                                    limit = limit,
+                                    "Rejected Store exceeding 5% aggregate starter pool"
+                                );
                                 RemoteError::InsufficientCredit
                             }
                         };

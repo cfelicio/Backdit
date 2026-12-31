@@ -261,6 +261,19 @@ impl StripeRepairState {
         now: u64,
         policy: &RepairPolicy,
     ) -> Result<bool, PolicyError> {
+        self.observe_with_preserve_backoff(evidence, now, policy, false)
+    }
+
+    /// Variant of [`Self::observe`] that can preserve `failed_attempts` and `retry_at` across
+    /// `Healthy` (14/14) observations during active open-alpha diversity rebalance jobs so
+    /// exponential `InsufficientCredit` backoff escalates (`10m -> 30m -> 1h -> 4h -> 6h`).
+    pub(crate) fn observe_with_preserve_backoff(
+        &mut self,
+        evidence: Option<RepairEvidence>,
+        now: u64,
+        policy: &RepairPolicy,
+        preserve_backoff: bool,
+    ) -> Result<bool, PolicyError> {
         policy.validate()?;
         let Some(evidence) = evidence else {
             return Ok(false);
@@ -308,8 +321,10 @@ impl StripeRepairState {
             let since = *self.stable_since.get_or_insert(now);
             if now.saturating_sub(since) >= policy.cooldown_secs {
                 self.flaps = 0;
-                self.failed_attempts = 0;
-                self.retry_at = 0;
+                if !preserve_backoff {
+                    self.failed_attempts = 0;
+                    self.retry_at = 0;
+                }
             }
         }
         self.condition = Some(condition);
@@ -678,5 +693,46 @@ mod tests {
             urgent.automatic_due(130, &policy).unwrap(),
             Some(100 + 5 * 60)
         );
+    }
+
+    #[test]
+    fn open_alpha_rebalance_preserves_failed_attempts_across_healthy_cooldown() {
+        let policy = RepairPolicy::default();
+        let mut st = state();
+        let mut now = 1_000u64;
+        // Initial healthy observation seeds stable_since.
+        st.observe_with_preserve_backoff(Some(evidence(14)), now, &policy, true)
+            .unwrap();
+
+        // Simulate 5 consecutive InsufficientCredit failures spaced across cooldown boundaries:
+        // failed_attempts must escalate 1 -> 2 -> 3 -> 4 -> 5 without resetting to 0.
+        const CREDIT_STEPS: [u64; 5] = [600, 1800, 3600, 14400, 21600];
+        for (i, expected_delay) in CREDIT_STEPS.iter().enumerate() {
+            st.attempt_finished(now, false, &policy).unwrap();
+            assert_eq!(st.failed_attempts, (i + 1) as u8);
+            let step_idx =
+                (st.failed_attempts.saturating_sub(1) as usize).min(CREDIT_STEPS.len() - 1);
+            assert_eq!(CREDIT_STEPS[step_idx], *expected_delay);
+
+            // Advance past cooldown_secs and re-observe Healthy (14/14) with preserve_backoff=true.
+            now += (*expected_delay).max(policy.cooldown_secs);
+            st.observe_with_preserve_backoff(Some(evidence(14)), now, &policy, true)
+                .unwrap();
+            assert_eq!(
+                st.failed_attempts,
+                (i + 1) as u8,
+                "open-alpha rebalance must preserve failed_attempts across cooldown"
+            );
+        }
+
+        // Normal healthy observations (`preserve_backoff = false`) still clear failed_attempts
+        // once a fresh continuous stable window spans `cooldown_secs`.
+        st.observe(Some(evidence(14)), now, &policy).unwrap();
+        st.observe(Some(evidence(14)), now + policy.cooldown_secs / 2, &policy)
+            .unwrap();
+        st.observe(Some(evidence(14)), now + policy.cooldown_secs, &policy)
+            .unwrap();
+        assert_eq!(st.failed_attempts, 0);
+        assert_eq!(st.retry_at, 0);
     }
 }

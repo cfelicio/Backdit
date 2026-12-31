@@ -630,6 +630,11 @@ impl Sentinel {
                     version: backup.file_version_id,
                     stripe,
                 };
+                // Preserve existing exponential backoff on an already-queued rebalance job
+                // instead of calling `request_manual_repair` and resetting `retry_at` every 10m.
+                if self.db.repair_job(key).ok().flatten().is_some() {
+                    continue;
+                }
                 if self.db.request_manual_repair(key, now, &policy).is_ok() {
                     queued += 1;
                 }

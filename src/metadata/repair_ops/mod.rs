@@ -168,6 +168,19 @@ impl MetadataDb {
         now: u64,
         policy: &RepairPolicy,
     ) -> Result<StripeRepairState, MetadataError> {
+        self.record_repair_assessment_with_options(key, observations, now, policy, false)
+    }
+
+    /// Variant of [`Self::record_repair_assessment`] that preserves `failed_attempts` across
+    /// `Healthy` observations while an open-alpha diversity rebalance job is retrying.
+    pub(crate) fn record_repair_assessment_with_options(
+        &self,
+        key: RepairKey,
+        observations: &[PlacementObservation],
+        now: u64,
+        policy: &RepairPolicy,
+        preserve_backoff: bool,
+    ) -> Result<StripeRepairState, MetadataError> {
         policy.validate().map_err(state_error)?;
         if observations.len() > MAX_JOURNAL_PLACEMENTS {
             return Err(invalid("repair sweep exceeds placement bounds"));
@@ -230,7 +243,7 @@ impl MetadataDb {
             require_independent: backup.policy == BackupPolicy::IndependentHosts,
         });
         state
-            .observe(evidence, assessment_at, policy)
+            .observe_with_preserve_backoff(evidence, assessment_at, policy, preserve_backoff)
             .map_err(state_error)?;
         tx.open_table(TABLE_STRIPE_REPAIR_STATE)?
             .insert(key_bytes(key).as_slice(), serialize(&state)?.as_slice())?;

@@ -42,6 +42,7 @@ fn host_subnet_tier(
     addrs: &[String],
     subnet_counts: &HashMap<SubnetPrefix, usize>,
     allow_local_network: bool,
+    allow_subnet_overflow: bool,
 ) -> Option<usize> {
     let mut max_tier = 0usize;
     for prefix in extract_subnet_prefixes(addrs) {
@@ -55,7 +56,7 @@ fn host_subnet_tier(
             continue;
         }
         let count = *subnet_counts.get(&prefix).unwrap_or(&0);
-        if count >= MAX_SHARDS_PER_PUBLIC_SUBNET {
+        if !allow_subnet_overflow && count >= MAX_SHARDS_PER_PUBLIC_SUBNET {
             return None;
         }
         max_tier = max_tier.max(count);
@@ -412,7 +413,13 @@ impl Controller {
                         }
                     }
                 }
-                db.record_repair_assessment(key, &obs_clone, assessment_now, &policy)
+                db.record_repair_assessment_with_options(
+                    key,
+                    &obs_clone,
+                    assessment_now,
+                    &policy,
+                    is_open_alpha_rebalance,
+                )
             })
             .await?;
 
@@ -550,6 +557,13 @@ impl Controller {
             .iter()
             .filter_map(|r| r.host.as_ref().map(|h| h.account_id))
             .collect();
+        // Hard-exclude accounts that own any failed shard index even in DegradedAlpha mode
+        // (`enforce_distinct == false`), matching `prepare_repair_plan`'s safety binding.
+        let failed_accounts: HashSet<_> = committed_rows
+            .iter()
+            .filter(|r| failed_indices.contains(&r.shard_index))
+            .filter_map(|r| r.host.as_ref().map(|h| h.account_id))
+            .collect();
 
         let mut surviving_subnet_counts: HashMap<SubnetPrefix, usize> = HashMap::new();
         let mut surviving_asn_counts: HashMap<u32, usize> = HashMap::new();
@@ -566,9 +580,10 @@ impl Controller {
         let enforce_distinct =
             backup.policy == BackupPolicy::IndependentHosts || is_open_alpha_rebalance;
         let mut candidate_hosts = self
-            .select_candidate_hosts_with_subnets(
+            .select_candidate_hosts_with_subnets_and_exclusions(
                 backup.owner_account_id,
                 &current_host_accounts,
+                Some(&failed_accounts),
                 enforce_distinct,
                 failed_indices.len(),
                 Some(&surviving_subnet_counts),
@@ -576,6 +591,8 @@ impl Controller {
                 &mut repair_pool,
             )
             .await?;
+        candidate_hosts.retain(|ep| !failed_accounts.contains(&ep.account));
+        repair_pool.retain(|ep| !failed_accounts.contains(&ep.account));
 
         // Pre-flight credit check (#4): skip local disk read & 64 MiB RS encoding when every
         // candidate host is already known to reject us with InsufficientCredit.
@@ -937,6 +954,7 @@ impl Controller {
                         while !repair_pool.is_empty() {
                             let cand = repair_pool.remove(0);
                             if cand.account == backup.owner_account_id
+                                || failed_accounts.contains(&cand.account)
                                 || rejected_peers.contains(&cand.peer)
                                 || (enforce_distinct && used_accounts.contains(&cand.account))
                             {
@@ -951,6 +969,7 @@ impl Controller {
                                 &addrs,
                                 &stripe_subnet_counts,
                                 allow_local_network,
+                                !enforce_distinct,
                             ) else {
                                 continue;
                             };
@@ -994,9 +1013,10 @@ impl Controller {
                             .count()
                             .max(1);
                         if let Ok(mut extra) = self
-                            .select_candidate_hosts_with_subnets(
+                            .select_candidate_hosts_with_subnets_and_exclusions(
                                 backup.owner_account_id,
                                 &used_accounts,
+                                Some(&failed_accounts),
                                 enforce_distinct,
                                 extra_needed,
                                 Some(&stripe_subnet_counts),
@@ -1005,6 +1025,8 @@ impl Controller {
                             )
                             .await
                         {
+                            extra.retain(|ep| !failed_accounts.contains(&ep.account));
+                            repair_pool.retain(|ep| !failed_accounts.contains(&ep.account));
                             extra.append(&mut repair_pool);
                             repair_pool = extra;
                         }
@@ -1264,8 +1286,33 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::select_repair_shard_indices;
-    use std::collections::HashSet;
+    use super::{
+        MAX_SHARDS_PER_PUBLIC_SUBNET, SubnetPrefix, host_subnet_tier, select_repair_shard_indices,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn host_subnet_tier_allows_overflow_in_degraded_alpha_and_enforces_hard_cap_in_strict_mode() {
+        let public_addr = vec!["/ip4/203.0.113.10/udp/9010/quic-v1".to_string()];
+        let prefix = SubnetPrefix::V4([203, 0, 113]);
+        let mut counts = HashMap::new();
+        counts.insert(prefix, MAX_SHARDS_PER_PUBLIC_SUBNET);
+
+        // Strict IndependentHosts (`allow_subnet_overflow = false`) rejects saturated /24.
+        assert_eq!(host_subnet_tier(&public_addr, &counts, false, false), None);
+
+        // DegradedAlpha (`allow_subnet_overflow = true`) ranks saturated /24 as overflow tier
+        // instead of dropping surviving healthy hosts.
+        assert_eq!(
+            host_subnet_tier(&public_addr, &counts, false, true),
+            Some(MAX_SHARDS_PER_PUBLIC_SUBNET)
+        );
+        counts.insert(prefix, MAX_SHARDS_PER_PUBLIC_SUBNET + 2);
+        assert_eq!(
+            host_subnet_tier(&public_addr, &counts, false, true),
+            Some(MAX_SHARDS_PER_PUBLIC_SUBNET + 2)
+        );
+    }
 
     #[test]
     fn partial_repair_selects_min_of_missing_and_available_candidates() {

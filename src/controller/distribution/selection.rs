@@ -447,6 +447,7 @@ pub(super) fn rank_candidates_with_subnet_diversity(
 /// probes with early stop around `min(needed * 2, 32)`, soft `/24`+`/48` subnet diversity,
 /// and multi-stripe `reuse_pool` caching.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn select_candidate_hosts_with<
     KadFut,
     KadFn,
@@ -459,6 +460,51 @@ pub(crate) async fn select_candidate_hosts_with<
     AddrFn,
 >(
     input: CandidateDiscoveryInput<'_>,
+    reuse_pool: &mut Vec<HostEndpoint>,
+    discover_kademlia: KadFn,
+    cached_account: CacheFn,
+    probe_host: ProbeFn,
+    lookup_balances: BalFn,
+    lookup_addrs_batch: AddrFn,
+) -> Result<Vec<HostEndpoint>, ControllerError>
+where
+    KadFn: FnMut() -> KadFut,
+    KadFut: Future<Output = Vec<PeerId>>,
+    CacheFn: Fn(&PeerId) -> Option<AccountId>,
+    ProbeFn: FnMut(PeerId) -> ProbeFut,
+    ProbeFut: Future<Output = Result<HostEndpoint, ControllerError>>,
+    BalFn: FnMut(Vec<AccountId>) -> BalFut,
+    BalFut: Future<Output = HashMap<AccountId, i128>>,
+    AddrFn: FnMut(Vec<PeerId>) -> AddrFut,
+    AddrFut: Future<Output = HashMap<PeerId, Vec<String>>>,
+{
+    select_candidate_hosts_with_hard_exclusions(
+        input,
+        None,
+        reuse_pool,
+        discover_kademlia,
+        cached_account,
+        probe_host,
+        lookup_balances,
+        lookup_addrs_batch,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_candidate_hosts_with_hard_exclusions<
+    KadFut,
+    KadFn,
+    CacheFn,
+    ProbeFut,
+    ProbeFn,
+    BalFut,
+    BalFn,
+    AddrFut,
+    AddrFn,
+>(
+    input: CandidateDiscoveryInput<'_>,
+    hard_excluded_accounts: Option<&HashSet<AccountId>>,
     reuse_pool: &mut Vec<HostEndpoint>,
     mut discover_kademlia: KadFn,
     cached_account: CacheFn,
@@ -477,6 +523,10 @@ where
     AddrFn: FnMut(Vec<PeerId>) -> AddrFut,
     AddrFut: Future<Output = HashMap<PeerId, Vec<String>>>,
 {
+    let is_hard_excluded = |account: &AccountId| -> bool {
+        *account == input.owner_account
+            || hard_excluded_accounts.is_some_and(|set| set.contains(account))
+    };
     let mut connected_set: HashSet<PeerId> = input.connected_peers.iter().copied().collect();
 
     // Keep still-connected reusable hosts verified earlier in the same multi-stripe transfer.
@@ -485,7 +535,7 @@ where
     let mut reused_peers: HashSet<PeerId> = HashSet::new();
     for host in reuse_pool.iter().copied() {
         if !connected_set.contains(&host.peer)
-            || host.account == input.owner_account
+            || is_hard_excluded(&host.account)
             || input.banned_peers.contains(&host.peer)
             || (input.mode == NetworkMode::FriendsOnly && !input.friends.contains(&host.peer))
         {
@@ -545,7 +595,7 @@ where
                 continue;
             }
             if let Some(account) = cached_account(&peer) {
-                if account == input.owner_account {
+                if is_hard_excluded(&account) {
                     continue;
                 }
                 if input.enforce_distinct_accounts && !seen_cached_accounts.insert(account) {
@@ -568,7 +618,7 @@ where
                 continue;
             }
             if let Some(account) = cached_account(&peer) {
-                if account == input.owner_account {
+                if is_hard_excluded(&account) {
                     continue;
                 }
                 if input.enforce_distinct_accounts && !seen_cached_accounts.insert(account) {
@@ -639,7 +689,7 @@ where
             };
             match result {
                 Ok(host) => {
-                    if host.account == input.owner_account {
+                    if is_hard_excluded(&host.account) {
                         continue;
                     }
                     if input.enforce_distinct_accounts
@@ -834,6 +884,34 @@ impl Controller {
         initial_asn_counts: Option<&HashMap<u32, usize>>,
         reuse_pool: &mut Vec<HostEndpoint>,
     ) -> Result<Vec<HostEndpoint>, ControllerError> {
+        self.select_candidate_hosts_with_subnets_and_exclusions(
+            owner_account,
+            excluded_accounts,
+            None,
+            enforce_distinct_accounts,
+            needed_slots,
+            initial_subnet_counts,
+            initial_asn_counts,
+            reuse_pool,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::select_candidate_hosts_with_subnets`] that always hard-excludes
+    /// `hard_excluded_accounts` (such as failed accounts during `DegradedAlpha` repair)
+    /// regardless of `enforce_distinct_accounts`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_candidate_hosts_with_subnets_and_exclusions(
+        &self,
+        owner_account: AccountId,
+        excluded_accounts: &HashSet<AccountId>,
+        hard_excluded_accounts: Option<&HashSet<AccountId>>,
+        enforce_distinct_accounts: bool,
+        needed_slots: usize,
+        initial_subnet_counts: Option<&HashMap<SubnetPrefix, usize>>,
+        initial_asn_counts: Option<&HashMap<u32, usize>>,
+        reuse_pool: &mut Vec<HostEndpoint>,
+    ) -> Result<Vec<HostEndpoint>, ControllerError> {
         let config = self.config.active();
         let mode = config.network.mode;
         let friends: HashSet<PeerId> = config
@@ -953,6 +1031,7 @@ impl Controller {
             if connected_lookup.contains(&partner.peer_id)
                 || partner.peer_id == local_peer
                 || partner.account_id == owner_account
+                || hard_excluded_accounts.is_some_and(|set| set.contains(&partner.account_id))
                 || banned_peers.contains(&partner.peer_id)
                 || (mode == NetworkMode::FriendsOnly && !friends_clone.contains(&partner.peer_id))
                 || (enforce_distinct_accounts && excluded_clone.contains(&partner.account_id))
@@ -970,7 +1049,7 @@ impl Controller {
         let network = self.network.clone();
         let partner_hints = Arc::new(partner_hints);
 
-        let hosts = select_candidate_hosts_with(
+        let hosts = select_candidate_hosts_with_hard_exclusions(
             CandidateDiscoveryInput {
                 local_peer,
                 connected_peers,
@@ -989,6 +1068,7 @@ impl Controller {
                 initial_subnet_counts,
                 initial_asn_counts,
             },
+            hard_excluded_accounts,
             reuse_pool,
             || {
                 let net = network.clone();

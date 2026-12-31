@@ -1293,3 +1293,118 @@ async fn zero_remote_shards_heal_from_untouched_local_source_and_owned_shard_cac
     .await
     .unwrap();
 }
+
+/// Regression for MNT-037: in `DegradedAlpha` mode on `< 14` hosts, if 2 hosts remain online and
+/// connected while losing their shards, `repair_stripe` must hard-exclude `failed_accounts` from
+/// candidate selection (never aborting in `prepare_repair_plan` with "repair destination or source
+/// binding is unsafe") and heal cleanly onto the surviving healthy hosts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn degraded_alpha_repair_hard_excludes_failed_accounts_and_heals_on_surviving_hosts() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        // 6 hosts (< 14 -> DegradedAlpha).
+        let mut hosts = Vec::new();
+        for entropy in 26..32 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let mut owner_disk = Disk::new(25);
+        {
+            let mut cfg = owner_disk.config.active();
+            cfg.network.allow_degraded_open_mesh = true;
+            owner_disk.config = Arc::new(
+                RuntimeConfig::new(cfg, &owner_disk.temp.path().join("config.toml")).unwrap(),
+            );
+        }
+        let owner = owner_disk.launch(false).await;
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+
+        let input = owner.disk.temp.path().join("mnt037-degraded.bin");
+        let bytes = b"MNT037_DEGRADED_ALPHA_FAILED_ACCOUNT_EXCLUSION_".repeat(256);
+        tokio::fs::write(&input, &bytes).await.unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        assert_eq!(backup.policy, crate::metadata::BackupPolicy::DegradedAlpha);
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+
+        // Pick 2 distinct accounts holding shards and delete their hosted objects while keeping
+        // BOTH hosts online & connected (worst case for MNT-037 because they stay selectable).
+        let rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        let mut failed_accounts = std::collections::HashSet::new();
+        let mut deleted_shards = 0usize;
+        for (_, row) in &rows {
+            let acct = row.host.as_ref().unwrap().account_id;
+            if failed_accounts.len() < 2 || failed_accounts.contains(&acct) {
+                failed_accounts.insert(acct);
+                let host = hosts
+                    .iter()
+                    .find(|h| h.disk.identity.account().account_id() == acct)
+                    .unwrap();
+                host.objects
+                    .delete_for_owner(row.id, row.owner_account_id)
+                    .await
+                    .unwrap();
+                deleted_shards += 1;
+            }
+        }
+        assert_eq!(failed_accounts.len(), 2);
+        assert!(deleted_shards >= 2);
+
+        // Repair until all missing shards heal onto the 4 surviving hosts (stopping before a
+        // subsequent open-alpha diversity rebalance pass); must NEVER select either of the 2
+        // failed accounts or fail prepare_repair_plan.
+        let mut total_repaired = 0usize;
+        for _ in 0..4 {
+            if total_repaired >= deleted_shards {
+                break;
+            }
+            match controller.repair_stripe(key).await.unwrap() {
+                crate::controller::repair::RepairOutcome::Repaired(n) => total_repaired += n,
+                crate::controller::repair::RepairOutcome::AlreadyHealthy => break,
+                other => panic!("unexpected DegradedAlpha repair outcome: {other:?}"),
+            }
+        }
+        assert_eq!(total_repaired, deleted_shards);
+
+        // Verify none of the replacement shards landed on the 2 failed accounts.
+        let post_rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        let active_post: Vec<_> = post_rows
+            .into_iter()
+            .filter(|(j, r)| {
+                j.state == crate::metadata::JournalState::Committed
+                    && r.state == crate::metadata::PlacementState::Committed
+            })
+            .collect();
+        assert_eq!(active_post.len(), crate::config::TOTAL_SHARDS);
+        for (_, r) in &active_post {
+            let acct = r.host.as_ref().unwrap().account_id;
+            assert!(
+                !failed_accounts.contains(&acct),
+                "repaired stripe must not place replacement shards back onto failed accounts"
+            );
+        }
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
