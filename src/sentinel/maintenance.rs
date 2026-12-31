@@ -294,15 +294,13 @@ impl Sentinel {
                 } => {
                     // Only queue repairs on FIRST detection (prevents flooding every cycle)
                     if !stats.offline_repairs_queued {
+                        let peer_label = format_peer_id(&peer_id);
                         warn!(
-                            "Fresh peer {:?} offline for {} hours ({}) - queuing repairs",
-                            hex::encode(&peer_id),
+                            peer = %peer_label,
                             hours_offline,
-                            if is_hard { "HARD BAN" } else { "soft ban" }
+                            ban_type = if is_hard { "HARD BAN" } else { "soft ban" },
+                            "Fresh peer offline - queuing repairs"
                         );
-                        let peer_label = libp2p::PeerId::from_bytes(&peer_id)
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|_| format!("hex:{}", hex::encode(&peer_id)));
                         metrics::record_incident(
                             metrics::IncidentKind::PeerBanned,
                             metrics::IncidentSeverity::Warning,
@@ -342,15 +340,13 @@ impl Sentinel {
                 } => {
                     // Only queue repairs on FIRST detection (prevents flooding every cycle)
                     if !stats.offline_repairs_queued {
+                        let peer_label = format_peer_id(&peer_id);
                         warn!(
-                            "Mature peer {:?} offline for {} hours ({}) - queuing repairs",
-                            hex::encode(&peer_id),
+                            peer = %peer_label,
                             hours_offline,
-                            if is_hard { "HARD BAN" } else { "soft ban" }
+                            ban_type = if is_hard { "HARD BAN" } else { "soft ban" },
+                            "Mature peer offline - queuing repairs"
                         );
-                        let peer_label = libp2p::PeerId::from_bytes(&peer_id)
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|_| format!("hex:{}", hex::encode(&peer_id)));
                         metrics::record_incident(
                             metrics::IncidentKind::PeerBanned,
                             metrics::IncidentSeverity::Warning,
@@ -384,9 +380,9 @@ impl Sentinel {
                 }
                 BanReason::SoftBan { score } => {
                     debug!(
-                        "Peer {:?} in soft ban (score: {})",
-                        hex::encode(&peer_id),
-                        score
+                        peer = %format_peer_id(&peer_id),
+                        score,
+                        "Peer in soft ban"
                     );
                     if let Ok(files) = self.db.list_files_with_peer(&peer_id)
                         && !files.is_empty()

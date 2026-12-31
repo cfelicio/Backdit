@@ -434,7 +434,7 @@ impl PlacementRoutes {
             }
         });
         if addresses.is_empty() {
-            tracing::debug!(
+            tracing::trace!(
                 peer = %peer,
                 "Skipping dial (all candidate addresses blocked by DialPolicy)"
             );

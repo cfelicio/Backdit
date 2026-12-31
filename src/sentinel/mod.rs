@@ -29,6 +29,14 @@ mod maintenance;
 #[cfg(test)]
 mod tests;
 
+/// Format raw PeerId bytes as canonical base58 for operator logs and incident records,
+/// falling back to `hex:<bytes>` only if the stored bytes are not a valid multihash PeerId.
+pub(super) fn format_peer_id(peer_bytes: &[u8]) -> String {
+    PeerId::from_bytes(peer_bytes)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|_| format!("hex:{}", hex::encode(peer_bytes)))
+}
+
 // ============================================================================
 // Constants
 // ============================================================================

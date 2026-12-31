@@ -253,8 +253,8 @@ impl Sentinel {
                         BanReason::OfflineFresh { .. } | BanReason::OfflineMature { .. }
                     ) {
                         debug!(
-                            "Skipping audit for offline peer {:?}",
-                            hex::encode(&peer_id)
+                            peer = %format_peer_id(&peer_id),
+                            "Skipping audit for offline peer"
                         );
                         let _ = db.update_peer_audit_timestamp(&peer_id, now);
                         return out;
@@ -277,9 +277,7 @@ impl Sentinel {
                     }
 
                     let risk = stats.risk_level();
-                    let peer_label = PeerId::from_bytes(&peer_id)
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|_| hex::encode(&peer_id));
+                    let peer_label = format_peer_id(&peer_id);
                     debug!(
                         "Risk-based audit: peer {} risk={:?} checking {} placement(s)",
                         peer_label,
@@ -469,7 +467,7 @@ impl Sentinel {
                                             if allow_migration {
                                                 info!(
                                                     placement = %placement.id,
-                                                    peer = ?hex::encode(&peer_id),
+                                                    peer = %peer_label,
                                                     deadline = valid_dl,
                                                     "Risk audit: host advertised graceful Draining notice; queuing clean migration without score reward"
                                                 );
@@ -481,7 +479,7 @@ impl Sentinel {
                                             } else {
                                                 warn!(
                                                     placement = %placement.id,
-                                                    peer = ?hex::encode(&peer_id),
+                                                    peer = %peer_label,
                                                     "Risk audit: host exceeded daily draining migration cap; throttling churn"
                                                 );
                                             }
@@ -497,7 +495,7 @@ impl Sentinel {
                                                 .unwrap_or(false);
                                             warn!(
                                                 placement = %placement.id,
-                                                peer = ?hex::encode(&peer_id),
+                                                peer = %peer_label,
                                                 deadline,
                                                 "Risk audit: host advertised already-expired draining deadline; treating as ungraceful"
                                             );
@@ -518,7 +516,7 @@ impl Sentinel {
                                             );
                                             warn!(
                                                 placement = %placement.id,
-                                                peer = ?hex::encode(&peer_id),
+                                                peer = %peer_label,
                                                 deadline,
                                                 "Risk audit: ignoring out-of-bounds draining_deadline (> now + 8d) and applying placement cooldown"
                                             );
@@ -529,7 +527,7 @@ impl Sentinel {
                             Err(err) if give_up_on_piece => {
                                 warn!(
                                     placement = %placement.id,
-                                    peer = ?hex::encode(&peer_id),
+                                    peer = %peer_label,
                                     error = %err,
                                     "Risk audit: host answers but cannot prove this piece; neutral score, queuing replacement repair"
                                 );
@@ -552,8 +550,8 @@ impl Sentinel {
                                 ) =>
                             {
                                 debug!(
-                                    "Risk audit: peer {:?} unreachable during RPC (no penalty)",
-                                    hex::encode(&peer_id)
+                                    peer = %peer_label,
+                                    "Risk audit: peer unreachable during RPC (no penalty)"
                                 );
                                 if verification_type == AuditVerification::FullFetch {
                                     metrics::inc_outbound_audit_unreachable();
@@ -564,7 +562,7 @@ impl Sentinel {
                             Err(_) if error_class == Some(AuditErrorClass::Evicted) => {
                                 info!(
                                     placement = %placement.id,
-                                    peer = ?hex::encode(&peer_id),
+                                    peer = %peer_label,
                                     "Risk audit: host returned RemoteError::Evicted; neutral score, queuing replacement repair"
                                 );
                                 out.failed_placements.insert(placement.id);
@@ -579,13 +577,10 @@ impl Sentinel {
                             Err(e) => {
                                 warn!(
                                     placement = %placement.id,
-                                    peer = ?hex::encode(&peer_id),
+                                    peer = %peer_label,
                                     error = %e,
                                     "Risk audit FAILED: penalizing peer and queuing repair"
                                 );
-                                let peer_label = libp2p::PeerId::from_bytes(&peer_id)
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_else(|_| format!("hex:{}", hex::encode(&peer_id)));
                                 metrics::record_incident(
                                     metrics::IncidentKind::AuditFailed,
                                     metrics::IncidentSeverity::Warning,
@@ -594,7 +589,7 @@ impl Sentinel {
                                         placement.shard_index, placement.chunk_index
                                     ),
                                     Some(placement.file_id.to_string()),
-                                    Some(peer_label),
+                                    Some(peer_label.clone()),
                                 );
                                 match verification_type {
                                     AuditVerification::FullFetch => {

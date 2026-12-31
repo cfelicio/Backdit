@@ -1,5 +1,51 @@
 use super::*;
 
+const DEGRADED_SEGMENT_WARN_REMINDER_SECS: u64 = 24 * 60 * 60;
+const MAX_TRACKED_DEGRADED_SEGMENTS: usize = 1024;
+
+#[derive(Default)]
+struct DegradedSegmentWarnTracker {
+    /// `segment_id -> (last_warned_healthy_count, last_warned_unix)`
+    entries: std::collections::HashMap<String, (usize, u64)>,
+}
+
+impl DegradedSegmentWarnTracker {
+    fn should_warn(&mut self, segment_id: &str, healthy: usize, now: u64) -> bool {
+        if let Some((prev_healthy, prev_warned_at)) = self.entries.get_mut(segment_id) {
+            let worsened = healthy < *prev_healthy;
+            let reminder_due =
+                now.saturating_sub(*prev_warned_at) >= DEGRADED_SEGMENT_WARN_REMINDER_SECS;
+            if worsened || reminder_due {
+                *prev_healthy = healthy;
+                *prev_warned_at = now;
+                return true;
+            }
+            return false;
+        }
+        if self.entries.len() >= MAX_TRACKED_DEGRADED_SEGMENTS
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(segment_id.to_string(), (healthy, now));
+        true
+    }
+
+    fn clear(&mut self, segment_id: &str) {
+        self.entries.remove(segment_id);
+    }
+}
+
+fn degraded_segment_warn_tracker() -> &'static std::sync::Mutex<DegradedSegmentWarnTracker> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<DegradedSegmentWarnTracker>> =
+        std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(DegradedSegmentWarnTracker::default()))
+}
+
 pub(super) async fn retire_old_placements(
     pool: &PlacementClientPool,
     retiring: Vec<RetiringSegmentPlacement>,
@@ -208,7 +254,12 @@ pub async fn repair_degraded_capsule_segments(
             .iter()
             .filter_map(|&(slot, ok)| if !ok { Some(slot) } else { None })
             .collect();
+        let seg_key = seg.segment_ref.segment_id.to_string();
         if degraded_slots.is_empty() {
+            degraded_segment_warn_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear(&seg_key);
             continue;
         }
         let healthy_slots: Vec<usize> = audit_outcomes
@@ -216,13 +267,29 @@ pub async fn repair_degraded_capsule_segments(
             .filter_map(|&(slot, ok)| if ok { Some(slot) } else { None })
             .collect();
         if healthy_slots.len() < ERASURE_K {
-            warn!(
-                segment_id = %seg.segment_ref.segment_id,
-                healthy = healthy_slots.len(),
-                "Recovery segment critically degraded (< 8 healthy shards)"
-            );
+            let emit_warn = degraded_segment_warn_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .should_warn(&seg_key, healthy_slots.len(), now);
+            if emit_warn {
+                warn!(
+                    segment_id = %seg.segment_ref.segment_id,
+                    healthy = healthy_slots.len(),
+                    "Recovery segment critically degraded (< 8 healthy shards)"
+                );
+            } else {
+                debug!(
+                    segment_id = %seg.segment_ref.segment_id,
+                    healthy = healthy_slots.len(),
+                    "Recovery segment remains critically degraded (< 8 healthy shards)"
+                );
+            }
             continue;
         }
+        degraded_segment_warn_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(&seg_key);
 
         if candidate_cursor.is_none() {
             candidate_cursor = Some(
@@ -447,4 +514,30 @@ pub async fn repair_degraded_capsule_segments(
     }
 
     Ok(total_shards_repaired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEGRADED_SEGMENT_WARN_REMINDER_SECS, DegradedSegmentWarnTracker};
+
+    #[test]
+    fn degraded_segment_warning_deduplicates_unchanged_repeats_and_warns_on_worsening() {
+        let mut tracker = DegradedSegmentWarnTracker::default();
+        let seg = "seg-test-1";
+        let t0 = 1_750_000_000u64;
+
+        // First observation warns.
+        assert!(tracker.should_warn(seg, 5, t0));
+        // Unchanged 10-minute Sentinel repeats are suppressed (logged at debug!).
+        assert!(!tracker.should_warn(seg, 5, t0 + 600));
+        assert!(!tracker.should_warn(seg, 6, t0 + 1200));
+        // Further degradation warns immediately.
+        assert!(tracker.should_warn(seg, 4, t0 + 1800));
+        assert!(!tracker.should_warn(seg, 4, t0 + 2400));
+        // Daily reminder re-emits after 24h.
+        assert!(tracker.should_warn(seg, 4, t0 + 1800 + DEGRADED_SEGMENT_WARN_REMINDER_SECS));
+        // Clearing on recovery lets the next degradation warn immediately.
+        tracker.clear(seg);
+        assert!(tracker.should_warn(seg, 7, t0 + 100_000));
+    }
 }
