@@ -643,7 +643,7 @@ export interface ActiveRepairEntry {
     file_id: string;
     file_name?: string;
     stripe: number;
-    condition: 'healthy' | 'watch' | 'urgent' | 'critical';
+    condition: 'queued' | 'healthy' | 'watch' | 'urgent' | 'critical';
     manual_requested: boolean;
     due_at: number;
     failed_attempts: number;

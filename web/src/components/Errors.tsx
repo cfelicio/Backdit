@@ -214,7 +214,12 @@ export function Errors() {
   const untrackedActiveRepairs = activeRepairs.filter((r) => !degradedFileIds.has(r.file_id)).length;
   const activeIssueCount =
     errors.length + failedTransfers.length + degradedFiles.length + untrackedActiveRepairs;
-  const pageState = resolveErrorsPageState({ loading, fetchError, activeIssueCount });
+  const pageState = resolveErrorsPageState({
+    loading,
+    fetchError,
+    activeIssueCount,
+    expiringHostsCount: expiringHosts.length,
+  });
 
   return (
     <div className="space-y-6">
@@ -227,9 +232,11 @@ export function Errors() {
               ? 'Unable to reach daemon integrity telemetry'
               : pageState === 'loading'
                 ? 'Loading integrity status...'
-                : activeIssueCount === 0
-                  ? 'All backups healthy · automatic shard integrity monitoring active'
-                  : `${activeIssueCount} active issue${activeIssueCount !== 1 ? 's' : ''} requiring attention or repair`}
+                : pageState === 'expiring_warning'
+                  ? `${expiringHosts.length} host${expiringHosts.length === 1 ? '' : 's'} may soon delete unreciprocated starter pieces`
+                  : activeIssueCount === 0
+                    ? 'All backups healthy · automatic shard integrity monitoring active'
+                    : `${activeIssueCount} active issue${activeIssueCount !== 1 ? 's' : ''} requiring attention or repair`}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -278,6 +285,17 @@ export function Errors() {
         ) : pageState === 'loading' ? (
           <div className="py-10 text-center text-sm text-[var(--text-secondary)]">
             Checking shard integrity and active transfers...
+          </div>
+        ) : pageState === 'expiring_warning' ? (
+          <div className="py-8 text-center space-y-2">
+            <div className="w-11 h-11 rounded-full bg-[var(--accent-warning)]/15 text-[var(--accent-warning)] flex items-center justify-center text-xl mx-auto">
+              ⚠
+            </div>
+            <h3 className="text-[var(--accent-warning)] font-semibold">Starter Pieces Expiring Soon</h3>
+            <p className="text-sm text-[var(--text-secondary)] max-w-lg mx-auto">
+              No degraded files, queued repairs, or failed transfers right now, but {expiringHosts.length}{' '}
+              host{expiringHosts.length === 1 ? '' : 's'} below may soon delete unreciprocated pieces.
+            </p>
           </div>
         ) : activeIssueCount === 0 ? (
           <div className="py-10 text-center space-y-2">
@@ -353,7 +371,9 @@ export function Errors() {
                         className={`badge ${
                           job.condition === 'critical' || job.condition === 'urgent'
                             ? 'badge-danger'
-                            : 'badge-warning'
+                            : job.condition === 'queued'
+                              ? 'badge-info'
+                              : 'badge-warning'
                         }`}
                       >
                         {job.condition}

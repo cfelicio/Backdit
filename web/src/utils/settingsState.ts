@@ -45,14 +45,17 @@ export function resolveErrorsPageState({
   loading,
   fetchError,
   activeIssueCount,
+  expiringHostsCount = 0,
 }: {
   loading: boolean;
   fetchError: string | null;
   activeIssueCount: number;
-}): 'error' | 'loading' | 'issues' | 'healthy' {
+  expiringHostsCount?: number;
+}): 'error' | 'loading' | 'issues' | 'expiring_warning' | 'healthy' {
   if (fetchError) return 'error';
   if (loading) return 'loading';
   if (activeIssueCount > 0) return 'issues';
+  if (expiringHostsCount > 0) return 'expiring_warning';
   return 'healthy';
 }
 

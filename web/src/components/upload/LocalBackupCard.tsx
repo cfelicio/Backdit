@@ -5,6 +5,7 @@ interface LocalBackupCardProps {
   setLocalPath: (path: string) => void;
   localSubmitting: boolean;
   localNotice: string | null;
+  localSkipped?: { count: number; items: string[] } | null;
   localError: string | null;
   onOpenPicker: () => void;
   onStartBackup: () => void;
@@ -15,6 +16,7 @@ export function LocalBackupCard({
   setLocalPath,
   localSubmitting,
   localNotice,
+  localSkipped,
   localError,
   onOpenPicker,
   onStartBackup,
@@ -63,6 +65,27 @@ export function LocalBackupCard({
         <div role="status" className="p-2.5 rounded bg-[var(--accent-primary-tint)] border border-[var(--accent-primary)]/40 text-xs text-[var(--text-primary)]">
           {localNotice}
         </div>
+      )}
+      {localSkipped && localSkipped.count > 0 && (
+        <details className="p-2.5 rounded bg-[var(--accent-warning)]/10 border border-[var(--accent-warning)]/30 text-xs text-[var(--text-primary)]">
+          <summary className="cursor-pointer font-medium text-[var(--accent-warning)]">
+            Skipped {localSkipped.count} item{localSkipped.count === 1 ? '' : 's'} during folder scan
+          </summary>
+          {localSkipped.items.length > 0 && (
+            <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto mono text-[11px] text-[var(--text-secondary)]">
+              {localSkipped.items.map((item, idx) => (
+                <li key={`${idx}-${item}`} className="break-all">
+                  {item}
+                </li>
+              ))}
+            </ul>
+          )}
+          {localSkipped.count > localSkipped.items.length && (
+            <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+              Showing first {localSkipped.items.length} of {localSkipped.count} skipped items.
+            </p>
+          )}
+        </details>
       )}
       {localError && (
         <div role="alert" className="p-2.5 rounded bg-[var(--accent-danger)]/10 border border-[var(--accent-danger)]/30 text-xs text-[var(--accent-danger)]">

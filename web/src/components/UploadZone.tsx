@@ -13,6 +13,7 @@ export function UploadZone() {
   const [localPickerOpen, setLocalPickerOpen] = useState(false);
   const [localSubmitting, setLocalSubmitting] = useState(false);
   const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [localSkipped, setLocalSkipped] = useState<{ count: number; items: string[] } | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [resumingIds, setResumingIds] = useState<Set<string>>(() => new Set());
   const [cancellingIds, setCancellingIds] = useState<Set<string>>(() => new Set());
@@ -33,12 +34,20 @@ export function UploadZone() {
     }
     setLocalSubmitting(true);
     setLocalNotice(null);
+    setLocalSkipped(null);
     setLocalError(null);
     try {
       const res = await api.uploadLocal({ path: trimmed });
       setLocalNotice(
         `${res.message} Progress updates below automatically even if you switch tabs or close this browser.`
       );
+      const skippedCount = res.skipped_count ?? res.skipped?.length ?? 0;
+      if (skippedCount > 0) {
+        setLocalSkipped({
+          count: skippedCount,
+          items: Array.isArray(res.skipped) ? res.skipped : [],
+        });
+      }
     } catch (err) {
       const norm = normalizeApiError(err);
       setLocalError(norm.message);
@@ -127,6 +136,7 @@ export function UploadZone() {
         setLocalPath={setLocalPath}
         localSubmitting={localSubmitting}
         localNotice={localNotice}
+        localSkipped={localSkipped}
         localError={localError}
         onOpenPicker={() => setLocalPickerOpen(true)}
         onStartBackup={handleLocalBackup}

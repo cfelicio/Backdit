@@ -117,15 +117,24 @@ pub async fn get_integrity(
                 let active_repairs: Vec<ActiveRepairEntry> = db
                     .list_repair_jobs(MAX_ACTIVE_REPAIRS)?
                     .into_iter()
-                    .map(|(job, stripe_state)| ActiveRepairEntry {
-                        file_id: job.key.file.to_string(),
-                        file_name: file_names.get(&job.key.file).cloned(),
-                        stripe: job.key.stripe,
-                        condition: format_condition(job.condition).to_string(),
-                        manual_requested: job.manual_requested,
-                        due_at: job.due_at,
-                        failed_attempts: stripe_state.as_ref().map_or(0, |s| s.failed_attempts),
-                        retry_at: stripe_state.as_ref().map_or(0, |s| s.retry_at),
+                    .map(|(job, stripe_state)| {
+                        let condition = if job.manual_requested
+                            && stripe_state.as_ref().and_then(|s| s.condition).is_none()
+                        {
+                            "queued"
+                        } else {
+                            format_condition(job.condition)
+                        };
+                        ActiveRepairEntry {
+                            file_id: job.key.file.to_string(),
+                            file_name: file_names.get(&job.key.file).cloned(),
+                            stripe: job.key.stripe,
+                            condition: condition.to_string(),
+                            manual_requested: job.manual_requested,
+                            due_at: job.due_at,
+                            failed_attempts: stripe_state.as_ref().map_or(0, |s| s.failed_attempts),
+                            retry_at: stripe_state.as_ref().map_or(0, |s| s.retry_at),
+                        }
                     })
                     .collect();
 

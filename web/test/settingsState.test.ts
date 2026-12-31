@@ -73,6 +73,24 @@ test('Errors & Settings states never mask fetch failures as healthy or saved (AU
     'healthy'
   );
   assert.equal(
+    resolveErrorsPageState({
+      loading: false,
+      fetchError: null,
+      activeIssueCount: 0,
+      expiringHostsCount: 2,
+    }),
+    'expiring_warning'
+  );
+  assert.equal(
+    resolveErrorsPageState({
+      loading: false,
+      fetchError: null,
+      activeIssueCount: 1,
+      expiringHostsCount: 2,
+    }),
+    'issues'
+  );
+  assert.equal(
     resolveSettingsSaveLabel({
       saving: false,
       configLoading: false,

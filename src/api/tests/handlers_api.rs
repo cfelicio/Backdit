@@ -882,3 +882,126 @@ async fn test_integrity_endpoint_auth_and_clear_events() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn test_integrity_unprobed_manual_repair_reports_queued_condition() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode, header},
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cfg_dir = temp.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let config = crate::config::BackditConfig::default();
+    let db = Arc::new(
+        crate::metadata::MetadataDb::open(&temp.path().join("metadata.redb"), &config.metadata)
+            .unwrap(),
+    );
+    let runtime = Arc::new(
+        crate::runtime_config::RuntimeConfig::new(config.clone(), &cfg_dir.join("config.toml"))
+            .unwrap(),
+    );
+    let now = crate::common::time::unix_timestamp().unwrap();
+    let words = bip39::Mnemonic::from_entropy(&[44u8; 32]).unwrap();
+    let owner = crate::identity::IdentityBundle::from_mnemonic(&words, now).unwrap();
+    let file_id = uuid::Uuid::new_v4();
+    let version_id = uuid::Uuid::new_v4();
+    let backup = crate::metadata::BackupIntent {
+        file_id,
+        file_version_id: version_id,
+        owner_account_id: owner.account().account_id(),
+        source_size: 4096,
+        source_hash: [5u8; 32],
+        nonce: [6u8; 24],
+        profile: crate::metadata::StripeProfile::default(),
+        policy: crate::metadata::BackupPolicy::DegradedAlpha,
+        created_at: now,
+    };
+    let transfer = crate::metadata::TransferProgress {
+        id: uuid::Uuid::new_v4(),
+        file_id: Some(file_id),
+        direction: crate::metadata::TransferDirection::Upload,
+        status: crate::metadata::TransferStatus::InProgress,
+        file_name: "queued.bin".into(),
+        file_size: backup.source_size,
+        total_chunks: 1,
+        chunks_completed: 0,
+        bytes_transferred: 0,
+        started_at: now,
+        updated_at: now,
+        error: None,
+        source_path: None,
+        nonce: Some(backup.nonce),
+        content_hash: Some(backup.source_hash),
+    };
+    db.begin_backup(&backup, &transfer).unwrap();
+    db.put_file(&crate::metadata::FileManifest {
+        storage: crate::metadata::FileStorage::Direct,
+        profile: backup.profile,
+        id: file_id,
+        name: "queued.bin".into(),
+        size: backup.source_size,
+        content_hash: backup.source_hash,
+        nonce: backup.nonce,
+        merkle_root: [0u8; 32],
+        created_at: now,
+        expires_at: None,
+    })
+    .unwrap();
+    let key = crate::metadata::repair_policy::RepairKey {
+        file: file_id,
+        version: version_id,
+        stripe: 0,
+    };
+    // Queue a manual/ban-triggered repair on a stripe with no prior StripeRepairState observation.
+    db.request_manual_repair(key, now, &config.repair.policy)
+        .unwrap();
+
+    let workers = crate::workers::WorkerSet::new(tokio_util::sync::CancellationToken::new());
+    let token = crate::api::ApiToken::load_or_create_at(&cfg_dir.join("api_token")).unwrap();
+    let state = Arc::new(crate::api::ApiState {
+        db,
+        hosted_store: None,
+        workers: workers.clone(),
+        controller: Arc::default(),
+        network: Arc::default(),
+        config: runtime,
+        bandwidth_tracker: None,
+        peer_id: Some("12D3KooWQueuedRepairTest".to_string()),
+        start_time: std::time::Instant::now(),
+        shutdown_token: None,
+        summary_cache: Arc::default(),
+    });
+    let app = crate::api::create_router_with_web_ui(state, token.clone(), None);
+    let bearer = format!("Bearer {}", token.as_str());
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/integrity")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let active_repairs = json["active_repairs"].as_array().unwrap();
+    assert_eq!(active_repairs.len(), 1);
+    assert_eq!(active_repairs[0]["file_id"], file_id.to_string());
+    assert_eq!(
+        active_repairs[0]["condition"], "queued",
+        "unprobed manual/ban-triggered repair must serialize as 'queued', never 'healthy'"
+    );
+
+    workers
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+}
