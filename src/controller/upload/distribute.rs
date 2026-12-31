@@ -8,6 +8,11 @@ fn is_peer_failover_error(error: &ControllerError) -> bool {
             crate::network::NetworkError::PlacementRejected(
                 crate::network::protocol::RemoteError::InsufficientCredit
                     | crate::network::protocol::RemoteError::BootstrapOnly
+                    | crate::network::protocol::RemoteError::Unauthorized
+                    | crate::network::protocol::RemoteError::QuotaExceeded
+                    | crate::network::protocol::RemoteError::DiskFull
+                    | crate::network::protocol::RemoteError::Internal
+                    | crate::network::protocol::RemoteError::ResourceUnavailable
             ) | crate::network::NetworkError::Protocol(_)
                 | crate::network::NetworkError::PeerUnreachable(_)
         )
@@ -442,6 +447,19 @@ impl Controller {
                         self.owner_transfers.abort_prepared_store(old_jid).await
                     {
                         stripe_excluded_peers.insert(failed_peer);
+                        if matches!(
+                            rejection_err,
+                            ControllerError::Network(
+                                crate::network::NetworkError::PlacementRejected(
+                                    crate::network::protocol::RemoteError::QuotaExceeded
+                                        | crate::network::protocol::RemoteError::DiskFull
+                                )
+                            )
+                        ) {
+                            self.owner_transfers
+                                .clients()
+                                .mark_quota_exceeded(failed_peer);
+                        }
                         tracing::warn!(
                             peer = %failed_peer,
                             shard_index = shard_idx,
@@ -452,9 +470,11 @@ impl Controller {
                     let clients = self.owner_transfers.clients();
                     let credit_banned = clients.insufficient_credit_peers();
                     let bootstrap_banned = clients.bootstrap_only_peers();
+                    let quota_banned = clients.quota_exceeded_peers();
                     verified_pool.retain(|h| {
                         !credit_banned.contains(&h.peer)
                             && !bootstrap_banned.contains(&h.peer)
+                            && !quota_banned.contains(&h.peer)
                             && !stripe_excluded_peers.contains(&h.peer)
                     });
                     hosts.retain(|h| !stripe_excluded_peers.contains(&h.peer));
@@ -567,11 +587,13 @@ impl Controller {
             let clients = self.owner_transfers.clients();
             let credit_banned = clients.insufficient_credit_peers();
             let bootstrap_banned = clients.bootstrap_only_peers();
+            let quota_banned = clients.quota_exceeded_peers();
             candidates
                 .iter()
                 .find(|host| {
                     !credit_banned.contains(&host.peer)
                         && !bootstrap_banned.contains(&host.peer)
+                        && !quota_banned.contains(&host.peer)
                         && !excluded_peers.contains(&host.peer)
                         && !used_accounts.contains(&host.account)
                 })
@@ -580,6 +602,7 @@ impl Controller {
                         candidates.iter().find(|host| {
                             !credit_banned.contains(&host.peer)
                                 && !bootstrap_banned.contains(&host.peer)
+                                && !quota_banned.contains(&host.peer)
                                 && !excluded_peers.contains(&host.peer)
                         })
                     })?
@@ -766,5 +789,42 @@ mod eligibility_tests {
         let retained_msg = pause_message_for_error(&proto_err, true);
         assert!(retained_msg.contains("Peer does not support placement stream protocol"));
         assert!(!retained_msg.contains("resume requires the original source"));
+    }
+
+    #[test]
+    fn remote_per_host_rejections_fail_over_while_local_and_auth_corruption_stay_fatal() {
+        use crate::network::NetworkError;
+        use crate::network::protocol::RemoteError;
+
+        for code in [
+            RemoteError::InsufficientCredit,
+            RemoteError::BootstrapOnly,
+            RemoteError::Unauthorized,
+            RemoteError::QuotaExceeded,
+            RemoteError::DiskFull,
+            RemoteError::Internal,
+            RemoteError::ResourceUnavailable,
+        ] {
+            assert!(
+                is_peer_failover_error(&ControllerError::Network(NetworkError::PlacementRejected(
+                    code
+                ))),
+                "remote {code:?} must trigger per-peer upload failover"
+            );
+        }
+
+        // Local outbound stream contention, auth/corruption failures, and shutdown stay fatal.
+        for fatal in [
+            NetworkError::ResourceUnavailable,
+            NetworkError::PlacementAuthenticationFailed,
+            NetworkError::CorruptedPlacement,
+            NetworkError::ChannelClosed,
+            NetworkError::Shutdown(crate::workers::ShutdownError { pending: 1 }),
+        ] {
+            assert!(
+                !is_peer_failover_error(&ControllerError::Network(fatal)),
+                "local/auth/corruption error must not silently blacklist peer"
+            );
+        }
     }
 }

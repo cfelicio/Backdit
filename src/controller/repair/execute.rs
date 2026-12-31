@@ -33,6 +33,10 @@ fn is_repair_store_failover_error(err: &NetworkError) -> bool {
             RemoteError::BootstrapOnly
                 | RemoteError::InsufficientCredit
                 | RemoteError::QuotaExceeded
+                | RemoteError::DiskFull
+                | RemoteError::Unauthorized
+                | RemoteError::Internal
+                | RemoteError::ResourceUnavailable
         ) | NetworkError::Protocol(_)
             | NetworkError::PeerUnreachable(_)
     )
@@ -932,7 +936,9 @@ impl Controller {
                                         .clients()
                                         .mark_insufficient_credit(peer);
                                 }
-                                NetworkError::PlacementRejected(RemoteError::QuotaExceeded) => {
+                                NetworkError::PlacementRejected(
+                                    RemoteError::QuotaExceeded | RemoteError::DiskFull,
+                                ) => {
                                     self.owner_transfers.clients().mark_quota_exceeded(peer);
                                 }
                                 _ => {}
@@ -1287,9 +1293,41 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SHARDS_PER_PUBLIC_SUBNET, SubnetPrefix, host_subnet_tier, select_repair_shard_indices,
+        MAX_SHARDS_PER_PUBLIC_SUBNET, NetworkError, RemoteError, SubnetPrefix, host_subnet_tier,
+        is_repair_store_failover_error, select_repair_shard_indices,
     };
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn repair_store_failover_covers_per_host_rejections_but_keeps_local_contention_fatal() {
+        for code in [
+            RemoteError::BootstrapOnly,
+            RemoteError::InsufficientCredit,
+            RemoteError::QuotaExceeded,
+            RemoteError::DiskFull,
+            RemoteError::Unauthorized,
+            RemoteError::Internal,
+            RemoteError::ResourceUnavailable,
+        ] {
+            assert!(
+                is_repair_store_failover_error(&NetworkError::PlacementRejected(code)),
+                "remote {code:?} must trigger per-peer repair failover"
+            );
+        }
+
+        for fatal in [
+            NetworkError::ResourceUnavailable,
+            NetworkError::PlacementAuthenticationFailed,
+            NetworkError::CorruptedPlacement,
+            NetworkError::ChannelClosed,
+            NetworkError::Shutdown(crate::workers::ShutdownError { pending: 1 }),
+        ] {
+            assert!(
+                !is_repair_store_failover_error(&fatal),
+                "local/auth/corruption error must remain fatal during repair store"
+            );
+        }
+    }
 
     #[test]
     fn host_subnet_tier_allows_overflow_in_degraded_alpha_and_enforces_hard_cap_in_strict_mode() {

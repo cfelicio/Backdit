@@ -1408,3 +1408,125 @@ async fn degraded_alpha_repair_hard_excludes_failed_accounts_and_heals_on_surviv
     .await
     .unwrap();
 }
+
+/// Regression for MNT-041: a peer that rejects inbound `Store` with `RemoteError::Unauthorized`
+/// (e.g. persisted cryptographic ban on the remote host) must be excluded for the transfer so
+/// both uploads and repairs fail over cleanly onto surviving healthy peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_and_repair_fail_over_past_host_returning_unauthorized() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let mut hosts = Vec::new();
+        for entropy in 33..37 {
+            hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let mut owner_disk = Disk::new(32);
+        {
+            let mut cfg = owner_disk.config.active();
+            cfg.network.allow_degraded_open_mesh = true;
+            owner_disk.config = Arc::new(
+                RuntimeConfig::new(cfg, &owner_disk.temp.path().join("config.toml")).unwrap(),
+            );
+        }
+        let owner = owner_disk.launch(false).await;
+        let now = crate::common::time::unix_timestamp().unwrap();
+
+        // Host 0 cryptographically hard-bans `owner` so `Hello`/`Prove` succeed while `Store`
+        // rejects with `RemoteError::Unauthorized` (matching live GCP soak MNT-041).
+        let owner_peer_bytes = owner.peer().to_bytes();
+        let ban_stats = crate::metadata::PeerStats {
+            score: -100,
+            hard_banned_until: Some(now + 86_400),
+            ..Default::default()
+        };
+        hosts[0].db.put_peer(&owner_peer_bytes, &ban_stats).unwrap();
+        let banned_account = hosts[0].disk.identity.account().account_id();
+
+        for host in &hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+
+        // 1. Upload must fail over past host 0 (`Unauthorized`) and commit all 14 shards on hosts 1..4.
+        let input = owner.disk.temp.path().join("mnt041-failover.bin");
+        let bytes = b"MNT041_UPLOAD_AND_REPAIR_UNAUTHORIZED_FAILOVER_".repeat(256);
+        tokio::fs::write(&input, &bytes).await.unwrap();
+        let file = controller.upload_file(input).await.unwrap();
+        let backup = owner.db.get_backup_intent(file).unwrap().unwrap();
+        let rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        let active_rows: Vec<_> = rows
+            .into_iter()
+            .filter(|(j, r)| {
+                j.state == crate::metadata::JournalState::Committed
+                    && r.state == crate::metadata::PlacementState::Committed
+            })
+            .collect();
+        assert_eq!(active_rows.len(), crate::config::TOTAL_SHARDS);
+        for (_, row) in &active_rows {
+            assert_ne!(
+                row.host.as_ref().unwrap().account_id,
+                banned_account,
+                "upload must fail over past Unauthorized host"
+            );
+        }
+
+        // 2. Delete one shard on host 1 so repair must select a replacement while host 0 is still
+        //    connected and returning `Unauthorized`; repair must fail over cleanly onto hosts 2..4.
+        let victim_account = hosts[1].disk.identity.account().account_id();
+        let victim_row = active_rows
+            .iter()
+            .map(|(_, r)| r)
+            .find(|r| r.host.as_ref().unwrap().account_id == victim_account)
+            .unwrap()
+            .clone();
+        hosts[1]
+            .objects
+            .delete_for_owner(victim_row.id, victim_row.owner_account_id)
+            .await
+            .unwrap();
+
+        let key = crate::metadata::repair_policy::RepairKey {
+            file,
+            version: backup.file_version_id,
+            stripe: 0,
+        };
+        let outcome = controller.repair_stripe(key).await.unwrap();
+        assert_eq!(
+            outcome,
+            crate::controller::repair::RepairOutcome::Repaired(1)
+        );
+        let post_rows = owner
+            .db
+            .placements_for_chunk(file, backup.file_version_id, 0)
+            .unwrap();
+        let active_post: Vec<_> = post_rows
+            .into_iter()
+            .filter(|(j, r)| {
+                j.state == crate::metadata::JournalState::Committed
+                    && r.state == crate::metadata::PlacementState::Committed
+            })
+            .collect();
+        assert_eq!(active_post.len(), crate::config::TOTAL_SHARDS);
+        for (_, row) in &active_post {
+            assert_ne!(
+                row.host.as_ref().unwrap().account_id,
+                banned_account,
+                "repair must fail over past Unauthorized host"
+            );
+        }
+
+        drop(controller);
+        owner.stop().await;
+        for host in hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}
