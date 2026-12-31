@@ -117,10 +117,10 @@ impl NetworkBehaviour for Behaviour {
         &mut self,
         connection_id: ConnectionId,
         peer: PeerId,
-        _: &Multiaddr,
+        local_addr: &Multiaddr,
         remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        if self.direct_only && is_relayed_addr(remote_addr) {
+        if self.direct_only && (is_relayed_addr(local_addr) || is_relayed_addr(remote_addr)) {
             return Ok(Handler::new_relayed_disabled(
                 peer,
                 connection_id,
@@ -166,7 +166,9 @@ impl NetworkBehaviour for Behaviour {
                 endpoint,
                 ..
             }) => {
-                if self.direct_only && is_relayed_addr(endpoint.get_remote_address()) {
+                if self.direct_only
+                    && (endpoint.is_relayed() || is_relayed_addr(endpoint.get_remote_address()))
+                {
                     self.relayed_connections.insert(connection_id, peer_id);
                 } else {
                     Shared::lock(&self.shared).on_connection_established(connection_id, peer_id);
@@ -270,6 +272,8 @@ mod drop_cleanup_tests {
 
     #[test]
     fn direct_only_ignores_relayed_connections() {
+        use libp2p_core::ConnectedPoint;
+
         let mut behaviour = Behaviour::new_direct_only();
         let peer = libp2p_identity::Keypair::ed25519_from_bytes([9u8; 32])
             .expect("ed25519")
@@ -279,27 +283,139 @@ mod drop_cleanup_tests {
             .expect("ed25519")
             .public()
             .to_peer_id();
-        let relayed_conn = ConnectionId::new_unchecked(100);
-        let direct_conn = ConnectionId::new_unchecked(101);
-        let local_addr: Multiaddr = "/ip4/127.0.0.1/tcp/9010".parse().expect("valid multiaddr");
-        let relayed_addr: Multiaddr = format!("/ip4/198.51.100.1/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
-            .parse()
-            .expect("valid relayed multiaddr");
+        let inbound_relayed_conn = ConnectionId::new_unchecked(100);
+        let outbound_relayed_conn = ConnectionId::new_unchecked(101);
+        let direct_conn = ConnectionId::new_unchecked(102);
 
-        let _relayed_handler = behaviour
-            .handle_established_inbound_connection(relayed_conn, peer, &local_addr, &relayed_addr)
-            .expect("relayed handler");
+        let local_direct: Multiaddr = "/ip4/127.0.0.1/tcp/9010".parse().expect("valid multiaddr");
+        let remote_direct: Multiaddr = "/ip4/127.0.0.1/tcp/40000".parse().expect("valid multiaddr");
+        // Real libp2p-relay 0.22.0 ConnectedPoint::Listener layout:
+        // local_addr carries `<relay_addr>/p2p-circuit`, while send_back_addr/remote_addr is bare `/p2p/<peer>`.
+        let inbound_circuit_local: Multiaddr =
+            format!("/ip4/198.51.100.1/udp/9010/quic-v1/p2p/{relay}/p2p-circuit")
+                .parse()
+                .expect("valid relayed local multiaddr");
+        let inbound_circuit_remote: Multiaddr = format!("/p2p/{peer}")
+            .parse()
+            .expect("valid bare peer multiaddr");
+        let outbound_circuit_remote: Multiaddr =
+            format!("/ip4/198.51.100.1/udp/9010/quic-v1/p2p/{relay}/p2p-circuit/p2p/{peer}")
+                .parse()
+                .expect("valid relayed remote multiaddr");
+
+        let _inbound_relayed_handler = behaviour
+            .handle_established_inbound_connection(
+                inbound_relayed_conn,
+                peer,
+                &inbound_circuit_local,
+                &inbound_circuit_remote,
+            )
+            .expect("inbound relayed handler");
         assert!(
-            !Shared::lock(&behaviour.shared).has_sender(relayed_conn),
-            "relayed connection must not register a stream sender in direct_only mode"
+            !Shared::lock(&behaviour.shared).has_sender(inbound_relayed_conn),
+            "inbound relayed connection (p2p-circuit on local_addr) must not register a stream sender in direct_only mode"
+        );
+        let inbound_endpoint = ConnectedPoint::Listener {
+            local_addr: inbound_circuit_local.clone(),
+            send_back_addr: inbound_circuit_remote.clone(),
+        };
+        behaviour.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer,
+            connection_id: inbound_relayed_conn,
+            endpoint: &inbound_endpoint,
+            failed_addresses: &[],
+            other_established: 0,
+        }));
+        assert!(
+            !Shared::lock(&behaviour.shared).has_connection(&peer),
+            "inbound relayed ConnectionEstablished must not register a direct stream connection"
+        );
+        assert!(
+            behaviour
+                .relayed_connections
+                .contains_key(&inbound_relayed_conn),
+            "inbound relayed ConnectionEstablished must be tracked in relayed_connections"
+        );
+
+        // Fast-fail DialPeerConditionFalse when only an inbound relayed connection exists.
+        let mut sender = Shared::lock(&behaviour.shared).sender(peer);
+        let (tx, mut rx) = futures::channel::oneshot::channel();
+        sender
+            .try_send(crate::handler::NewStream {
+                protocol: libp2p_swarm::StreamProtocol::new("/test/1.0.0"),
+                sender: tx,
+            })
+            .ok();
+        let cond_err = DialError::DialPeerConditionFalse(PeerCondition::DisconnectedAndNotDialing);
+        behaviour.on_swarm_event(FromSwarm::DialFailure(DialFailure {
+            peer_id: Some(peer),
+            error: &cond_err,
+            connection_id: ConnectionId::new_unchecked(199),
+        }));
+        match rx.try_recv() {
+            Ok(Some(Err(crate::OpenStreamError::Io(err)))) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+            }
+            other => panic!("expected fast-fail NotConnected for inbound-relayed peer, got {other:?}"),
+        }
+
+        let _outbound_relayed_handler = behaviour
+            .handle_established_outbound_connection(
+                outbound_relayed_conn,
+                peer,
+                &outbound_circuit_remote,
+                Endpoint::Dialer,
+                PortUse::Reuse,
+            )
+            .expect("outbound relayed handler");
+        assert!(
+            !Shared::lock(&behaviour.shared).has_sender(outbound_relayed_conn),
+            "outbound relayed connection must not register a stream sender in direct_only mode"
+        );
+        let outbound_endpoint = ConnectedPoint::Dialer {
+            address: outbound_circuit_remote,
+            role_override: Endpoint::Dialer,
+            port_use: PortUse::Reuse,
+        };
+        behaviour.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer,
+            connection_id: outbound_relayed_conn,
+            endpoint: &outbound_endpoint,
+            failed_addresses: &[],
+            other_established: 1,
+        }));
+        assert!(
+            !Shared::lock(&behaviour.shared).has_connection(&peer),
+            "outbound relayed ConnectionEstablished must not register a direct stream connection"
+        );
+        assert!(
+            behaviour
+                .relayed_connections
+                .contains_key(&outbound_relayed_conn),
+            "outbound relayed ConnectionEstablished must be tracked in relayed_connections"
         );
 
         let _direct_handler = behaviour
-            .handle_established_inbound_connection(direct_conn, peer, &local_addr, &local_addr)
+            .handle_established_inbound_connection(direct_conn, peer, &local_direct, &remote_direct)
             .expect("direct handler");
         assert!(
             Shared::lock(&behaviour.shared).has_sender(direct_conn),
             "direct connection must register a stream sender in direct_only mode"
+        );
+        let direct_endpoint = ConnectedPoint::Listener {
+            local_addr: local_direct,
+            send_back_addr: remote_direct,
+        };
+        behaviour.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer,
+            connection_id: direct_conn,
+            endpoint: &direct_endpoint,
+            failed_addresses: &[],
+            other_established: 2,
+        }));
+        assert!(
+            Shared::lock(&behaviour.shared).has_connection(&peer),
+            "direct ConnectionEstablished must register a stream connection"
         );
     }
 }
