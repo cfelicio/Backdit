@@ -451,12 +451,67 @@ impl Controller {
             return Ok(RepairOutcome::AlreadyHealthy);
         }
 
+        let mut pre_encoded_local_shards: Option<Vec<vault::Shard>> = None;
+        let mut local_verified_indices: Vec<u16> = Vec::new();
         if verified_count < REPAIR_THRESHOLD {
-            return Err(ControllerError::DownloadFailed {
-                chunk_index: key.stripe,
-                fetched: verified_count,
-                needed: REPAIR_THRESHOLD,
-            });
+            // (a) Check hash-verified untouched local source file (`FileStorage::Direct`) before
+            // aborting so stripes with < 8 remote shards can still heal locally.
+            if manifest.storage == crate::metadata::FileStorage::Direct
+                && let Ok(Some(local_path)) = self
+                    .metadata_work(move |db| db.get_local_source_path(&file))
+                    .await
+                && let Ok(expected_hashes) = self
+                    .metadata_work(move |db| db.get_shard_hashes_for_chunk(&file, key.stripe))
+                    .await
+                && let Some(shards) = self
+                    .try_encode_stripe_from_local_source(
+                        &local_path,
+                        backup,
+                        key.stripe,
+                        &expected_hashes,
+                    )
+                    .await
+            {
+                local_verified_indices = (0..TOTAL_SHARDS as u16).collect();
+                pre_encoded_local_shards = Some(shards);
+            }
+
+            // (b) Otherwise check hash-verified shards cached in `OwnedShardStore` combined with
+            // verified remote placements (`remote_verified ∪ cached >= REPAIR_THRESHOLD`).
+            if pre_encoded_local_shards.is_none() {
+                let mut combined_verified = [false; TOTAL_SHARDS];
+                for obs in &observations {
+                    if matches!(
+                        obs.outcome,
+                        ProbeOutcome::VerifiedAudit | ProbeOutcome::VerifiedGet
+                    ) && let Some(slot) =
+                        combined_verified.get_mut(obs.placement.shard_index as usize)
+                    {
+                        *slot = true;
+                    }
+                }
+                if let Ok(expected_hashes) = self
+                    .metadata_work(move |db| db.get_shard_hashes_for_chunk(&file, key.stripe))
+                    .await
+                {
+                    for (idx, hash) in expected_hashes.iter().enumerate().take(TOTAL_SHARDS) {
+                        if !combined_verified[idx]
+                            && self.shard_store.get(hash).await.ok().flatten().is_some()
+                        {
+                            combined_verified[idx] = true;
+                            local_verified_indices.push(idx as u16);
+                        }
+                    }
+                }
+                let total_available = combined_verified.into_iter().filter(|v| *v).count();
+                if total_available < REPAIR_THRESHOLD {
+                    return Err(ControllerError::DownloadFailed {
+                        chunk_index: key.stripe,
+                        fetched: total_available,
+                        needed: REPAIR_THRESHOLD,
+                    });
+                }
+            }
         }
 
         // 2. Identify missing shards (or duplicate-host shards during Open-mode alpha diversity
@@ -639,20 +694,32 @@ impl Controller {
         let plan_claim = claim.clone();
         let repair_cfg = config.clone();
         let plan_input = plan.clone();
+        let plan_local_verified = local_verified_indices;
         let active_plan = self
             .metadata_work(move |db| {
-                db.prepare_repair_plan(&plan_claim, &plan_guard, &plan_input, plan_now, &repair_cfg)
+                db.prepare_repair_plan_with_local_sources(
+                    &plan_claim,
+                    &plan_guard,
+                    &plan_input,
+                    &plan_local_verified,
+                    plan_now,
+                    &repair_cfg,
+                )
             })
             .await?;
 
-        // 3 & 4. Attempt zero-WAN-download stripe encoding from a persisted local source first;
-        // if missing, modified, unreadable, or hash-mismatched, fall back to 8-of-14 P2P repair.
+        // 3 & 4. Attempt zero-WAN-download stripe encoding from a persisted local source first
+        // (reusing pre-encoded shards if already computed during < REPAIR_THRESHOLD fallback);
+        // if missing, modified, unreadable, or hash-mismatched, fall back to 8-of-14 reconstruction
+        // (which reads OwnedShardStore cached shards before fetching remote pieces).
         let key_bytes = self.encryption_key;
         let nonce = backup.nonce;
         let stripe_idx = key.stripe;
         let file_id = key.file;
 
-        let local_shards = if manifest.storage == crate::metadata::FileStorage::Direct {
+        let local_shards = if let Some(shards) = pre_encoded_local_shards {
+            Some(shards)
+        } else if manifest.storage == crate::metadata::FileStorage::Direct {
             if let Ok(Some(local_path)) = self
                 .metadata_work(move |db| db.get_local_source_path(&file_id))
                 .await

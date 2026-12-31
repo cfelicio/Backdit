@@ -1103,3 +1103,193 @@ async fn sentinel_detects_reframed_inner_payload_bitrot_and_heals() {
     .await
     .unwrap();
 }
+
+/// Regression for MNT-036: when remote peers drop below `8/14` (including `0/14`),
+/// `repair_stripe` must check (a) a hash-verified untouched local source file and
+/// (b) `OwnedShardStore` cached shards (`remote_verified ∪ cached >= 8`), exercising
+/// full `prepare_repair_plan_with_local_sources` and commit, while still failing with
+/// `DownloadFailed` when neither local source nor cached shards reach `8`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_remote_shards_heal_from_untouched_local_source_and_owned_shard_cache() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let mut old_hosts = Vec::new();
+        for entropy in 18..20 {
+            old_hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        let mut owner_disk = Disk::new(17);
+        {
+            let mut cfg = owner_disk.config.active();
+            cfg.network.allow_degraded_open_mesh = true;
+            owner_disk.config = Arc::new(
+                RuntimeConfig::new(cfg, &owner_disk.temp.path().join("config.toml")).unwrap(),
+            );
+        }
+        let owner = owner_disk.launch(false).await;
+        for host in &old_hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+        let controller = file_controller(&owner).await;
+
+        // 1. File A: untouched local source remains on disk.
+        let local_path = owner.disk.temp.path().join("mnt036-local.bin");
+        let local_bytes = b"MNT036_UNTOUCHED_LOCAL_SOURCE_".repeat(256);
+        tokio::fs::write(&local_path, &local_bytes).await.unwrap();
+        let file_local = controller.upload_file(local_path.clone()).await.unwrap();
+        let backup_local = owner.db.get_backup_intent(file_local).unwrap().unwrap();
+        let key_local = crate::metadata::repair_policy::RepairKey {
+            file: file_local,
+            version: backup_local.file_version_id,
+            stripe: 0,
+        };
+
+        // 2. File B: local source deleted, 8 verified shards retained in OwnedShardStore.
+        let cache_path = owner.disk.temp.path().join("mnt036-cache.bin");
+        let cache_bytes = b"MNT036_OWNED_SHARD_CACHE_DATA_".repeat(256);
+        tokio::fs::write(&cache_path, &cache_bytes).await.unwrap();
+        let file_cache = controller.upload_file(cache_path.clone()).await.unwrap();
+        let backup_cache = owner.db.get_backup_intent(file_cache).unwrap().unwrap();
+        let key_cache = crate::metadata::repair_policy::RepairKey {
+            file: file_cache,
+            version: backup_cache.file_version_id,
+            stripe: 0,
+        };
+        let stripe_ctx = crate::vault::StripeContext::new(
+            backup_cache.owner_account_id,
+            backup_cache.file_id,
+            backup_cache.file_version_id,
+            0,
+        );
+        let (chunk_manifest, encoded_shards) = crate::vault::process_chunk(
+            &cache_bytes,
+            &controller.encryption_key,
+            &backup_cache.nonce,
+            &stripe_ctx,
+        )
+        .unwrap();
+        let mut cached_hashes = Vec::new();
+        for idx in 0..crate::config::REPAIR_THRESHOLD {
+            let hash = chunk_manifest.shard_hashes[idx];
+            controller
+                .shard_store
+                .put(&hash, &encoded_shards[idx].data)
+                .await
+                .unwrap();
+            cached_hashes.push(hash);
+        }
+        tokio::fs::remove_file(&cache_path).await.unwrap();
+
+        // 3. File C: local source deleted AND zero cached shards -> must fail DownloadFailed.
+        let lost_path = owner.disk.temp.path().join("mnt036-lost.bin");
+        tokio::fs::write(&lost_path, b"MNT036_UNRECOVERABLE_".repeat(128))
+            .await
+            .unwrap();
+        let file_lost = controller.upload_file(lost_path.clone()).await.unwrap();
+        let backup_lost = owner.db.get_backup_intent(file_lost).unwrap().unwrap();
+        let key_lost = crate::metadata::repair_policy::RepairKey {
+            file: file_lost,
+            version: backup_lost.file_version_id,
+            stripe: 0,
+        };
+        tokio::fs::remove_file(&lost_path).await.unwrap();
+
+        // Stop ALL original hosts so remote reachability is 0/14 for all three files.
+        for host in old_hosts {
+            host.stop().await;
+        }
+
+        // Launch 4 fresh hosts and connect owner to them.
+        let mut fresh_hosts = Vec::new();
+        for entropy in 20..24 {
+            fresh_hosts.push(Disk::new(entropy).launch(false).await);
+        }
+        for host in &fresh_hosts {
+            owner_pool(&owner, host)
+                .await
+                .discover(host.peer())
+                .await
+                .unwrap();
+        }
+
+        // Case A: 0/14 remote + untouched local source heals cleanly across passes without P2P fetch.
+        let before_local_repairs = controller
+            .local_source_repairs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let before_p2p_repairs = controller
+            .p2p_repairs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut healed_local = 0usize;
+        for _ in 0..4 {
+            match controller.repair_stripe(key_local).await.unwrap() {
+                crate::controller::repair::RepairOutcome::Repaired(n) => healed_local += n,
+                crate::controller::repair::RepairOutcome::AlreadyHealthy => break,
+                other => panic!("unexpected local-source repair outcome: {other:?}"),
+            }
+        }
+        assert_eq!(healed_local, crate::config::TOTAL_SHARDS);
+        assert!(
+            controller
+                .local_source_repairs
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > before_local_repairs
+        );
+        assert_eq!(
+            controller
+                .p2p_repairs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before_p2p_repairs
+        );
+        tokio::fs::remove_file(&local_path).await.unwrap();
+        let restored_local = owner.disk.temp.path().join("mnt036-local-restored.bin");
+        controller
+            .download_file(file_local, restored_local.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&restored_local).await.unwrap(), local_bytes);
+
+        // Case B: 0/14 remote + 8 OwnedShardStore cached shards heals cleanly across passes.
+        let mut healed_cache = 0usize;
+        for _ in 0..4 {
+            match controller.repair_stripe(key_cache).await.unwrap() {
+                crate::controller::repair::RepairOutcome::Repaired(n) => healed_cache += n,
+                crate::controller::repair::RepairOutcome::AlreadyHealthy => break,
+                other => panic!("unexpected cache repair outcome: {other:?}"),
+            }
+        }
+        assert_eq!(healed_cache, crate::config::TOTAL_SHARDS);
+        for hash in &cached_hashes {
+            controller.shard_store.delete(hash).await.unwrap();
+        }
+        let restored_cache = owner.disk.temp.path().join("mnt036-cache-restored.bin");
+        controller
+            .download_file(file_cache, restored_cache.clone())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&restored_cache).await.unwrap(), cache_bytes);
+
+        // Case C: 0/14 remote + no local source + no cache -> DownloadFailed(0/8).
+        let err = controller.repair_stripe(key_lost).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::controller::ControllerError::DownloadFailed {
+                    fetched: 0,
+                    needed: crate::config::REPAIR_THRESHOLD,
+                    ..
+                }
+            ),
+            "expected DownloadFailed(0/8) for unrecoverable stripe, got {err:?}"
+        );
+
+        drop(controller);
+        owner.stop().await;
+        for host in fresh_hosts {
+            host.stop().await;
+        }
+    })
+    .await
+    .unwrap();
+}

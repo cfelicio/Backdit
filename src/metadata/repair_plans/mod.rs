@@ -174,11 +174,27 @@ pub(super) fn active_plan(
 impl MetadataDb {
     /// Commit the original source and assignments with all new journal/placement
     /// rows. A retry returns its original plan, never new uncertain Store IDs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn prepare_repair_plan(
         &self,
         claim: &RepairClaim,
         admission: &crate::repair_runtime::RepairAdmission,
         plan: &RepairPlan,
+        now: u64,
+        config: &crate::config::RepairConfig,
+    ) -> Result<RepairPlan, MetadataError> {
+        self.prepare_repair_plan_with_local_sources(claim, admission, plan, &[], now, config)
+    }
+
+    /// Variant of [`Self::prepare_repair_plan`] that also credits shard indices verified locally
+    /// via an untouched source file or `OwnedShardStore` cache (`remote_verified ∪ local_verified
+    /// >= ERASURE_K`), without changing any persisted schema v5 records.
+    pub(crate) fn prepare_repair_plan_with_local_sources(
+        &self,
+        claim: &RepairClaim,
+        admission: &crate::repair_runtime::RepairAdmission,
+        plan: &RepairPlan,
+        local_verified_indices: &[u16],
         now: u64,
         config: &crate::config::RepairConfig,
     ) -> Result<RepairPlan, MetadataError> {
@@ -249,6 +265,11 @@ impl MetadataDb {
                 ProbeOutcome::VerifiedAudit | ProbeOutcome::VerifiedGet
             ) {
                 verified[row.shard_index as usize] = true;
+            }
+        }
+        for &idx in local_verified_indices {
+            if let Some(slot) = verified.get_mut(idx as usize) {
+                *slot = true;
             }
         }
         if verified.into_iter().filter(|v| *v).count() < crate::config::ERASURE_K {
