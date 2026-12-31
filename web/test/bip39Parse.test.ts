@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BIP39_ENGLISH_WORDS, BIP39_WORD_SET } from '../src/utils/bip39Wordlist.ts';
 import {

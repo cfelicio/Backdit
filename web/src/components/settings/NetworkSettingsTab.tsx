@@ -61,6 +61,10 @@ interface NetworkSettingsTabProps {
     handleAddTrustedAccount: () => void;
 }
 
+function EnvBadge() {
+    return <span className="badge badge-warning">Managed by Docker / env</span>;
+}
+
 export function NetworkSettingsTab({
     advancedMode,
     envLockedFields,
@@ -120,7 +124,6 @@ export function NetworkSettingsTab({
     handleAddTrustedAccount,
 }: NetworkSettingsTabProps) {
     const isLocked = (field: string) => envLockedFields.includes(field);
-    const EnvBadge = () => <span className="badge badge-warning">Managed by Docker / env</span>;
 
     return (
         <div className="card space-y-6">
@@ -297,7 +300,7 @@ export function NetworkSettingsTab({
                 <div className="p-3 bg-[var(--bg-elevated)] rounded space-y-2">
                     <div className="text-xs text-muted">Trusted Build Hashes (lowercase hex)</div>
                     {trustedBuildHashes.map((hash, idx) => (
-                        <div key={idx} className="flex items-center justify-between gap-2 bg-[var(--bg-canvas)] px-2.5 py-1.5 rounded">
+                        <div key={hash} className="flex items-center justify-between gap-2 bg-[var(--bg-canvas)] px-2.5 py-1.5 rounded">
                             <CopyableId value={hash} head={12} tail={10} />
                             <button
                                 type="button"
@@ -328,19 +331,19 @@ export function NetworkSettingsTab({
 
             {/* Bootnodes */}
             <div className="space-y-2">
-                <label className="text-sm flex items-center gap-1.5 flex-wrap">
+                <div className="text-sm flex items-center gap-1.5 flex-wrap">
                     <span>Bootnodes</span>
                     <InfoTooltip
                         label="Bootnodes & Reliable Peer Cache"
                         text="Initial DHT entry peers dialed on startup alongside your local Reliable Peer Cache of previously proven sticky partners."
                     />
                     {isLocked('bootnodes') && <EnvBadge />}
-                </label>
+                </div>
                 {bootnodes.length === 0 ? (
                     <p className="text-xs text-muted p-3 bg-[var(--bg-elevated)] rounded">Using built-in bootstrap nodes</p>
                 ) : (
                     bootnodes.map((node, idx) => (
-                        <div key={idx} className="flex items-center gap-2 p-2.5 bg-[var(--bg-elevated)] rounded">
+                        <div key={node} className="flex items-center gap-2 p-2.5 bg-[var(--bg-elevated)] rounded">
                             <code className="flex-1 text-xs truncate mono">{node}</code>
                             <button
                                 type="button"
@@ -428,7 +431,7 @@ export function NetworkSettingsTab({
                 <div className="space-y-2">
                     <label htmlFor="settings-new-friend-peer" className="block text-sm">Friends Nodes</label>
                     {friends.map((peerId, idx) => (
-                        <div key={idx} className="flex items-center justify-between gap-2 p-2 bg-[var(--bg-elevated)] rounded">
+                        <div key={peerId} className="flex items-center justify-between gap-2 p-2 bg-[var(--bg-elevated)] rounded">
                             <CopyableId value={peerId} head={10} tail={8} />
                             <button
                                 type="button"
@@ -460,7 +463,7 @@ export function NetworkSettingsTab({
                     <div className="space-y-2">
                         <label htmlFor="settings-new-banned-peer" className="block text-sm">Banned Peers</label>
                         {bannedPeers.map((peerId, idx) => (
-                            <div key={idx} className="flex items-center justify-between gap-2 p-2 bg-[var(--bg-elevated)] rounded">
+                            <div key={peerId} className="flex items-center justify-between gap-2 p-2 bg-[var(--bg-elevated)] rounded">
                                 <CopyableId value={peerId} head={10} tail={8} />
                                 <button
                                     type="button"

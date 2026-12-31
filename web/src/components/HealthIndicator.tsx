@@ -20,6 +20,7 @@ export function HealthIndicator({ showLabel = false, healthStatus, durability }:
     const info = classifyFileDurability(durability, now, healthStatus);
     return (
         <div
+            role="status"
             className="flex items-center gap-2 whitespace-nowrap"
             title={info.tooltip}
             aria-label={`${info.label}: ${info.tooltip}`}

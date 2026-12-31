@@ -26,12 +26,12 @@ export function PaperRecoverySheet({ mnemonic, peerId }: PaperRecoverySheetProps
       </div>
 
       <div className="grid grid-cols-4 gap-3">
-        {mnemonic.map((word, i) => (
+        {mnemonic.map((word, slotIndex) => ({ slot: slotIndex + 1, word })).map(({ slot, word }) => (
           <div
-            key={i}
+            key={`paper-slot-${slot}`}
             className="border border-black rounded px-3 py-2 flex items-center gap-2 text-sm mono text-black"
           >
-            <span className="w-6 text-right font-bold">{String(i + 1).padStart(2, '0')}.</span>
+            <span className="w-6 text-right font-bold">{String(slot).padStart(2, '0')}.</span>
             <span>{word}</span>
           </div>
         ))}

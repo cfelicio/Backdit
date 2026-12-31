@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   normalizeApiError,
   api,
@@ -82,69 +82,7 @@ export function InitWizard({ onComplete, onChangeToken }: InitWizardProps) {
   const [retryCount, setRetryCount] = useState(0);
   const [diskInfoError, setDiskInfoError] = useState<string | null>(null);
 
-  useEffect(() => {
-    void checkApiReady();
-  }, []);
-
-  useEffect(() => {
-    if (chunksDirAuto && dataDir) {
-      setChunksDir(defaultChunksDirForDataDir(dataDir));
-    }
-  }, [dataDir]);
-
-  useEffect(() => {
-    if (!apiReady || step !== 1) return;
-    const validation = validateNetworkStorageStep(dataDir, chunksDir);
-    if (!validation.valid) {
-      setStorageCheck(null);
-      return;
-    }
-    let cancelled = false;
-    setCheckingStorage(true);
-    const timer = window.setTimeout(() => {
-      void api
-        .checkStoragePaths(dataDir, chunksDir)
-        .then((res) => {
-          if (!cancelled) setStorageCheck(res);
-        })
-        .catch(() => {
-          if (!cancelled) setStorageCheck(null);
-        })
-        .finally(() => {
-          if (!cancelled) setCheckingStorage(false);
-        });
-    }, 250);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [apiReady, step, dataDir, chunksDir]);
-
-  // Auto-clear clipboard countdown for 60s after clicking Copy All
-  useEffect(() => {
-    if (copyCountdown <= 0) return;
-    const timer = window.setInterval(() => {
-      setCopyCountdown((prev) => {
-        if (prev <= 1) {
-          if (navigator.clipboard && copiedTextRef.current) {
-            navigator.clipboard.readText?.().then((cur) => {
-              if (cur === copiedTextRef.current) {
-                return navigator.clipboard.writeText('');
-              }
-            }).catch(() => {
-              void navigator.clipboard.writeText('').catch(() => {});
-            });
-          }
-          copiedTextRef.current = '';
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [copyCountdown]);
-
-  const checkApiReady = async () => {
+  const checkApiReady = useCallback(async () => {
     const maxRetries = 10;
     const retryDelay = 1000;
 
@@ -212,7 +150,69 @@ export function InitWizard({ onComplete, onChangeToken }: InitWizardProps) {
       }
     }
     setError('Unable to connect to daemon');
-  };
+  }, []);
+
+  useEffect(() => {
+    void checkApiReady();
+  }, [checkApiReady]);
+
+  useEffect(() => {
+    if (chunksDirAuto && dataDir) {
+      setChunksDir(defaultChunksDirForDataDir(dataDir));
+    }
+  }, [chunksDirAuto, dataDir]);
+
+  useEffect(() => {
+    if (!apiReady || step !== 1) return;
+    const validation = validateNetworkStorageStep(dataDir, chunksDir);
+    if (!validation.valid) {
+      setStorageCheck(null);
+      return;
+    }
+    let cancelled = false;
+    setCheckingStorage(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .checkStoragePaths(dataDir, chunksDir)
+        .then((res) => {
+          if (!cancelled) setStorageCheck(res);
+        })
+        .catch(() => {
+          if (!cancelled) setStorageCheck(null);
+        })
+        .finally(() => {
+          if (!cancelled) setCheckingStorage(false);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [apiReady, step, dataDir, chunksDir]);
+
+  // Auto-clear clipboard countdown for 60s after clicking Copy All
+  useEffect(() => {
+    if (copyCountdown <= 0) return;
+    const timer = window.setInterval(() => {
+      setCopyCountdown((prev) => {
+        if (prev <= 1) {
+          if (navigator.clipboard && copiedTextRef.current) {
+            navigator.clipboard.readText?.().then((cur) => {
+              if (cur === copiedTextRef.current) {
+                return navigator.clipboard.writeText('');
+              }
+            }).catch(() => {
+              void navigator.clipboard.writeText('').catch(() => {});
+            });
+          }
+          copiedTextRef.current = '';
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [copyCountdown]);
 
   const quotaNum = parseInt(quotaGB, 10) || 0;
   const userStorageGB = Math.floor(quotaNum / 2);

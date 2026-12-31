@@ -45,6 +45,7 @@ export function InfoTooltip({ text, label = 'More information' }: InfoTooltipPro
   }, []);
 
   useLayoutEffect(() => {
+    void text;
     if (!open) {
       setCoords(null);
       return;

@@ -143,12 +143,12 @@ export function FileManager() {
         setLastRepairResult(null);
     };
 
-    const closeInspector = () => {
+    const closeInspector = useCallback(() => {
         setInspectedFile(null);
         setConfirmDelete(false);
         setDrawerError(null);
         setDrawerNotice(null);
-    };
+    }, []);
 
     useEffect(() => {
         if (!inspectedFile) return;
@@ -157,7 +157,7 @@ export function FileManager() {
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
-    }, [inspectedFile]);
+    }, [inspectedFile, closeInspector]);
 
     const scheduleClearCompleted = (fileId: string) => {
         if (completedClearTimers.current[fileId]) return;
@@ -423,7 +423,7 @@ export function FileManager() {
                 <div className="text-4xl mb-4 text-[var(--accent-danger)]">✕</div>
                 <h2 className="text-lg mb-2">Error</h2>
                 <p className="text-muted mb-4">{error}</p>
-                <button onClick={fetchFiles} className="btn btn-secondary">Retry</button>
+                <button type="button" onClick={fetchFiles} className="btn btn-secondary">Retry</button>
             </div>
         );
     }
@@ -440,6 +440,7 @@ export function FileManager() {
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
                     <button
+                        type="button"
                         onClick={handleDownloadSelected}
                         className="btn btn-secondary"
                         disabled={selectedCount === 0 || batchDownloading || preparingBatch}
@@ -448,6 +449,7 @@ export function FileManager() {
                         ↓ Selected {selectedCount > 0 ? `(${selectedCount})` : ''}
                     </button>
                     <button
+                        type="button"
                         onClick={handleDownloadAll}
                         className="btn btn-secondary"
                         disabled={total === 0 || batchDownloading || preparingBatch}
@@ -457,6 +459,7 @@ export function FileManager() {
                     </button>
                     {selectedCount > 0 && (
                         <button
+                            type="button"
                             onClick={clearSelection}
                             className="btn btn-ghost"
                             disabled={batchDownloading || preparingBatch}
@@ -476,7 +479,7 @@ export function FileManager() {
                         />
                         <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted" aria-hidden="true">⌕</span>
                     </div>
-                    <button onClick={fetchFiles} className="btn btn-secondary" aria-label="Refresh files">
+                    <button type="button" onClick={fetchFiles} className="btn btn-secondary" aria-label="Refresh files">
                         ↻
                     </button>
                 </div>

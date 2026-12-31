@@ -78,7 +78,7 @@ export function RestoreMnemonicStep({
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3.5 bg-[var(--bg-elevated)] rounded-xl border border-[var(--border-subtle)]">
-        {recoveryMnemonic.map((word, i) => {
+        {recoveryMnemonic.map((word, slotIndex) => ({ slot: slotIndex + 1, i: slotIndex, word })).map(({ slot, i, word }) => {
           const slotStatus = recoverySummary.statuses[i];
           const borderStyle =
             slotStatus === 'valid'
@@ -87,7 +87,7 @@ export function RestoreMnemonicStep({
                 ? 'border-[var(--accent-danger)] bg-[var(--accent-danger)]/5'
                 : '';
           return (
-            <div key={i} className="relative flex items-center gap-1.5">
+            <div key={`restore-slot-${slot}`} className="relative flex items-center gap-1.5">
               <span className="text-[11px] text-[var(--text-muted)] mono w-5 text-right shrink-0">
                 {i + 1}.
               </span>
@@ -307,13 +307,13 @@ export function GeneratedMnemonicStep({
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3.5 bg-[var(--bg-elevated)] rounded-xl border border-[var(--border-subtle)]">
-        {mnemonic.map((word, i) => (
+        {mnemonic.map((word, slotIndex) => ({ slot: slotIndex + 1, word })).map(({ slot, word }) => (
           <div
-            key={i}
+            key={`gen-slot-${slot}`}
             className="flex items-center gap-2 py-1.5 px-2.5 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-md"
           >
             <span className="text-[11px] text-[var(--text-muted)] mono w-5 text-right shrink-0">
-              {String(i + 1).padStart(2, '0')}.
+              {String(slot).padStart(2, '0')}.
             </span>
             <span
               className={`mono text-sm font-medium text-[var(--text-primary)] select-all ${

@@ -140,7 +140,7 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
         await new Promise((r) => setTimeout(r, 1000));
       }
     }
-  }, [maxAttempts, onReady, onNeedsAuth]);
+  }, [onReady, onNeedsAuth]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -159,9 +159,8 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
   };
 
   return (
-    <div
+    <section
       className="min-h-screen flex items-center justify-center p-6 bg-[var(--bg-canvas)]"
-      role="region"
       aria-label="Application Startup Diagnostics"
     >
       <div className="card p-7 max-w-lg w-full space-y-6 fade-in">
@@ -188,7 +187,7 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
           </div>
         </div>
 
-        <div className="space-y-2.5" role="list">
+        <ul className="space-y-2.5 list-none p-0 m-0">
           {STAGES.map((s) => {
             const status = stageStatus[s.id];
             const isCurrent = currentStage === s.id && !fatalError;
@@ -207,9 +206,8 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
             }
 
             return (
-              <div
+              <li
                 key={s.id}
-                role="listitem"
                 className={`p-3 rounded-lg border transition-colors ${
                   isCurrent
                     ? 'border-[var(--accent-primary)] bg-[var(--bg-elevated)]'
@@ -218,15 +216,15 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
               >
                 <div className="flex items-center justify-between mb-0.5">
                   <span className="text-sm font-medium text-[var(--text-primary)]">{s.label}</span>
-                  <span className={`mono text-sm ${badgeClass}`} aria-label={status}>
+                  <span className={`mono text-sm ${badgeClass}`} role="img" aria-label={status}>
                     {badge}
                   </span>
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">{s.description}</p>
-              </div>
+              </li>
             );
           })}
-        </div>
+        </ul>
 
         {fatalError && (
           <div
@@ -263,6 +261,6 @@ export function StartupDiagnostics({ onReady, onNeedsAuth }: StartupDiagnosticsP
           )}
         </div>
       </div>
-    </div>
+    </section>
   );
 }

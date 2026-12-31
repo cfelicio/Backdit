@@ -66,6 +66,7 @@ export function Nodes() {
     const [refreshNonce, setRefreshNonce] = useState(0);
 
     useEffect(() => {
+        void refreshNonce;
         let cancelled = false;
         const fetchData = async () => {
             try {
@@ -366,6 +367,7 @@ export function Nodes() {
             {/* Tab Buttons */}
             <div className="flex flex-wrap gap-2 border-b border-[var(--border-subtle)] pb-2" role="tablist">
                 <button
+                    type="button"
                     role="tab"
                     aria-selected={activeTab === 'hosting'}
                     className={`px-4 py-2 text-sm rounded-t transition-colors ${activeTab === 'hosting'
@@ -380,6 +382,7 @@ export function Nodes() {
                     )}
                 </button>
                 <button
+                    type="button"
                     role="tab"
                     aria-selected={activeTab === 'hosted-by'}
                     className={`px-4 py-2 text-sm rounded-t transition-colors ${activeTab === 'hosted-by'
@@ -395,6 +398,7 @@ export function Nodes() {
                 </button>
                 {advancedMode && (
                     <button
+                        type="button"
                         role="tab"
                         aria-selected={activeTab === 'ledgers'}
                         className={`px-4 py-2 text-sm rounded-t transition-colors ${activeTab === 'ledgers'
@@ -478,6 +482,7 @@ export function Nodes() {
                                     Page {hostingPage} / {hostingTotalPages} · {hostedPeers.length} of {hostingTotal}
                                 </span>
                                 <button
+                                    type="button"
                                     className="btn btn-secondary"
                                     disabled={hostingPage <= 1}
                                     onClick={() => setHostingPage((p) => Math.max(1, p - 1))}
@@ -485,6 +490,7 @@ export function Nodes() {
                                     Prev
                                 </button>
                                 <button
+                                    type="button"
                                     className="btn btn-secondary"
                                     disabled={hostingPage >= hostingTotalPages}
                                     onClick={() => setHostingPage((p) => Math.min(hostingTotalPages, p + 1))}
@@ -554,6 +560,7 @@ export function Nodes() {
                                     Page {hostedByPage} / {hostedByTotalPages} · {myDataHosts.length} of {hostedByTotal}
                                 </span>
                                 <button
+                                    type="button"
                                     className="btn btn-secondary"
                                     disabled={hostedByPage <= 1}
                                     onClick={() => setHostedByPage((p) => Math.max(1, p - 1))}
@@ -561,6 +568,7 @@ export function Nodes() {
                                     Prev
                                 </button>
                                 <button
+                                    type="button"
                                     className="btn btn-secondary"
                                     disabled={hostedByPage >= hostedByTotalPages}
                                     onClick={() => setHostedByPage((p) => Math.min(hostedByTotalPages, p + 1))}

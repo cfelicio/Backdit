@@ -73,8 +73,8 @@ export function LocalBackupCard({
           </summary>
           {localSkipped.items.length > 0 && (
             <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto mono text-[11px] text-[var(--text-secondary)]">
-              {localSkipped.items.map((item, idx) => (
-                <li key={`${idx}-${item}`} className="break-all">
+              {localSkipped.items.map((item) => (
+                <li key={item} className="break-all">
                   {item}
                 </li>
               ))}

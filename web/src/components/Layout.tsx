@@ -36,6 +36,8 @@ export function Layout() {
   const mainRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
+    void location.pathname;
+    void location.search;
     setDrawerOpen(false);
     mainRef.current?.scrollTo({ top: 0 });
   }, [location.pathname, location.search]);
@@ -144,6 +146,7 @@ export function Layout() {
                   <span className="truncate">Errors & Integrity</span>
                   {totalErrorCount > 0 && (
                     <span
+                      role="status"
                       aria-label={`${totalErrorCount} errors or failed transfers`}
                       className="badge-count ml-auto"
                     >

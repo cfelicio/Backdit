@@ -96,8 +96,7 @@ export function TransferProgress() {
   const headerLabel = `${visibleTransfers.length} Transfer${visibleTransfers.length !== 1 ? 's' : ''}`;
 
   return (
-    <div
-      role="region"
+    <section
       aria-label="Active and recent transfers"
       className="no-print fixed bottom-4 right-4 w-[min(24rem,calc(100vw-2rem))] bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-xl z-50 overflow-hidden"
       style={{ boxShadow: 'var(--shadow-elevated)' }}
@@ -161,7 +160,7 @@ export function TransferProgress() {
                   </div>
 
                   {transfer.status === 'completed' && (
-                    <span className="text-xs mono text-[var(--accent-success)] font-bold" aria-label="Completed">
+                    <span className="text-xs mono text-[var(--accent-success)] font-bold" role="img" aria-label="Completed">
                       ✓
                     </span>
                   )}
@@ -280,6 +279,6 @@ export function TransferProgress() {
           })}
         </div>
       )}
-    </div>
+    </section>
   );
 }

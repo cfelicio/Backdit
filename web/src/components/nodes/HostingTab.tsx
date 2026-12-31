@@ -209,6 +209,7 @@ export function HostingTab({
                                                         <div className="text-muted text-[11px] mb-1">{p.ban_reason}</div>
                                                     )}
                                                     <button
+                                                        type="button"
                                                         className="btn btn-danger px-2.5 py-1 text-xs"
                                                         disabled={!!banInFlightPeerId || isHexAccount}
                                                         onClick={() => onBanPeer(p.peer_id)}
