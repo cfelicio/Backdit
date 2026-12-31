@@ -4,6 +4,31 @@ All notable changes to Backdit are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Backdit targets [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.25] - 2026-12-30
+
+### Compatibility
+- **Strictly non-breaking patch release:** `/backdit/1.3.0`, `/backdit/placement-stream/1.3.0`, `METADATA_SCHEMA_VERSION = 5`, `CONFIG_SCHEMA_VERSION = 1`, and the `261`-byte `RecoveryCapsuleHeader` are unchanged. Nodes upgrading from `v0.1.19`–`v0.1.24` upgrade in place with no state wipe.
+
+### Fixed
+- **Inbound `/p2p-circuit` classification across `vendor/libp2p-stream`, swarm loop, routes & subnet guard (`vendor/libp2p-stream/src/behaviour.rs`, `src/network/builder/event_loop.rs`, `src/network/placement_routes/mod.rs`, `src/network/headroom.rs`):**
+  - Classified real `libp2p-relay 0.22.0` inbound `ConnectedPoint::Listener` endpoints (`local_addr` carrying `/p2p-circuit`, `send_back_addr` bare `/p2p/<peer>`) via `is_relayed_addr(local_addr) || is_relayed_addr(remote_addr)` and `endpoint.is_relayed()`, eliminating false `UnsupportedProtocol` Sentinel bans on healthy NAT peers, preserving `CircuitDialBackoff` across inbound relay chatter, enforcing `MAX_INBOUND_RELAY_CONNECTIONS`, deleting dead duplicate `ip_gate.note_connection_closed` code, and syncing `vendor/libp2p-stream/PROVENANCE.md`.
+- **Host bit-rot neutral replacement parity (`src/network/protocol/host/operations.rs`):** Mapped committed local `.hosted` corruption (`get_sealed` `InvalidObject`, `verify_object` failure, and `audit_block` `InvalidObject`) to `RemoteError::Internal` so Sentinel takes the neutral `AuditErrorClass::Unreadable` replacement path with zero peer-score penalty while keeping malformed client requests on `RemoteError::InvalidRequest`.
+- **Stripe repair local/cache fallback, `DegradedAlpha` failover & rebalance backoff (`src/controller/repair/`, `src/controller/distribution/selection.rs`, `src/metadata/repair_plans/mod.rs`, `src/metadata/repair_policy.rs`, `src/metadata/repair_ops/mod.rs`):**
+  - Checked hash-verified untouched local source files (`FileStorage::Direct`) and `OwnedShardStore` cached shards before aborting when remote verified shards fall below `8/14` (`prepare_repair_plan_with_local_sources`, zero schema v5 changes).
+  - Hard-excluded `failed_accounts` in `DegradedAlpha` initial and failover candidate selection, ranked overflowed public `/24`/`/48` subnets as fallback tiers instead of dropping healthy hosts, added `debug!` logs on host credit rejections, and preserved `failed_attempts` across `Healthy` cooldowns during open-alpha rebalances so `InsufficientCredit` backoff escalates cleanly (`10m -> 30m -> 1h -> 4h -> 6h`).
+- **Upload & repair per-peer failover (`src/controller/upload/distribute.rs`, `src/controller/repair/execute.rs`, `src/controller/placements/mod.rs`):** Expanded per-peer failover to exclude hosts returning `Unauthorized`, `QuotaExceeded`, `DiskFull`, `Internal`, or remote `ResourceUnavailable` while keeping local contention/auth/corruption fatal, and preserved `JournalState::Applying` when no replacement host exists so `resume_upload` retries idempotently.
+- **Smooth `64 MiB` starter headroom floor, upload estimate parity & offline accrual (`src/storage/headroom.rs`, `src/metadata/bilateral/mod.rs`, `src/network/protocol/host/mod.rs`, `src/api/misc_handlers/mod.rs`, `src/metadata/repair_plans/pressure.rs`):**
+  - Replaced the `bytes_stored_by_peer > 0` `cap: 0` cliff with the smooth Floor formula (`max(total_backed_bytes, 64 MiB)`), graduating partners with `backed >= 64 MiB` cleanly out of the 5% starter pool while keeping GC zero-reciprocity expiry on `bytes_stored_by_peer == 0`.
+  - Aligned `compute_immediate_upload_estimate_with` to the same Floor formula and honored `TABLE_PEERS.is_currently_unreachable` during pre-mutation accrual when superseding placements.
+- **Operational signal hygiene & Web UI polish (`src/recovery/engine/compact.rs`, `src/network/builder/swarm.rs`, `src/sentinel/`, `src/api/misc_handlers/integrity.rs`, `web/src/`):**
+  - Deduplicated unchanged `Recovery segment critically degraded` warnings (24h reminder), tuned AutoNAT v1 `refresh_interval` (`300s`) and `throttle_server_period` (`120s`), formatted all 12 Sentinel PeerId log sites as base58, and demoted `Skipping dial` to `trace!`.
+  - Emitted `"queued"` for unprobed manual repairs at the API/UI presentation layer (`Errors.tsx`), added a warning summary state on `#/errors` when starter pieces are expiring, and surfaced bounded skipped folder items in `UploadZone.tsx` / `LocalBackupCard.tsx`.
+
+### Changed & Maintenance
+- **Frontend lint gate (`web/biome.json`, `web/package.json`, `.github/workflows/ci.yml`):** Added `@biomejs/biome` (`npm run lint`) in `web/` and CI, stripped UTF-8 BOMs from all 13 `web/test/*.test.ts` files, and resolved surfaced React hook/a11y lint findings.
+- **Mechanical monolith extraction (`src/controller/repair/phases.rs`, `src/network/builder/loop_handlers.rs`):** Extracted cohesive zero-behavior-change helpers from `repair_stripe_inner` and `run_network_loop_with_options`.
+- **Removed `fs2 0.4.3` (`Cargo.toml`, `Cargo.lock`, `src/common/fs.rs`):** Replaced `fs2` file locks with `std::fs::File::{lock, try_lock}` and disk-space queries with `crate::common::fs::{available_space, total_space}` (`GetDiskFreeSpaceExW` on Windows / `libc::statvfs` on Unix).
+
 ## [0.1.24] - 2026-12-29
 
 ### Community Thanks

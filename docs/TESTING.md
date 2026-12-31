@@ -1,4 +1,4 @@
-# Backdit Testing & Verification (`v0.1.24`)
+# Backdit Testing & Verification (`v0.1.25`)
 
 This document inventories the automated test coverage currently verified in this repository and clearly separates local/simulated coverage from real-world WAN milestones that remain unproven.
 
@@ -7,13 +7,13 @@ This document inventories the automated test coverage currently verified in this
 ## 1. Automated Test Suite Summary
 
 Verified test totals (`cargo test --locked -- --test-threads=1`, `vendor/libp2p-stream`, `web/`, and `scripts/web-smoke.mjs`):
-- **Rust library unit tests (`src/lib.rs`):** `553` passed on Windows (`556` including `3` Unix-only `#[cfg(unix)]` tests on Linux/macOS), `0` failed, `0` ignored.
+- **Rust library unit tests (`src/lib.rs`):** `568` passed on Windows (`571` including `3` Unix-only `#[cfg(unix)]` tests on Linux/macOS), `0` failed, `0` ignored.
 - **Rust binary unit tests (`src/main.rs`):** `13` passed, `0` failed, `0` ignored.
 - **Rust integration test suites (`tests/*.rs`):** `45` passed across `9` integration binaries (`0` ignored).
 - **Rust doc-tests (`src/`):** `3` passed, `0` failed, `0` ignored.
-- **Total Rust tests:** `614` passed on Windows (`617` on Linux/macOS), `0` failed, `0` ignored.
+- **Total Rust tests:** `629` passed on Windows (`632` on Linux/macOS), `0` failed, `0` ignored.
 - **Vendored `libp2p-stream` tests (`vendor/libp2p-stream`):** `5` unit + `2` doc-tests passed, `0` failed, `0` ignored.
-- **Frontend unit tests (`web/test/*.test.ts`):** `50` passed, `0` failed.
+- **Frontend lint & unit tests (`web/`):** Biome `npm run lint` (`0` errors) and `50` unit tests (`web/test/*.test.ts`) passed, `0` failed.
 - **Embedded Web UI & API smoke test (`scripts/web-smoke.mjs`):** Automated isolated-CWD end-to-end HTTP verification against the compiled `backdit` binary.
 
 ---
@@ -78,8 +78,8 @@ Verified test totals (`cargo test --locked -- --test-threads=1`, `vendor/libp2p-
 ## 3. Running Verification Locally
 
 ```bash
-# 1. Frontend unit tests, TypeScript check, Vite build & dependency audit
-cd web && npm ci && npm test && npm run build && npm audit --audit-level=high && cd ..
+# 1. Frontend lint (Biome), unit tests, TypeScript check, Vite build & dependency audit
+cd web && npm ci && npm run lint && npm test && npm run build && npm audit --audit-level=high && cd ..
 
 # 2. Rust formatting, strict Clippy lints, license/advisory & unused-dep gates
 cargo fmt --all -- --check
@@ -87,7 +87,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo deny check
 cargo machete
 
-# 3. Full Rust test suite (614 tests on Windows / 617 on Unix) + vendored libp2p-stream (5 unit + 2 doc-tests)
+# 3. Full Rust test suite (629 tests on Windows / 632 on Unix) + vendored libp2p-stream (5 unit + 2 doc-tests)
 cargo test --manifest-path vendor/libp2p-stream/Cargo.toml --locked
 cargo test --locked -- --test-threads=4
 
