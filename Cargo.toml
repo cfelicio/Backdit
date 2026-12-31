@@ -104,9 +104,6 @@ tower-http = { version = "0.7", features = ["cors", "fs"] }
 rust-embed = { version = "8.14", features = ["compression", "deterministic-timestamps", "include-exclude"] }
 mime_guess = "2"
 
-# Disk space queries
-fs2 = "0.4"
-
 # Merkle trees (Phase 12 optimization)
 rs_merkle = "1.5"
 

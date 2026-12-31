@@ -13,7 +13,6 @@ use crate::{
     runtime_config::RuntimeConfig,
     workers::WorkerSet,
 };
-use fs2::FileExt;
 use sha2::Sha256;
 use std::{
     fs::{self, File, OpenOptions},
@@ -137,7 +136,7 @@ impl HostedObjectStore {
                     .create(true)
                     .truncate(false)
                     .open(lock_path)?;
-                lock.try_lock_exclusive()?;
+                crate::common::fs::try_lock_exclusive(&lock)?;
                 super::claim_root(&root, b"backdit/hosted")?;
                 let codec = super::outer::DiskCodec::open(&root, &config.active().storage)?;
                 let inventory = reconcile(&root, &codec)?;

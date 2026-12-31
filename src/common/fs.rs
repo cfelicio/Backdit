@@ -350,6 +350,95 @@ pub fn persist_temp_file(tmp: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
+/// Acquire a non-blocking exclusive advisory lock on `file`, mapping contention
+/// (`TryLockError::WouldBlock`) into `io::ErrorKind::WouldBlock`.
+pub fn try_lock_exclusive(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => {
+            io::Error::new(io::ErrorKind::WouldBlock, "file is already locked")
+        }
+        std::fs::TryLockError::Error(io_err) => io_err,
+    })
+}
+
+/// Return free bytes available to the calling user on the filesystem containing `path`.
+pub fn available_space(path: &Path) -> io::Result<u64> {
+    disk_space_stats(path).map(|(available, _)| available)
+}
+
+/// Return total capacity in bytes of the filesystem containing `path`.
+pub fn total_space(path: &Path) -> io::Result<u64> {
+    disk_space_stats(path).map(|(_, total)| total)
+}
+
+#[cfg(windows)]
+fn disk_space_stats(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let meta = std::fs::metadata(path)?;
+    let query_dir = if meta.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let wide: Vec<u16> = query_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free_bytes_available = 0u64;
+    let mut total_number_of_bytes = 0u64;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and both out-pointers are valid writable stack u64s
+    // for the duration of this synchronous Win32 call.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes_available,
+            &mut total_number_of_bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((free_bytes_available, total_number_of_bytes))
+}
+
+#[cfg(unix)]
+fn disk_space_stats(path: &Path) -> io::Result<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `libc::statvfs` is a plain C struct safe to zero-initialize before the OS populates it.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `stat` is a valid writable pointer.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let frsize = if stat.f_frsize != 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let available = (stat.f_bavail as u64).saturating_mul(frsize);
+    #[allow(clippy::unnecessary_cast)]
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    Ok((available, total))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn disk_space_stats(_path: &Path) -> io::Result<(u64, u64)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "disk space queries are not supported on this platform",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +510,53 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(attempts, 1, "Non-Windows path removes on the first attempt");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn disk_space_helpers_report_positive_bounds_for_dir_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let avail = available_space(dir.path()).unwrap();
+        let total = total_space(dir.path()).unwrap();
+        assert!(avail > 0, "expected positive available space");
+        assert!(
+            total >= avail,
+            "total space ({total}) must be >= available space ({avail})"
+        );
+
+        let file_path = dir.path().join("probe.bin");
+        std::fs::write(&file_path, b"probe").unwrap();
+        let file_avail = available_space(&file_path).unwrap();
+        let file_total = total_space(&file_path).unwrap();
+        assert!(file_avail > 0);
+        assert_eq!(file_total, total);
+
+        let missing = dir.path().join("does-not-exist-9d4e");
+        let err = available_space(&missing).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn try_lock_exclusive_detects_contention_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("test.lock");
+        let first = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        try_lock_exclusive(&first).unwrap();
+
+        let second = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let err = try_lock_exclusive(&second).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        drop(first);
+        try_lock_exclusive(&second).unwrap();
     }
 }

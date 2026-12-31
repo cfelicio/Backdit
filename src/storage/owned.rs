@@ -2,7 +2,6 @@
 //! Hash verification is enforced here, rather than assumed from callers.
 
 use crate::workers::WorkerSet;
-use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -47,7 +46,7 @@ impl OwnedShardStore {
                     .create(true)
                     .truncate(false)
                     .open(lock_path)?;
-                lock.try_lock_exclusive()?;
+                crate::common::fs::try_lock_exclusive(&lock)?;
                 super::claim_root(&root, b"backdit/owned")?;
                 Ok::<_, io::Error>(Arc::new(Inner {
                     root,
@@ -410,7 +409,7 @@ mod tests {
             1
         );
         assert!(!tmp.exists());
-        // Native uses the standard-library lock to observe the fs2 daemon lock.
+        // Verify standard-library lock contention and release on drop.
         // Exercise that exact API interoperability on this supported platform.
         let probe = OpenOptions::new()
             .read(true)

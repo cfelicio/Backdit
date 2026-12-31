@@ -45,12 +45,12 @@ pub(super) fn usage(
                 .unwrap_or_else(|e| e.into_inner());
             match override_avail {
                 Some(v) => v,
-                None => fs2::available_space(&inner.root)?,
+                None => crate::common::fs::available_space(&inner.root)?,
             }
         }
         #[cfg(not(test))]
         {
-            fs2::available_space(&inner.root)?
+            crate::common::fs::available_space(&inner.root)?
         }
     };
     Ok(HostedUsage {

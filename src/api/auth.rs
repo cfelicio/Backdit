@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::paths;
-use fs2::FileExt;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -78,7 +77,7 @@ impl ApiToken {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
-        lock.lock_exclusive()?;
+        lock.lock()?;
         let token = if path.exists() {
             if std::fs::metadata(path)?.len() > 128 {
                 return Err(std::io::Error::new(

@@ -605,8 +605,8 @@ pub async fn get_disk_info() -> Json<DiskInfoResponse> {
     let default_data_str = default_data_dir.map(|p| p.to_string_lossy().to_string());
 
     match (
-        fs2::available_space(&query_path),
-        fs2::total_space(&query_path),
+        crate::common::fs::available_space(&query_path),
+        crate::common::fs::total_space(&query_path),
     ) {
         (Ok(available), Ok(total)) => Json(DiskInfoResponse {
             available_gb: Some(bytes_to_gb(available)),

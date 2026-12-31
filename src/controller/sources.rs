@@ -6,7 +6,6 @@ use crate::{
     metadata::{MetadataDb, TransferDirection, TransferStatus},
     workers::WorkerSet,
 };
-use fs2::FileExt;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -85,7 +84,7 @@ impl OwnerSources {
                             .create(true)
                             .truncate(false)
                             .open(lock_path)?;
-                        lock.try_lock_exclusive()?;
+                        crate::common::fs::try_lock_exclusive(&lock)?;
                         crate::storage::claim_root(&root, b"backdit/owner-sources")?;
                         let transfers = db.list_all_transfers().map_err(io::Error::other)?;
                         let mut retained: HashSet<_> = transfers

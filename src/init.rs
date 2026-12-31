@@ -14,7 +14,6 @@ use crate::config::{
     StorageConfig,
 };
 use crate::identity::{self, IdentityBundle, IdentityError};
-use fs2::FileExt;
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone)]
@@ -310,8 +309,7 @@ async fn initialize_with_mnemonic_in(
             path: lock_path,
             source,
         })?;
-    lock.try_lock_exclusive()
-        .map_err(|_| InitError::AlreadyInitialized)?;
+    lock.try_lock().map_err(|_| InitError::AlreadyInitialized)?;
     let config_path = config_dir.join("config.toml");
     let bundle_path = config_dir.join("identity.bundle");
     // Reject alpha and interrupted initialization rather than replacing secrets.
@@ -342,7 +340,7 @@ async fn initialize_with_mnemonic_in(
                 source,
             })?;
         data_lock
-            .try_lock_exclusive()
+            .try_lock()
             .map_err(|_| InitError::AlreadyInitialized)?;
         Some(data_lock)
     } else {

@@ -2,7 +2,6 @@
 
 use backdit::config::{self, BackditConfig, NetworkProfile};
 use backdit::identity;
-use fs2::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -296,7 +295,7 @@ pub fn handle_windows_double_click() -> anyhow::Result<()> {
         .create(true)
         .truncate(false)
         .open(directory.join("daemon.lock"))?;
-    if lock_file.try_lock_exclusive().is_err() {
+    if lock_file.try_lock().is_err() {
         return super::web::run_web(None);
     }
     drop(lock_file);
@@ -348,7 +347,7 @@ pub fn run_daemon(
         .create(true)
         .truncate(false)
         .open(directory.join("daemon.lock"))?;
-    match daemon_lock.try_lock_exclusive() {
+    match daemon_lock.try_lock() {
         Ok(()) => {}
         Err(_) if open => {
             tracing::info!("Backdit daemon is already running; opening Web UI");

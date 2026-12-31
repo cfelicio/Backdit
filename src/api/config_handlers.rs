@@ -32,7 +32,7 @@ fn available_disk_gb_for_path(path: &std::path::Path) -> Option<u64> {
     let mut probe = Some(path);
     while let Some(candidate) = probe {
         if candidate.exists() {
-            return fs2::available_space(candidate)
+            return crate::common::fs::available_space(candidate)
                 .ok()
                 .map(|bytes| bytes / (1024 * 1024 * 1024));
         }
