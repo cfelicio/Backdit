@@ -174,10 +174,13 @@ impl StorageHeadroomSnapshot {
         )
     }
 
-    /// Evaluates admission for an incoming shard upload with full v0.1.3 bilateral context:
+    /// Evaluates admission for an incoming shard upload with full bilateral context:
     /// - Rejects cryptographically banned peers (`SoftBan` / `HardBan`)
     /// - Applies uptime- and disk-tapered `elastic_multiplier` on `bytes_stored_by_peer`
-    /// - Strictly isolates the 5% starter pool to `bytes_stored_by_peer == 0` accounts
+    /// - Smooth starter headroom **Floor** (`max(total_backed_bytes, max_bootstrap_debt_bytes)`):
+    ///   small reciprocation monotonically reduces starter-pool consumption with zero `cap: 0`
+    ///   cliff, while partners with `total_backed_bytes >= max_bootstrap_debt_bytes` graduate
+    ///   completely out of the 5% starter pool
     /// - Gates starter loans on reachability, non-zero offered storage, and `!evicted_for_non_recip`
     pub fn admit_shard_store_with_context(
         &self,
@@ -231,19 +234,19 @@ impl StorageHeadroomSnapshot {
             .floor()
             .min(u64::MAX as f64) as u64;
         let total_backed_bytes = elastic_stored_bytes.saturating_add(credit_backed_bytes);
-        let new_unbacked_bytes = ledger
-            .bytes_hosted_for_peer
-            .saturating_add(incoming_bytes)
-            .saturating_sub(total_backed_bytes);
+        let new_hosted = ledger.bytes_hosted_for_peer.saturating_add(incoming_bytes);
+        let new_unbacked_bytes = new_hosted.saturating_sub(total_backed_bytes);
 
         // Completely backed by reciprocity (with elastic multiplier) or prepaid credit
         if new_unbacked_bytes == 0 {
             return Ok(());
         }
 
-        // 4. Starter-pool isolation: reciprocating partners (`bytes_stored_by_peer > 0`) NEVER
-        // draw from the 5% starter pool. Their excess is capped strictly by elastic + prepaid backing.
-        if ledger.bytes_stored_by_peer > 0 {
+        // 4. Starter-pool graduation (Floor formula: `max(total_backed_bytes, starter_floor)`):
+        // Partners whose backing already meets or exceeds `max_bootstrap_debt_bytes` (64 MiB)
+        // have graduated completely out of the 5% starter pool — any excess above their elastic
+        // + prepaid backing is rejected with `cap: 0`, preserving isolation on elastic taper.
+        if total_backed_bytes >= config.max_bootstrap_debt_bytes {
             return Err(HeadroomError::AccountDebtCapExceeded {
                 unbacked: new_unbacked_bytes,
                 cap: 0,
@@ -262,15 +265,21 @@ impl StorageHeadroomSnapshot {
             });
         }
 
-        // 6. Bootstrap debt checks (64 MiB default cap per account & 5% aggregate starter pool)
-        if new_unbacked_bytes > config.max_bootstrap_debt_bytes {
+        // 6. Smooth starter-floor cap (`max(total_backed_bytes, max_bootstrap_debt_bytes)`) &
+        // 5% aggregate starter pool.
+        let allowed_unbacked_cap = config
+            .max_bootstrap_debt_bytes
+            .saturating_sub(total_backed_bytes);
+        if new_hosted > total_backed_bytes.max(config.max_bootstrap_debt_bytes) {
             return Err(HeadroomError::AccountDebtCapExceeded {
                 unbacked: new_unbacked_bytes,
-                cap: config.max_bootstrap_debt_bytes,
+                cap: allowed_unbacked_cap,
             });
         }
 
-        let new_pool_contribution = new_unbacked_bytes.min(config.max_bootstrap_debt_bytes);
+        let new_pool_contribution = new_hosted
+            .min(config.max_bootstrap_debt_bytes)
+            .saturating_sub(total_backed_bytes);
         let prev_pool_contribution = ledger
             .bootstrap_debt_bytes
             .min(config.max_bootstrap_debt_bytes);
@@ -632,6 +641,48 @@ mod tests {
         assert!(matches!(
             near_full_snapshot.admit_capsule_store(10 * 1024 * 1024),
             Err(HeadroomError::PhysicalCapacityExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn test_smooth_starter_floor_removes_small_reciprocation_cliff_and_graduates_at_64_mib() {
+        let mut config = test_config(100);
+        config.max_bootstrap_debt_bytes = 64 * 1024 * 1024;
+        let snapshot = StorageHeadroomSnapshot::compute(&config, 0, 0);
+        let mib = 1024 * 1024u64;
+
+        // 1 MiB reciprocation: still gets smooth 64 MiB floor (no `cap: 0` cliff).
+        let mut small = BilateralAccountLedger::new(test_account(41), 1000);
+        small.bytes_stored_by_peer = mib;
+        small.bytes_hosted_for_peer = 0;
+        small.recompute_bootstrap_debt();
+        assert_eq!(small.bootstrap_debt_bytes, 0);
+        assert!(snapshot.admit_shard_store(&config, &small, 7 * mib).is_ok());
+
+        // 10 MiB reciprocation + 50 MiB already hosted:
+        // Floor = max(10, 64) = 64 MiB -> +14 MiB admitted, +15 MiB rejected (Floor, NOT Additive 74 MiB).
+        let mut mid = BilateralAccountLedger::new(test_account(42), 1000);
+        mid.bytes_stored_by_peer = 10 * mib;
+        mid.bytes_hosted_for_peer = 50 * mib;
+        mid.recompute_bootstrap_debt();
+        assert_eq!(mid.bootstrap_debt_bytes, 40 * mib);
+        assert!(snapshot.admit_shard_store(&config, &mid, 14 * mib).is_ok());
+        assert!(matches!(
+            snapshot.admit_shard_store(&config, &mid, 15 * mib),
+            Err(HeadroomError::AccountDebtCapExceeded { unbacked, cap })
+                if unbacked == 55 * mib && cap == 54 * mib
+        ));
+
+        // 64 MiB reciprocation: graduated completely out of starter pool (bootstrap_debt == 0,
+        // excess above 64 MiB rejected with `cap: 0`).
+        let mut grad = BilateralAccountLedger::new(test_account(43), 1000);
+        grad.bytes_stored_by_peer = 64 * mib;
+        grad.bytes_hosted_for_peer = 64 * mib;
+        grad.recompute_bootstrap_debt();
+        assert_eq!(grad.bootstrap_debt_bytes, 0);
+        assert!(matches!(
+            snapshot.admit_shard_store(&config, &grad, mib),
+            Err(HeadroomError::AccountDebtCapExceeded { cap: 0, .. })
         ));
     }
 }

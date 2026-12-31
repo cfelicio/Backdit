@@ -181,13 +181,7 @@ impl HostService {
                                 db.get_bilateral_ledger(acct)?
                                     .map(|mut l| {
                                         l.accrue(now);
-                                        if l.bytes_stored_by_peer == 0
-                                            && l.balance_byte_seconds >= 0
-                                        {
-                                            l.bootstrap_debt_bytes
-                                        } else {
-                                            0
-                                        }
+                                        l.bootstrap_debt_bytes
                                     })
                                     .unwrap_or(0)
                             };

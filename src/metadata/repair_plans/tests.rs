@@ -104,3 +104,48 @@ fn redundancy_repair_pressure_tracks_jobs_subtarget_stripes_and_audit_coverage()
         .unwrap();
     assert!((snap2.percent_recently_audited - 100.0).abs() < 1e-6);
 }
+
+#[test]
+fn offline_reachability_delta_freezes_credit_accrual_on_supersede() {
+    let tmp = TempDir::new().unwrap();
+    let db = MetadataDb::open(&tmp.path().join("meta.redb"), &MetadataConfig::default()).unwrap();
+    let now = 1_750_000_000u64;
+    let acct = crate::identity::IdentityBundle::from_mnemonic(
+        &bip39::Mnemonic::from_entropy(&[77u8; 32]).unwrap(),
+        now,
+    )
+    .unwrap()
+    .account()
+    .account_id();
+    let mib = 1024 * 1024u64;
+
+    // Seed partner storing 10 MiB for us at t = now.
+    db.update_bilateral_ledger(acct, now, |l| {
+        l.bytes_stored_by_peer = 10 * mib;
+    })
+    .unwrap();
+
+    // Supersede 4 MiB an hour later while partner is unreachable (`partner_unreachable = true`):
+    // balance must remain 0 (no reachable prepaid credit minted while offline), while
+    // last_accrual_timestamp advances and bytes_stored_by_peer drops to 6 MiB.
+    {
+        let tx = db.begin_write_critical().unwrap();
+        let mut table = tx.open_table(TABLE_BILATERAL_LEDGER).unwrap();
+        let (updated, _) =
+            crate::metadata::bilateral::update_bilateral_ledger_in_table_with_reachability_delta(
+                &mut table,
+                acct,
+                now + 3600,
+                true,
+                |l| {
+                    l.bytes_stored_by_peer = l.bytes_stored_by_peer.saturating_sub(4 * mib);
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.balance_byte_seconds, 0);
+        assert_eq!(updated.last_accrual_timestamp, now + 3600);
+        assert_eq!(updated.bytes_stored_by_peer, 6 * mib);
+        drop(table);
+        tx.commit().unwrap();
+    }
+}

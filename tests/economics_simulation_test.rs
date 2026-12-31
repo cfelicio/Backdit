@@ -614,8 +614,15 @@ fn test_owner_delete_grants_severance_without_repair_or_pool_jam() {
     let expected_pre_severance = ((ten_gib - sealed_size) as i128) * 8;
     let expected_balance = expected_pre_severance - (sealed_size as i128) * BANK_HORIZON_SECS;
     assert_eq!(after_delete.balance_byte_seconds, expected_balance);
-    // Clamped aggregate pool contribution: while balance < 0 it is 0, and even at balance >= 0 it is <= 64 MiB
-    assert_eq!(after_delete.bootstrap_debt_bytes, 0);
+    // Clamped aggregate pool contribution under the MNT-045 Floor formula:
+    // prepaid credit backs `|balance| / SPEND_HORIZON_SECS`, leaving only the small
+    // pre-delete accrual delta against the 64 MiB floor, and at balance >= 0 it clamps to <= 64 MiB.
+    let expected_credit_backed =
+        (expected_balance.unsigned_abs() / backdit::metadata::bilateral::SPEND_HORIZON_SECS) as u64;
+    assert_eq!(
+        after_delete.bootstrap_debt_bytes,
+        MAX_BOOTSTRAP_DEBT_BYTES.saturating_sub(expected_credit_backed)
+    );
     let mut simulated_day31 = after_delete;
     simulated_day31.balance_byte_seconds = 1;
     simulated_day31.recompute_bootstrap_debt();
@@ -750,6 +757,38 @@ fn test_v013_starter_pool_isolation_for_reciprocating_partners() {
         err,
         Err(HeadroomError::AccountDebtCapExceeded { cap: 0, .. })
     ));
+
+    // MNT-045 Floor continuity: a partner reciprocating 1 MiB (< 64 MiB starter floor) has
+    // zero `cap: 0` cliff (can upload up to 64 MiB total hosted), monotonically shrinks its
+    // starter-pool debt as reciprocation grows, and graduates to 0 starter debt at 64 MiB.
+    let small_partner = test_account(89);
+    let mib = 1024 * 1024u64;
+    let mut small_ledger = BilateralAccountLedger::new(small_partner, now);
+    small_ledger.bytes_stored_by_peer = mib;
+    small_ledger.bytes_hosted_for_peer = 0;
+    small_ledger.recompute_bootstrap_debt();
+    assert_eq!(small_ledger.bootstrap_debt_bytes, 0);
+    assert!(
+        snap.admit_shard_store_with_context(
+            &cfg,
+            None,
+            &small_ledger,
+            7 * mib,
+            PartnerAdmissionContext {
+                elastic_multiplier: 1.0,
+                starter_loan_eligible: true,
+                cryptographically_banned: false,
+            },
+        )
+        .is_ok(),
+        "1 MiB reciprocation must not trigger a cap: 0 cliff on a 7 MiB upload"
+    );
+    small_ledger.bytes_hosted_for_peer = 20 * mib;
+    small_ledger.recompute_bootstrap_debt();
+    assert_eq!(small_ledger.bootstrap_debt_bytes, 19 * mib);
+    small_ledger.bytes_stored_by_peer = 64 * mib;
+    small_ledger.recompute_bootstrap_debt();
+    assert_eq!(small_ledger.bootstrap_debt_bytes, 0);
 }
 
 #[test]

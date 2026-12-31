@@ -112,13 +112,10 @@ impl InFlightBootstrapReservations {
         effective_ledger.bytes_hosted_for_peer = effective_ledger
             .bytes_hosted_for_peer
             .saturating_add(acc_hosted);
-        if effective_ledger.bytes_stored_by_peer == 0 && effective_ledger.balance_byte_seconds >= 0
-        {
-            effective_ledger.bootstrap_debt_bytes = effective_ledger
-                .bootstrap_debt_bytes
-                .saturating_add(acc_unbacked)
-                .min(storage_cfg.max_bootstrap_debt_bytes);
-        }
+        effective_ledger.bootstrap_debt_bytes = effective_ledger
+            .bootstrap_debt_bytes
+            .saturating_add(acc_unbacked)
+            .min(storage_cfg.max_bootstrap_debt_bytes);
 
         let snapshot = crate::storage::StorageHeadroomSnapshot::compute_for_profile(
             storage_cfg,
@@ -135,7 +132,7 @@ impl InFlightBootstrapReservations {
         )?;
 
         let is_trusted = economy_cfg.trusted_quota(&ledger.remote_account).is_some();
-        let unbacked_delta = if is_trusted || effective_ledger.bytes_stored_by_peer > 0 {
+        let unbacked_delta = if is_trusted {
             0
         } else {
             let credit_backed: u64 = if effective_ledger.balance_byte_seconds < 0 {
@@ -145,11 +142,21 @@ impl InFlightBootstrapReservations {
             } else {
                 0
             };
-            let new_unbacked = effective_ledger
+            let mult = if admission_ctx.elastic_multiplier.is_finite() {
+                admission_ctx.elastic_multiplier.max(1.0)
+            } else {
+                1.0
+            };
+            let elastic_stored = ((effective_ledger.bytes_stored_by_peer as f64) * mult)
+                .floor()
+                .min(u64::MAX as f64) as u64;
+            let total_backed = elastic_stored.saturating_add(credit_backed);
+            let new_hosted = effective_ledger
                 .bytes_hosted_for_peer
-                .saturating_add(incoming_bytes)
-                .saturating_sub(credit_backed);
-            let new_pool_contrib = new_unbacked.min(storage_cfg.max_bootstrap_debt_bytes);
+                .saturating_add(incoming_bytes);
+            let new_pool_contrib = new_hosted
+                .min(storage_cfg.max_bootstrap_debt_bytes)
+                .saturating_sub(total_backed);
             let prev_pool_contrib = effective_ledger
                 .bootstrap_debt_bytes
                 .min(storage_cfg.max_bootstrap_debt_bytes);
@@ -163,9 +170,8 @@ impl InFlightBootstrapReservations {
             let new_hosted_bytes = effective_ledger
                 .bytes_hosted_for_peer
                 .saturating_add(incoming_bytes);
-            let relies_on_unbacked = unbacked_delta > 0
-                || (effective_ledger.bytes_stored_by_peer == 0
-                    && effective_ledger.balance_byte_seconds >= 0);
+            let relies_on_unbacked =
+                unbacked_delta > 0 || effective_ledger.bootstrap_debt_bytes > 0;
             crate::storage::StorageHeadroomSnapshot::admit_dust_object_quota(
                 next_objects,
                 new_hosted_bytes,
@@ -183,13 +189,9 @@ impl InFlightBootstrapReservations {
                 SubnetPrefix::Relayed => snapshot.relayed_bootstrap_pool_limit(storage_cfg),
                 SubnetPrefix::V4(_) | SubnetPrefix::V6(_) => storage_cfg.max_bootstrap_debt_bytes,
             };
-            let mut current_subnet_debt = if effective_ledger.balance_byte_seconds >= 0 {
-                effective_ledger
-                    .bootstrap_debt_bytes
-                    .min(storage_cfg.max_bootstrap_debt_bytes)
-            } else {
-                0
-            };
+            let mut current_subnet_debt = effective_ledger
+                .bootstrap_debt_bytes
+                .min(storage_cfg.max_bootstrap_debt_bytes);
             let mut zero_debt_accounts = Vec::new();
             for (acct, committed_debt) in subnet_committed_debts {
                 if *acct == ledger.remote_account {

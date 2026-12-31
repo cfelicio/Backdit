@@ -85,20 +85,33 @@ fn test_pre_mutation_accrual_invariant() {
 fn test_bootstrap_debt_recomputation() {
     let account = test_account(5);
     let mut ledger = BilateralAccountLedger::new(account, 1000);
+    let mib = 1024 * 1024u64;
 
     // Brand new peer: we host 100 MiB for them, balance = 0 -> clamped at 64 MiB MAX_BOOTSTRAP_DEBT_BYTES
-    ledger.bytes_hosted_for_peer = 100 * 1024 * 1024;
+    ledger.bytes_hosted_for_peer = 100 * mib;
     ledger.recompute_bootstrap_debt();
     assert_eq!(ledger.bootstrap_debt_bytes, MAX_BOOTSTRAP_DEBT_BYTES);
 
-    // Once they reciprocate (bytes_stored_by_peer > 0), starter-pool isolation drops bootstrap debt to 0
-    ledger.bytes_stored_by_peer = 40 * 1024 * 1024;
+    // Smooth Floor (MNT-045): reciprocating 40 MiB reduces starter debt to 64 - 40 = 24 MiB
+    // and clears any prior non-reciprocity eviction flag; reaching 64 MiB graduates debt to 0.
+    ledger.evicted_for_non_recip = true;
+    ledger.bytes_stored_by_peer = 40 * mib;
+    ledger.recompute_bootstrap_debt();
+    assert!(!ledger.evicted_for_non_recip);
+    assert_eq!(ledger.bootstrap_debt_bytes, 24 * mib);
+
+    ledger.bytes_stored_by_peer = 64 * mib;
     ledger.recompute_bootstrap_debt();
     assert_eq!(ledger.bootstrap_debt_bytes, 0);
 
-    // If our host owes them (balance < 0), bootstrap debt is also 0 (backed by prepaid credit)
+    // A tiny negative balance (-1000 byte-seconds) does not cover 64 MiB, so it never zeroes
+    // starter debt; only sufficient prepaid credit (>= 64 MiB * SPEND_HORIZON_SECS) does.
     ledger.bytes_stored_by_peer = 0;
     ledger.balance_byte_seconds = -1000;
+    ledger.recompute_bootstrap_debt();
+    assert_eq!(ledger.bootstrap_debt_bytes, MAX_BOOTSTRAP_DEBT_BYTES);
+
+    ledger.balance_byte_seconds = -((64 * mib) as i128 * SPEND_HORIZON_SECS as i128);
     ledger.recompute_bootstrap_debt();
     assert_eq!(ledger.bootstrap_debt_bytes, 0);
 }

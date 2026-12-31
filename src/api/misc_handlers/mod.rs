@@ -188,16 +188,11 @@ fn compute_immediate_upload_estimate_with(
         } else {
             0
         };
-        let earned_cap = ledger
-            .bytes_hosted_for_peer
-            .saturating_add(credit_backed)
+        let backed_by_us = ledger.bytes_hosted_for_peer.saturating_add(credit_backed);
+        let trial_floor = if pool_open { max_trial } else { 0 };
+        let cap = backed_by_us
+            .max(trial_floor)
             .saturating_sub(ledger.bytes_stored_by_peer);
-        let trial_cap = if pool_open {
-            max_trial.saturating_sub(ledger.bootstrap_debt_bytes)
-        } else {
-            0
-        };
-        let cap = earned_cap.saturating_add(trial_cap);
         if cap > 0 {
             per_host_shard_caps.push(cap);
         }
@@ -780,5 +775,61 @@ mod tests {
         assert_eq!(hosts, Some(7));
         assert_eq!(cap, Some(expected));
         assert!(expected > 0);
+    }
+
+    #[test]
+    fn immediate_upload_estimate_matches_floor_formula_without_additive_overestimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::BackditConfig::default();
+        cfg.network.allow_degraded_open_mesh = true;
+        cfg.storage.max_bootstrap_debt_bytes = 64 * 1024 * 1024;
+        let db = crate::metadata::MetadataDb::open(&dir.path().join("floor.redb"), &cfg.metadata)
+            .unwrap();
+        let now = crate::common::time::unix_timestamp().unwrap_or(1_750_000_000);
+        let mib = 1024 * 1024u64;
+        let empty = HashSet::new();
+
+        let make_peer = |seed: u8| {
+            let peer = libp2p::identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id();
+            let mnemonic = bip39::Mnemonic::from_entropy(&[seed; 32]).unwrap();
+            let acct = crate::identity::IdentityBundle::from_mnemonic(&mnemonic, now)
+                .unwrap()
+                .account()
+                .account_id();
+            db.record_partner_route_hint(acct, &peer.to_bytes(), &[], now)
+                .unwrap();
+            (peer, acct)
+        };
+
+        // 1. Already uploaded 40 MiB to a newcomer (hosted=0, stored_by_peer=40 MiB):
+        // remaining headroom is max(0, 64) - 40 = 24 MiB (NOT 64 MiB).
+        let (p1, a1) = make_peer(71);
+        db.update_bilateral_ledger(a1, now, |l| {
+            l.bytes_stored_by_peer = 40 * mib;
+        })
+        .unwrap();
+        let (cap1, hosts1) =
+            compute_immediate_upload_estimate_with(&cfg, &db, &[p1], &empty, &empty, &empty);
+        let expected1 = ((24 * mib) as u128 * crate::config::ERASURE_K as u128
+            / crate::config::TOTAL_SHARDS as u128) as u64;
+        assert_eq!(hosts1, Some(1));
+        assert_eq!(cap1, Some(expected1));
+
+        // 2. Established partner (hosted=200 MiB, stored_by_peer=50 MiB):
+        // Floor cap = max(200, 64) - 50 = 150 MiB (NOT additive 214 MiB).
+        let (p2, a2) = make_peer(72);
+        db.update_bilateral_ledger(a2, now, |l| {
+            l.bytes_hosted_for_peer = 200 * mib;
+            l.bytes_stored_by_peer = 50 * mib;
+        })
+        .unwrap();
+        let (cap2, hosts2) =
+            compute_immediate_upload_estimate_with(&cfg, &db, &[p2], &empty, &empty, &empty);
+        let expected2 = ((150 * mib) as u128 * crate::config::ERASURE_K as u128
+            / crate::config::TOTAL_SHARDS as u128) as u64;
+        assert_eq!(hosts2, Some(1));
+        assert_eq!(cap2, Some(expected2));
     }
 }

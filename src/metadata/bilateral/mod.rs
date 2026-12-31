@@ -158,24 +158,29 @@ impl BilateralAccountLedger {
         self.updated_at = self.updated_at.max(now);
     }
 
-    /// Recomputes instantaneous unbacked bootstrap debt, clamped per-account at `MAX_BOOTSTRAP_DEBT_BYTES`.
+    /// Recomputes instantaneous unbacked bootstrap debt under the smooth starter **Floor**
+    /// formula (`max(backed, MAX_BOOTSTRAP_DEBT_BYTES)`), clamped per-account at
+    /// `MAX_BOOTSTRAP_DEBT_BYTES`.
     ///
-    /// Starter-pool isolation invariant (v0.1.3):
-    /// `bootstrap_debt_bytes` strictly tracks unbacked starter loans where `bytes_stored_by_peer == 0`.
-    /// It NEVER increases retroactively for reciprocating partners (`bytes_stored_by_peer > 0`) when
-    /// their elastic multiplier tapers down or their availability drops; surplus bytes for
-    /// reciprocating partners are handled exclusively by graceful draining.
+    /// Small reciprocation (`0 < bytes_stored_by_peer < 64 MiB`) clears `evicted_for_non_recip`
+    /// and monotonically reduces starter-pool consumption without a `cap: 0` cliff, while
+    /// established partners (`backed >= 64 MiB`) graduate completely out of the 5% starter pool
+    /// (`bootstrap_debt_bytes == 0`), preserving isolation on elastic taper.
     pub fn recompute_bootstrap_debt(&mut self) {
         if self.bytes_stored_by_peer > 0 {
-            self.bootstrap_debt_bytes = 0;
             self.evicted_for_non_recip = false;
-            return;
         }
-        self.bootstrap_debt_bytes = if self.balance_byte_seconds >= 0 {
-            self.bytes_hosted_for_peer.min(MAX_BOOTSTRAP_DEBT_BYTES)
+        let credit_backed: u64 = if self.balance_byte_seconds < 0 {
+            (self.balance_byte_seconds.unsigned_abs() / SPEND_HORIZON_SECS).min(u64::MAX as u128)
+                as u64
         } else {
             0
         };
+        let backed = self.bytes_stored_by_peer.saturating_add(credit_backed);
+        self.bootstrap_debt_bytes = self
+            .bytes_hosted_for_peer
+            .min(MAX_BOOTSTRAP_DEBT_BYTES)
+            .saturating_sub(backed);
     }
 
     /// Cryptographic-failure credit slash: clamps banked prepaid credit (`balance_byte_seconds < 0`)
@@ -823,6 +828,22 @@ pub(crate) fn update_bilateral_ledger_in_table_with_delta<F>(
 where
     F: FnOnce(&mut BilateralAccountLedger),
 {
+    update_bilateral_ledger_in_table_with_reachability_delta(table, remote_account, now, false, f)
+}
+
+/// Variant of [`update_bilateral_ledger_in_table_with_delta`] that honors
+/// `partner_unreachable` during pre-mutation piecewise accrual so unreachable partners
+/// do not retroactively accrue reachable credit when placements are superseded.
+pub(crate) fn update_bilateral_ledger_in_table_with_reachability_delta<F>(
+    table: &mut redb::Table<&[u8], &[u8]>,
+    remote_account: AccountId,
+    now: u64,
+    partner_unreachable: bool,
+    f: F,
+) -> Result<(BilateralAccountLedger, super::summary_counters::LedgerDelta), MetadataError>
+where
+    F: FnOnce(&mut BilateralAccountLedger),
+{
     let key = remote_account.as_bytes().as_slice();
 
     let (old_values, mut ledger) = match table.get(key)? {
@@ -836,8 +857,8 @@ where
         None => (None, BilateralAccountLedger::new(remote_account, now)),
     };
 
-    // 1. Pre-mutation piecewise accrual (Constraint 2)
-    ledger.accrue(now);
+    // 1. Pre-mutation piecewise accrual (Constraint 2), honoring offline reachability freeze.
+    ledger.accrue_with_reachability(now, partner_unreachable);
 
     // 2. Apply closure mutation
     f(&mut ledger);

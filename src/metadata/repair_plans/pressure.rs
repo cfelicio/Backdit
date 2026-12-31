@@ -35,6 +35,7 @@ impl MetadataDb {
         let mut records = tx.open_table(TABLE_PLACEMENTS)?;
         let mut journals = tx.open_table(TABLE_JOURNAL)?;
         let mut bilateral_table = tx.open_table(TABLE_BILATERAL_LEDGER)?;
+        let peers_table = tx.open_table(TABLE_PEERS)?;
         let mut dirty_keys = Vec::new();
         let mut seen_ledger_accounts = std::collections::HashSet::new();
         let mut ledger_deltas = Vec::new();
@@ -123,16 +124,20 @@ impl MetadataDb {
                             .as_ref()
                             .map(|r| r.sealed_size)
                             .unwrap_or(old.source_size + 72);
-                        let (_, delta) =
-                            crate::metadata::bilateral::update_bilateral_ledger_in_table_with_delta(
-                                &mut bilateral_table,
-                                host.account_id,
-                                now,
-                                |l| {
-                                    l.bytes_stored_by_peer =
-                                        l.bytes_stored_by_peer.saturating_sub(size);
-                                },
-                            )?;
+                        let partner_unreachable = peers_table
+                            .get(host.device_peer_id.as_slice())?
+                            .and_then(|v| deserialize::<PeerStats>(v.value()).ok())
+                            .is_some_and(|stats| stats.is_currently_unreachable);
+                        let (_, delta) = crate::metadata::bilateral::update_bilateral_ledger_in_table_with_reachability_delta(
+                            &mut bilateral_table,
+                            host.account_id,
+                            now,
+                            partner_unreachable,
+                            |l| {
+                                l.bytes_stored_by_peer =
+                                    l.bytes_stored_by_peer.saturating_sub(size);
+                            },
+                        )?;
                         ledger_deltas.push(delta);
                         if seen_ledger_accounts.insert(host.account_id) {
                             dirty_keys.push(crate::metadata::DirtyRecoveryKey::BilateralLedger(
@@ -218,6 +223,7 @@ impl MetadataDb {
         drop(plans);
         drop(records);
         drop(journals);
+        drop(peers_table);
         drop(bilateral_table);
         crate::metadata::capsule_ops::record_dirty_keys_in_txn(&tx, &dirty_keys)?;
         let commit_token = self.summary_counters.begin_commit();
